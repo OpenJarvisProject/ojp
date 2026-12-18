@@ -430,6 +430,40 @@ pub fn set_search_url(url: Option<&str>) {
     *SEARCH_URL.write().unwrap_or_else(|e| e.into_inner()) = url.map(|u| u.trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
 }
 
+/// The user's own key for Brave's search API (config `[tools] brave_key`).
+static BRAVE_KEY: RwLock<Option<String>> = RwLock::new(None);
+
+pub fn set_brave_key(key: Option<&str>) {
+    *BRAVE_KEY.write().unwrap_or_else(|e| e.into_inner()) = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+}
+
+/// Brave's API, not its website: the website asks programs to pass a captcha, and the API is its way in for them.
+/// The error is the reason in words, for the user.
+fn brave_search(base: &str, key: &str, q: &str) -> std::result::Result<Vec<Found>, String> {
+    // No redirects, so the key only ever goes to Brave.
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(12))).max_redirects(0).build().into();
+    let url = format!("{base}/res/v1/web/search?count=5&text_decorations=false&q={q}");
+    let mut response = agent.get(&url).header("Accept", "application/json").header("X-Subscription-Token", key).call().map_err(|e| match e {
+        ureq::Error::StatusCode(401 | 403 | 422) => "Brave search refused the request (is brave_key in the config right?)".to_string(),
+        ureq::Error::StatusCode(402 | 429) => "Brave search's limit is used up for now".to_string(),
+        ureq::Error::StatusCode(n) => format!("Brave search failed (error {n})"),
+        _ => "Brave search couldn't be reached".to_string(),
+    })?;
+    let body = response.body_mut().with_config().limit(1_500_000).read_to_string().map_err(|_| "Brave search's answer couldn't be read".to_string())?;
+    parse_brave(&body).ok_or_else(|| "Brave search's answer wasn't understood".to_string())
+}
+
+/// No `web` part means nothing was found.
+fn parse_brave(body: &str) -> Option<Vec<Found>> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if v["type"] != "search" {
+        return None;
+    }
+    let s = |r: &serde_json::Value, k: &str| html_to_text(r[k].as_str().unwrap_or(""));
+    let found = v["web"]["results"].as_array().into_iter().flatten();
+    Some(found.map(|r| (s(r, "title"), r["url"].as_str().unwrap_or("").to_string(), s(r, "description"))).filter(|r| r.1.starts_with("http")).collect())
+}
+
 pub fn web_search(query: &str) -> Result<String> {
     require_internet()?;
     let q = percent_encode(query.trim());
@@ -438,11 +472,18 @@ pub fn web_search(query: &str) -> Result<String> {
         let body = get_page(&format!("{server}/search?format=json&q={q}")).with_context(|| format!("the search server {server} (is its JSON format turned on?)"))?;
         return Ok(list_results(query, &parse_searxng(&body).context("the search server's answer isn't SearXNG JSON")?));
     }
+    let mut failed = String::new();
+    if let Some(key) = BRAVE_KEY.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        match brave_search("https://api.search.brave.com", &key, &q) {
+            Ok(results) => return Ok(list_results(query, &results)),
+            Err(why) => failed = format!("{why}. "),
+        }
+    }
     let blocked = match http_get(&format!("https://html.duckduckgo.com/html/?q={q}")) {
         Ok(body) => {
             let results = parse_search_results(&body);
             if !results.is_empty() || !is_challenge(&body) {
-                return Ok(list_results(query, &results));
+                return Ok(format!("{failed}{}", list_results(query, &results)));
             }
             "DuckDuckGo refused this automated search (it wants a person to solve a puzzle)"
         }
@@ -452,9 +493,9 @@ pub fn web_search(query: &str) -> Result<String> {
     let url = format!("https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=5&srsearch={q}");
     let results = http_get(&url).ok().and_then(|b| parse_wikipedia(&b)).unwrap_or_default();
     if results.is_empty() {
-        bail!("{blocked}, and Wikipedia has nothing on it. For full web search, set search_url under [tools] in the config to a SearXNG server.");
+        bail!("{failed}{blocked}, and Wikipedia has nothing on it. Full web search needs a working brave_key (Brave's search API) or search_url (a SearXNG server) under [tools] in the config.");
     }
-    Ok(format!("{blocked}, so these are from Wikipedia only (full web search needs search_url under [tools] in the config, a SearXNG server).\n{}", list_results(query, &results)))
+    Ok(format!("{failed}{blocked}, so these are from Wikipedia only (full web search needs a working brave_key or search_url under [tools] in the config).\n{}", list_results(query, &results)))
 }
 
 /// DuckDuckGo's "are you human" page, which has no results in it.
@@ -595,12 +636,42 @@ mod tests {
         let searx = r#"{"query":"x","results":[{"title":"Slint","url":"https://slint.dev","content":"A toolkit"},{"title":"bad","url":"","content":""}]}"#;
         assert_eq!(parse_searxng(searx).unwrap(), vec![("Slint".into(), "https://slint.dev".into(), "A toolkit".into())]);
         assert!(parse_searxng("<html>").is_none());
+        let brave = r#"{"type":"search","web":{"results":[{"title":"Slint &amp; Rust","url":"https://slint.dev","description":"A <strong>toolkit</strong>"}]}}"#;
+        assert_eq!(parse_brave(brave).unwrap(), vec![("Slint & Rust".into(), "https://slint.dev".into(), "A toolkit".into())]);
+        assert!(parse_brave(r#"{"type":"search"}"#).unwrap().is_empty());
+        assert!(parse_brave(r#"{"type":"ErrorResponse"}"#).is_none() && parse_brave("<html>").is_none());
         let wiki = r#"{"query":{"search":[{"title":"Rust (programming language)","snippet":"<span class=\"searchmatch\">Rust</span> is fast"}]}}"#;
         let found = parse_wikipedia(wiki).unwrap();
         assert_eq!(found[0].1, "https://en.wikipedia.org/wiki/Rust_%28programming_language%29");
         assert!(found[0].2.contains("is fast") && !found[0].2.contains('<'));
         assert!(is_challenge("<p>Please complete the following challenge to confirm"));
         assert!(!is_challenge("<div class=\"no-results\">No results.</div>"));
+    }
+
+    #[test]
+    fn brave_gets_the_key_and_its_refusals_are_explained() {
+        use std::io::{Read, Write};
+        let ask = |status: &'static str, body: &'static str| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.local_addr().unwrap());
+            let seen = std::thread::spawn(move || {
+                let (mut s, _) = server.accept().unwrap();
+                let (mut got, mut buf) = (Vec::new(), [0u8; 2048]);
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    got.extend_from_slice(&buf[..n]);
+                }
+                write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                String::from_utf8_lossy(&got).to_lowercase()
+            });
+            (brave_search(&base, "k123", "slint%20gui"), seen.join().unwrap())
+        };
+        let (found, seen) = ask("200 OK", r#"{"type":"search","web":{"results":[{"title":"S","url":"https://slint.dev","description":"d"}]}}"#);
+        assert_eq!(found.unwrap().len(), 1);
+        assert!(seen.contains("q=slint%20gui") && seen.contains("x-subscription-token: k123"), "{seen}");
+        assert!(ask("422 Unprocessable Entity", "{}").0.unwrap_err().contains("brave_key"));
+        assert!(ask("429 Too Many Requests", "{}").0.unwrap_err().contains("limit"));
     }
 
     #[test]

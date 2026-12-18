@@ -56,6 +56,7 @@ fi
 # --- config: only add what isn't set yet ---
 mkdir -p "$(dirname "$conf")"
 touch "$conf"
+chmod 600 "$conf"  # it may hold a search key
 backup=$conf.before-ojpd-$(date +%Y%m%d-%H%M%S)
 cp -p "$conf" "$backup"
 quote() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
@@ -68,6 +69,7 @@ set_key() {
         inside && !done && $0 ~ "^[ \t]*" key "[ \t]*=" { print line; done = 1; next }
         { print }
         END { if (!done) { if (!inside) print "\n" want; print line } }' "$conf" > "$conf.tmp"
+    chmod 600 "$conf.tmp"
     mv "$conf.tmp" "$conf"
 }
 [[ -z $server ]] || set_key brain server "$(quote "$server")"
