@@ -97,6 +97,9 @@ voices = "models/tts/voices.bin"
 # means pages you never asked for can reach the model. Addresses on your own
 # machine or network are always refused.
 internet = false
+# Your own search server (SearXNG, with "json" among its search formats) for web searches by the assistant
+# daemon. Without one it tries DuckDuckGo, which often refuses programs, and then Wikipedia.
+# search_url = "http://192.168.1.10:8080"
 # Folders outside your home folder the assistant daemon may also look in, e.g. ["/mnt/data"].
 folders = []
 
@@ -277,6 +280,7 @@ impl Default for Link {
 pub struct ToolsConfig {
     pub internet: bool,
     pub folders: Vec<PathBuf>,
+    pub search_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

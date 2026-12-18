@@ -63,30 +63,43 @@ The first request after loading reads the system prompt and tool list (about 2,5
 seconds on a GPU, minutes on an old CPU). After that the server keeps it cached and replies take a
 few seconds.
 
+## Installing it
+
+```bash
+cargo build --release -p ojp-core --bin ojpd --bin ojpc
+scripts/install-ojpd.sh --server /path/to/llama-server --tiers my-tiers.toml
+```
+
+This installs for the current user without root: binaries in `~/.local/bin`, settings in
+`~/.config/ojp/config.toml` (an existing one is backed up and keeps its settings), and a systemd user
+service that starts with your session, so ojpd can open apps and show notifications. `--models DIR`
+copies models in, `--internet` turns on web access, `--folder DIR` opens a folder outside home.
+`ojpd --check` says whether the model server and the models are where the config says.
+
+Logs: `journalctl --user -u ojpd`. Remove it with `systemctl --user disable --now ojpd`.
+
+## What it can look at
+
+Files in your home folder, and in `[tools] folders = ["/mnt/data"]`. Keys, password stores and browser
+profiles are never opened. Web access is off until `[tools] internet = true`; once it has read
+something of yours in a conversation, it asks before sending anything to the web.
+
+Web search: DuckDuckGo often answers programs with a puzzle for people, and then only Wikipedia is
+searched (the assistant says so). For full web search, run a [SearXNG](https://docs.searxng.org)
+server with `json` in its `search.formats` and set `[tools] search_url = "http://host:port"`.
+
 ## Running it
 
 ```bash
 cargo build --release -p ojp-core --bin ojpd --bin ojpc
-./target/release/ojpd &              # or as a systemd user service, below
+./target/release/ojpd &              # without installing
 ojpc                                 # talk; /new, /status, /unload, /quit
 ojpc what is on my todo list         # one question
 ojpc --status                        # what is loaded, free graphics memory
 ojpc --unload                        # free the card now (e.g. before a game)
 ```
 
-Ctrl-C stops a reply; a second one quits. `~/.config/systemd/user/ojpd.service`:
-
-```ini
-[Unit]
-Description=OpenJarvisProject assistant daemon
-
-[Service]
-ExecStart=%h/.local/bin/ojpd
-Restart=on-failure
-
-[Install]
-WantedBy=default.target
-```
+Ctrl-C stops a reply; a second one quits.
 
 The model server's own output goes to `~/.local/share/ojp/llama-server.log`.
 

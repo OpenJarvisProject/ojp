@@ -403,6 +403,10 @@ pub fn check_public_url(url: &str) -> Result<()> {
 
 fn http_get(url: &str) -> Result<String> {
     check_public_url(url)?;
+    get_page(url)
+}
+
+fn get_page(url: &str) -> Result<String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(12))).build().into();
     let mut response = agent.get(url).header("User-Agent", "OpenJarvis/0.1 (+https://github.com/OpenJarvisProject/ojp)").call().context("couldn't reach that page")?;
     let body = response.body_mut().with_config().limit(1_500_000).read_to_string().context("couldn't read that page")?;
@@ -419,16 +423,69 @@ pub fn web_fetch(url: &str) -> Result<String> {
     Ok(format!("{url}:\n{}", clip(&text, 3500)))
 }
 
+/// The user's own search server (config `[tools] search_url`), a SearXNG with its JSON output on.
+static SEARCH_URL: RwLock<Option<String>> = RwLock::new(None);
+
+pub fn set_search_url(url: Option<&str>) {
+    *SEARCH_URL.write().unwrap_or_else(|e| e.into_inner()) = url.map(|u| u.trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+}
+
 pub fn web_search(query: &str) -> Result<String> {
     require_internet()?;
-    let url = format!("https://html.duckduckgo.com/html/?q={}", percent_encode(query.trim()));
-    let body = http_get(&url)?;
-    let results = parse_search_results(&body);
+    let q = percent_encode(query.trim());
+    if let Some(server) = SEARCH_URL.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        // The user's own setting, so it may well be on their network (no check_public_url).
+        let body = get_page(&format!("{server}/search?format=json&q={q}")).with_context(|| format!("the search server {server} (is its JSON format turned on?)"))?;
+        return Ok(list_results(query, &parse_searxng(&body).context("the search server's answer isn't SearXNG JSON")?));
+    }
+    let blocked = match http_get(&format!("https://html.duckduckgo.com/html/?q={q}")) {
+        Ok(body) => {
+            let results = parse_search_results(&body);
+            if !results.is_empty() || !is_challenge(&body) {
+                return Ok(list_results(query, &results));
+            }
+            "DuckDuckGo refused this automated search (it wants a person to solve a puzzle)"
+        }
+        Err(_) => "DuckDuckGo couldn't be reached",
+    };
+    // Wikipedia's search is open to programs. It isn't the whole web, and the answer says so.
+    let url = format!("https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=5&srsearch={q}");
+    let results = http_get(&url).ok().and_then(|b| parse_wikipedia(&b)).unwrap_or_default();
     if results.is_empty() {
-        return Ok(format!("No web results for {query:?}."));
+        bail!("{blocked}, and Wikipedia has nothing on it. For full web search, set search_url under [tools] in the config to a SearXNG server.");
+    }
+    Ok(format!("{blocked}, so these are from Wikipedia only (full web search needs search_url under [tools] in the config, a SearXNG server).\n{}", list_results(query, &results)))
+}
+
+/// DuckDuckGo's "are you human" page, which has no results in it.
+fn is_challenge(html: &str) -> bool {
+    html.contains("anomaly-modal") || html.contains("complete the following challenge")
+}
+
+type Found = (String, String, String);
+
+fn parse_searxng(body: &str) -> Option<Vec<Found>> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let s = |r: &serde_json::Value, k: &str| r[k].as_str().unwrap_or("").trim().to_string();
+    Some(v["results"].as_array()?.iter().map(|r| (s(r, "title"), s(r, "url"), s(r, "content"))).filter(|r| r.1.starts_with("http")).collect())
+}
+
+fn parse_wikipedia(body: &str) -> Option<Vec<Found>> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let found = v["query"]["search"].as_array()?.iter().filter_map(|r| {
+        let title = r["title"].as_str()?;
+        let url = format!("https://en.wikipedia.org/wiki/{}", percent_encode(&title.replace(' ', "_")));
+        Some((title.to_string(), url, html_to_text(r["snippet"].as_str().unwrap_or(""))))
+    });
+    Some(found.collect())
+}
+
+fn list_results(query: &str, results: &[Found]) -> String {
+    if results.is_empty() {
+        return format!("No web results for {query:?}.");
     }
     let lines: Vec<String> = results.iter().take(5).enumerate().map(|(i, r)| format!("{}. {}\n   {}\n   {}", i + 1, r.0, r.2, r.1)).collect();
-    Ok(format!("Web results for {query:?}:\n{}", lines.join("\n")))
+    format!("Web results for {query:?}:\n{}", lines.join("\n"))
 }
 
 fn percent_encode(s: &str) -> String {
@@ -532,6 +589,19 @@ pub fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_answers_are_read_and_a_puzzle_is_not_no_results() {
+        let searx = r#"{"query":"x","results":[{"title":"Slint","url":"https://slint.dev","content":"A toolkit"},{"title":"bad","url":"","content":""}]}"#;
+        assert_eq!(parse_searxng(searx).unwrap(), vec![("Slint".into(), "https://slint.dev".into(), "A toolkit".into())]);
+        assert!(parse_searxng("<html>").is_none());
+        let wiki = r#"{"query":{"search":[{"title":"Rust (programming language)","snippet":"<span class=\"searchmatch\">Rust</span> is fast"}]}}"#;
+        let found = parse_wikipedia(wiki).unwrap();
+        assert_eq!(found[0].1, "https://en.wikipedia.org/wiki/Rust_%28programming_language%29");
+        assert!(found[0].2.contains("is fast") && !found[0].2.contains('<'));
+        assert!(is_challenge("<p>Please complete the following challenge to confirm"));
+        assert!(!is_challenge("<div class=\"no-results\">No results.</div>"));
+    }
 
     #[test]
     fn configured_folders_are_opened_but_their_secrets_are_not() {

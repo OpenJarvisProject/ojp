@@ -3,6 +3,7 @@
 //! see ojp_core::daemon and docs/ojpd.md.
 //!
 //!   ojpd                  run the daemon
+//!   ojpd --check          check the configuration: the model server and the model files
 //!   ojpd --pair           let another device use it: shows a code to enter there with `ojpc --join`
 //!   ojpd --devices        the devices that may use it
 //!   ojpd --unpair NAME    take that away from a device
@@ -20,6 +21,7 @@ fn main() {
             }
             ojp_core::daemon::serve(config)
         }
+        Some("--check") => check(&config, &config_path),
         Some("--pair") => pair(&config, &config_path),
         Some("--devices") => {
             let peers = ojp_core::link::Peers::load().peers;
@@ -42,7 +44,7 @@ fn main() {
             Ok(())
         })(),
         Some(_) => {
-            println!("ojpd                 run the assistant daemon\nojpd --pair          let another device use it\nojpd --devices       devices that may use it\nojpd --unpair NAME   take that away");
+            println!("ojpd                 run the assistant daemon\nojpd --check         check the configuration\nojpd --pair          let another device use it\nojpd --devices       devices that may use it\nojpd --unpair NAME   take that away");
             Ok(())
         }
     };
@@ -50,6 +52,45 @@ fn main() {
         eprintln!("ojpd: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// Say what would run, and fail if something it needs isn't there.
+fn check(config: &ojp_core::Config, config_path: &std::path::Path) -> anyhow::Result<()> {
+    let brain = &config.brain;
+    println!("config: {}", config_path.display());
+    println!("web access: {}", if config.tools.internet { "on" } else { "off" });
+    println!("may look in: home{}", config.tools.folders.iter().map(|f| format!(", {}", f.display())).collect::<String>());
+    for f in config.tools.folders.iter().filter(|f| !f.is_dir()) {
+        println!("  note: {} isn't there right now", f.display());
+    }
+    if let Some(url) = &brain.url {
+        println!("model server: {url} (run by you)");
+        return Ok(());
+    }
+    let mut problems = 0;
+    match std::process::Command::new(&brain.server).arg("--version").output() {
+        Ok(out) if out.status.success() => println!("model server: {} (ok)", brain.server),
+        Ok(out) => {
+            problems += 1;
+            println!("model server: {} DOESN'T RUN: {}", brain.server, String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Err(e) => {
+            problems += 1;
+            println!("model server: {} NOT FOUND: {e}", brain.server);
+        }
+    }
+    for t in &brain.tiers {
+        let there = ojp_core::brain::is_model(&t.model);
+        problems += usize::from(!there);
+        println!("model {}: {} ({})", t.name, t.model.display(), if there { "ok" } else { "NOT THERE" });
+    }
+    if brain.tiers.is_empty() {
+        anyhow::bail!("no [[brain.tiers]] in the config, so there is no model to run");
+    }
+    if problems > 0 {
+        anyhow::bail!("{problems} problem(s) above");
+    }
+    Ok(())
 }
 
 fn pair(config: &ojp_core::Config, config_path: &std::path::Path) -> anyhow::Result<()> {

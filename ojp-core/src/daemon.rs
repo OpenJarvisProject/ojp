@@ -119,6 +119,7 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
     let listener = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
     crate::tools_ext::set_policy(crate::tools_ext::Policy { internet: config.tools.internet });
     crate::tools_ext::set_folders(&config.tools.folders);
+    crate::tools_ext::set_search_url(config.tools.search_url.as_deref());
     let clients = Clients::default();
     if reminders {
         let clients = clients.clone();

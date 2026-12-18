@@ -116,6 +116,15 @@ pub fn remove(which: &str) -> Result<String> {
     })
 }
 
+/// The open items in one line, for the model to know what the user may be talking about. None when there
+/// are none (or the file can't be read: the tools report that when they are used).
+pub fn context() -> Option<String> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let list = load(&path()).ok()?;
+    let open: Vec<String> = list.items.iter().filter(|i| !i.done).take(15).map(|i| format!("{}. {}", i.id, i.text)).collect();
+    (!open.is_empty()).then(|| open.join("; "))
+}
+
 pub fn show() -> Result<String> {
     let list = {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,6 +162,7 @@ mod tests {
         // Numbers are never reused.
         assert!(add("Clean the printer").unwrap().contains("4. "));
         assert_eq!(show().unwrap(), "2 open item(s):\n2. Buy bread\n4. Clean the printer\nAlready done:\n1. Buy milk");
+        assert_eq!(context().unwrap(), "2. Buy bread; 4. Clean the printer");
         assert!(done("9").is_err());
         // A damaged file is reported and left alone.
         std::fs::write(&file, "{oops").unwrap();
