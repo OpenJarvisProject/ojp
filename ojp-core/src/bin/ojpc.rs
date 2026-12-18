@@ -40,6 +40,10 @@ fn main() {
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let style = Style { tty: std::io::stdout().is_terminal() };
+    if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
+        println!("ojpc [message]   talk to the ojpd assistant (no message: interactive)\nojpc --status | --unload");
+        return Ok(());
+    }
     let mut conn = Connection::open()?;
     let name = match conn.recv()? {
         Some(DaemonMsg::Hello { name, .. }) => name,
@@ -51,10 +55,6 @@ fn run() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("--status") => return command(&mut conn, ClientMsg::Status, &style),
         Some("--unload") => return command(&mut conn, ClientMsg::Unload, &style),
-        Some("-h" | "--help") => {
-            println!("ojpc [message]   talk to the ojpd assistant (no message: interactive)\nojpc --status | --unload");
-            return Ok(());
-        }
         Some(_) => return ask(&mut conn, &args.join(" "), &style),
         None => {}
     }

@@ -211,16 +211,7 @@ impl Brain {
         cmd.args(&tier.extra_args);
         let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path()).context("opening the server log")?;
         cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-        // If the daemon dies (killed, crashed), the server goes with it instead of holding the card.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            use std::os::unix::process::CommandExt;
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
-        }
-        cmd.spawn().with_context(|| format!("starting {} (is llama.cpp's llama-server installed? set [brain] server)", self.config.server))
+        spawn_tied(cmd).with_context(|| format!("starting {} (is llama.cpp's llama-server installed? set [brain] server)", self.config.server))
     }
 
     fn healthy(&self) -> bool {
@@ -259,12 +250,17 @@ impl Brain {
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools.to_vec());
         }
-        let response = self
-            .http
-            .post(format!("{}/v1/chat/completions", self.base_url()))
-            .header("Content-Type", "application/json")
-            .send(body.to_string())
-            .context("the model server didn't answer")?;
+        let post = |http: &ureq::Agent, url: String| http.post(url).header("Content-Type", "application/json").send(body.to_string());
+        let response = match post(&self.http, format!("{}/v1/chat/completions", self.base_url())) {
+            Ok(r) => r,
+            // A server this brain manages went away (crashed, killed): start it again once.
+            Err(_) if self.config.url.is_none() => {
+                self.unload();
+                self.ensure(&mut |_| {})?;
+                post(&self.http, format!("{}/v1/chat/completions", self.base_url())).context("the model server didn't answer")?
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context("the model server didn't answer")),
+        };
         let status = response.status();
         let reader = BufReader::new(response.into_body().into_reader());
         if status != 200 {
@@ -280,6 +276,48 @@ impl Brain {
 impl Drop for Brain {
     fn drop(&mut self) {
         self.unload();
+    }
+}
+
+/// Start `cmd` so that it dies with this process (killed or crashed), instead of holding the graphics card.
+///
+/// Linux delivers PR_SET_PDEATHSIG when the *thread* that started the child ends, not the process, so the
+/// child is started from one thread that lives as long as the process (a client's session thread ends
+/// when the client disconnects, and took the server with it).
+fn spawn_tied(cmd: Command) -> std::io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        use std::sync::mpsc::{Sender, channel};
+        type Job = (Command, Sender<std::io::Result<Child>>);
+        static SPAWNER: OnceLock<std::sync::Mutex<Sender<Job>>> = OnceLock::new();
+        let spawner = SPAWNER.get_or_init(|| {
+            let (tx, rx) = channel::<Job>();
+            std::thread::Builder::new()
+                .name("ojp-spawner".into())
+                .spawn(move || {
+                    for (mut cmd, reply) in rx {
+                        use std::os::unix::process::CommandExt;
+                        unsafe {
+                            cmd.pre_exec(|| {
+                                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                                Ok(())
+                            });
+                        }
+                        let _ = reply.send(cmd.spawn());
+                    }
+                })
+                .expect("starting the spawner thread");
+            std::sync::Mutex::new(tx)
+        });
+        let (reply, result) = channel();
+        spawner.lock().unwrap_or_else(|e| e.into_inner()).send((cmd, reply)).map_err(|_| std::io::Error::other("spawner thread is gone"))?;
+        result.recv().map_err(|_| std::io::Error::other("spawner thread is gone"))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut cmd = cmd;
+        cmd.spawn()
     }
 }
 
