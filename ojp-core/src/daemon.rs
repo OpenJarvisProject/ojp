@@ -55,7 +55,31 @@ pub enum DaemonMsg {
     /// The request is finished; `text` is the whole final answer.
     Done { text: String },
     Error { text: String },
-    Status { brain: String, free_vram_mb: Option<u64> },
+    Status { brain: String, free_vram_mb: Option<u64>, game: Option<String> },
+    /// Something that happened by itself, sent to every connected client: `kind` is "reminder" (a timer
+    /// or reminder is due) or "brain" (game mode loaded or unloaded the model).
+    Event { kind: String, text: String },
+}
+
+/// Every connected client's sending half, for events that go to all of them.
+#[derive(Clone, Default)]
+struct Clients(Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>);
+
+impl Clients {
+    fn add(&self, out: Arc<Mutex<UnixStream>>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(out);
+    }
+
+    fn remove(&self, out: &Arc<Mutex<UnixStream>>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !Arc::ptr_eq(c, out));
+    }
+
+    /// Send to every client; returns how many got it.
+    fn broadcast(&self, msg: &DaemonMsg) -> usize {
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|c| send(c, msg).is_ok());
+        list.len()
+    }
 }
 
 /// Where the daemon listens: `$XDG_RUNTIME_DIR/ojp/ojpd.sock` (private to this user), or
@@ -77,6 +101,11 @@ fn send(stream: &Mutex<UnixStream>, msg: &DaemonMsg) -> std::io::Result<()> {
 
 /// Run the daemon until the process is killed.
 pub fn serve(config: Config) -> Result<()> {
+    serve_with(config, true)
+}
+
+/// `reminders`: also announce the user's due timers and reminders (off in tests, which must not touch them).
+fn serve_with(config: Config, reminders: bool) -> Result<()> {
     let path = socket_path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -89,28 +118,28 @@ pub fn serve(config: Config) -> Result<()> {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
     crate::tools_ext::set_policy(crate::tools_ext::Policy { internet: config.tools.internet });
-    crate::reminders::start_watcher();
+    let clients = Clients::default();
+    if reminders {
+        let clients = clients.clone();
+        crate::reminders::set_listener(move |text| {
+            clients.broadcast(&DaemonMsg::Event { kind: "reminder".into(), text: text.to_string() });
+        });
+        crate::reminders::start_watcher();
+    }
 
     let brain = Arc::new(Mutex::new(Brain::new(config.brain.clone())));
     eprintln!("ojpd: listening on {} ({})", path.display(), brain.lock().unwrap().describe());
-    // Free the graphics card when nothing has used the model for a while.
+    let game = Arc::new(Mutex::new(None::<String>));
     {
-        let brain = brain.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(30));
-            if let Ok(mut b) = brain.try_lock()
-                && b.unload_if_idle()
-            {
-                eprintln!("ojpd: unloaded the model after being idle");
-            }
-        });
+        let (brain, clients, game, extra) = (brain.clone(), clients.clone(), game.clone(), config.brain.game_processes.clone());
+        std::thread::spawn(move || watch(&brain, &clients, &game, &extra));
     }
     let config = Arc::new(config);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let (brain, config) = (brain.clone(), config.clone());
+        let (brain, config, clients, game) = (brain.clone(), config.clone(), clients.clone(), game.clone());
         std::thread::spawn(move || {
-            if let Err(e) = session(stream, &config, &brain) {
+            if let Err(e) = session(stream, &config, &brain, &clients, &game) {
                 eprintln!("ojpd: a client session ended with an error: {e:#}");
             }
         });
@@ -118,9 +147,50 @@ pub fn serve(config: Config) -> Result<()> {
     Ok(())
 }
 
+/// Every few seconds: game mode (free the card when a game starts or runs short of memory) and
+/// unloading a model nothing has used for a while.
+fn watch(brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>, extra: &[String]) {
+    let mut last: Option<String> = None;
+    // A game that started while the brain was busy with a request: handled once the request is done.
+    let mut unhandled_start = false;
+    let mut ticks = 0u32;
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        ticks += 1;
+        let now = crate::games::running(extra);
+        if now.is_some() && last.is_none() {
+            unhandled_start = true;
+            eprintln!("ojpd: game started: {}", now.as_deref().unwrap_or(""));
+        }
+        if now.is_none() && last.is_some() {
+            unhandled_start = false;
+            eprintln!("ojpd: game ended");
+        }
+        *game.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
+        last = now.clone();
+        let Ok(mut b) = brain.try_lock() else { continue };
+        if let Some(text) = b.game_check(now.as_deref(), unhandled_start) {
+            eprintln!("ojpd: {text}");
+            clients.broadcast(&DaemonMsg::Event { kind: "brain".into(), text });
+        }
+        unhandled_start = false;
+        if ticks.is_multiple_of(6) && b.unload_if_idle() {
+            eprintln!("ojpd: unloaded the model after being idle");
+        }
+    }
+}
+
 /// One client connection: its own conversation, sharing the one brain with other clients.
-fn session(stream: UnixStream, config: &Config, brain: &Mutex<Brain>) -> Result<()> {
+fn session(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>) -> Result<()> {
     let out = Arc::new(Mutex::new(stream.try_clone()?));
+    clients.add(out.clone());
+    let result = session_loop(stream, config, brain, game, &out);
+    clients.remove(&out);
+    result
+}
+
+fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game: &Mutex<Option<String>>, out: &Arc<Mutex<UnixStream>>) -> Result<()> {
+    let out = out.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<ClientMsg>();
     // Reads the client's lines; `stop` takes effect at once, even in the middle of a reply.
@@ -170,7 +240,8 @@ fn session(stream: UnixStream, config: &Config, brain: &Mutex<Brain>) -> Result<
                     Ok(b) => b.describe(),
                     Err(_) => "busy with a request".into(),
                 };
-                send(&out, &DaemonMsg::Status { brain: described, free_vram_mb: brain::free_vram_mb() })?;
+                let game = game.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                send(&out, &DaemonMsg::Status { brain: described, free_vram_mb: brain::free_vram_mb(), game })?;
             }
             ClientMsg::Unload => {
                 brain.lock().unwrap_or_else(|e| e.into_inner()).unload();
@@ -243,16 +314,14 @@ impl Connection {
 
     /// The next message from the daemon (None when it closed the connection).
     pub fn recv(&mut self) -> Result<Option<DaemonMsg>> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if self.reader.read_line(&mut line)? == 0 {
-                return Ok(None);
-            }
-            if !line.trim().is_empty() {
-                return Ok(Some(serde_json::from_str(line.trim())?));
-            }
-        }
+        read_msg(&mut self.reader)
+    }
+
+    /// Hand the receiving side to another thread (e.g. one that shows events as they arrive); after
+    /// this, read only from the returned [`Incoming`], not from `recv`.
+    pub fn reader(&mut self) -> Result<Incoming> {
+        let fresh = BufReader::new(self.writer.try_clone()?);
+        Ok(Incoming(std::mem::replace(&mut self.reader, fresh)))
     }
 
     /// Another handle on the same connection for sending (e.g. a Stop from another thread).
@@ -261,9 +330,133 @@ impl Connection {
     }
 }
 
+/// The receiving half of a [`Connection`].
+pub struct Incoming(BufReader<UnixStream>);
+
+impl Incoming {
+    /// The next message from the daemon (None when it closed the connection).
+    pub fn recv(&mut self) -> Result<Option<DaemonMsg>> {
+        read_msg(&mut self.0)
+    }
+}
+
+fn read_msg(reader: &mut BufReader<UnixStream>) -> Result<Option<DaemonMsg>> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        if !line.trim().is_empty() {
+            return Ok(Some(serde_json::from_str(line.trim())?));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for llama-server: answers each chat request with the next scripted SSE reply, and
+    /// hands back the request bodies it saw.
+    fn fake_model(replies: Vec<String>) -> (u16, std::sync::mpsc::Receiver<serde_json::Value>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (reply, stream) in replies.into_iter().zip(listener.incoming()) {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                tx.send(serde_json::from_slice(&body).unwrap()).unwrap();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (port, rx)
+    }
+
+    fn sse_tool(name: &str, args: &str) -> String {
+        let chunk = serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": name, "arguments": args}}]}}]});
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    fn sse_text(text: &str) -> String {
+        let chunk = serde_json::json!({"choices": [{"delta": {"content": text}}]});
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    #[test]
+    fn a_request_runs_tools_asks_first_and_answers() {
+        let (port, requests) = fake_model(vec![
+            sse_tool("get_time", "{}"),
+            sse_tool("write_file", r#"{"path": "~/ojp-daemon-test-never-written.txt", "text": "x"}"#),
+            sse_text("All right, I left it alone."),
+        ]);
+        let dir = std::env::temp_dir().join(format!("ojpd-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("ojpd.sock");
+        // SAFETY: the only test in this crate that reads OJPD_SOCKET.
+        unsafe { std::env::set_var("OJPD_SOCKET", &socket) };
+        let mut config = Config::default();
+        config.persona.name = "Testy".into();
+        config.brain.url = Some(format!("http://127.0.0.1:{port}"));
+        config.brain.game_mode = false;
+        std::thread::spawn(move || serve_with(config, false));
+        let mut conn = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                Connection::open().ok()
+            })
+            .expect("the daemon starts listening");
+
+        assert!(matches!(conn.recv().unwrap(), Some(DaemonMsg::Hello { name, .. }) if name == "Testy"));
+        conn.send(&ClientMsg::Say { text: "write x to a file".into() }).unwrap();
+        let mut seen = Vec::new();
+        let answer = loop {
+            match conn.recv().unwrap().expect("the daemon keeps the connection") {
+                DaemonMsg::Ask { question } => {
+                    assert!(question.contains("ojp-daemon-test-never-written.txt"), "{question}");
+                    conn.send(&ClientMsg::Approve { yes: false }).unwrap();
+                    seen.push("ask".to_string());
+                }
+                DaemonMsg::Done { text } => break text,
+                DaemonMsg::Error { text } => panic!("error: {text}"),
+                DaemonMsg::Tool { call } => seen.push(call),
+                _ => {}
+            }
+        };
+        assert_eq!(answer, "All right, I left it alone.");
+        assert_eq!(seen[0], "get_time()");
+        assert!(seen.contains(&"ask".to_string()));
+        // The model was offered the tools, and heard both the time and the refusal.
+        let first = requests.recv().unwrap();
+        assert!(first["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "get_time"));
+        let _second = requests.recv().unwrap();
+        let last = requests.recv().unwrap();
+        let tool_results: Vec<&str> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(tool_results.len(), 2);
+        assert!(tool_results[1].contains("said no"), "{tool_results:?}");
+        assert!(!std::path::Path::new(&std::env::var("HOME").unwrap()).join("ojp-daemon-test-never-written.txt").exists());
+
+        conn.send(&ClientMsg::Status).unwrap();
+        assert!(matches!(conn.recv().unwrap(), Some(DaemonMsg::Status { brain, .. }) if brain.contains("127.0.0.1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn messages_are_one_json_object_with_a_type() {

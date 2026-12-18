@@ -86,6 +86,8 @@ impl Reply {
 struct Running {
     child: Child,
     tier: usize,
+    /// Graphics memory the server took when it loaded (free before minus free after), if measurable.
+    vram_mb: Option<u64>,
 }
 
 pub struct Brain {
@@ -130,7 +132,12 @@ impl Brain {
             return format!("using the server at {url}");
         }
         match self.loaded() {
-            Some(t) => format!("{} loaded ({})", t.name, t.model.display()),
+            Some(t) => format!(
+                "{} loaded ({}{})",
+                t.name,
+                t.model.display(),
+                self.running.as_ref().and_then(|r| r.vram_mb).map_or_else(String::new, |m| format!(", using about {m} MB of graphics memory"))
+            ),
             None if self.config.tiers.is_empty() => "no brain configured ([brain] tiers in config.toml)".into(),
             None => format!("not loaded; tiers: {}", self.config.tiers.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")),
         }
@@ -170,10 +177,13 @@ impl Brain {
             free.map_or_else(String::new, |f| format!(" ({f} MB of graphics memory free)"))
         ));
         let child = self.spawn(&tier)?;
-        self.running = Some(Running { child, tier: index });
+        self.running = Some(Running { child, tier: index, vram_mb: None });
         let started = Instant::now();
         loop {
             if self.healthy() {
+                if let (Some(before), Some(after), Some(r)) = (free, free_vram_mb(), self.running.as_mut()) {
+                    r.vram_mb = Some(before.saturating_sub(after));
+                }
                 notice(format!("{} ready in {:.1} s", tier.name, started.elapsed().as_secs_f32()));
                 return Ok(());
             }
@@ -224,6 +234,32 @@ impl Brain {
             let _ = r.child.kill();
             let _ = r.child.wait();
         }
+    }
+
+    /// Whether the loaded model sits on the graphics card.
+    pub fn on_gpu(&self) -> bool {
+        self.loaded().is_some_and(|t| t.gpu_layers != 0)
+    }
+
+    /// Game mode, called every few seconds with the running game (if any) and whether it has just
+    /// started. Frees the graphics card when a game starts, and when a game is short of graphics memory
+    /// with the model loaded beside it. Returns what it did, for the user to hear.
+    pub fn game_check(&mut self, game: Option<&str>, just_started: bool) -> Option<String> {
+        if !self.config.game_mode || self.config.url.is_some() || !self.on_gpu() {
+            return None;
+        }
+        let game = game?;
+        let name = self.loaded().map(|t| t.name.clone()).unwrap_or_default();
+        if just_started {
+            self.unload();
+            return Some(format!("{game} started: unloaded the {name} model to free the graphics card (the next request loads one that fits beside it)"));
+        }
+        let free = free_vram_mb()?;
+        if free < self.config.game_low_vram_mb {
+            self.unload();
+            return Some(format!("{game} needs the graphics memory ({free} MB left): unloaded the {name} model"));
+        }
+        None
     }
 
     /// Unload if nothing has used the model for the configured time. Returns true if it unloaded.

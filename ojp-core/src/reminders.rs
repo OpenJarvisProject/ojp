@@ -82,6 +82,15 @@ pub fn describe(due: u64, now: u64) -> String {
     if past { format!("{n} {unit}{plural} ago") } else { format!("in {n} {unit}{plural}") }
 }
 
+type Listener = Box<dyn Fn(&str) + Send + Sync>;
+static LISTENER: OnceLock<Listener> = OnceLock::new();
+
+/// Also hand each due reminder's text to `listener` (the daemon passes them on to its clients).
+/// Can be set once per process.
+pub fn set_listener(listener: impl Fn(&str) + Send + Sync + 'static) {
+    let _ = LISTENER.set(Box::new(listener));
+}
+
 /// Start the thread that announces due reminders (once per process).
 pub fn start_watcher() {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -95,7 +104,15 @@ pub fn start_watcher() {
             for r in take_due(now) {
                 let late = now.saturating_sub(r.due) > 120;
                 let body = if late { format!("{} (was due {})", r.text, describe(r.due, now)) } else { r.text.clone() };
-                let _ = std::process::Command::new("notify-send").args(["-a", "OpenJarvis", "Reminder", &body]).status();
+                if let Some(listener) = LISTENER.get() {
+                    listener(&body);
+                }
+                // A desktop notification too; quietly nothing where there is no desktop (a daemon on a server).
+                let _ = std::process::Command::new("notify-send")
+                    .args(["-a", "OpenJarvis", "Reminder", &body])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
             }
             std::thread::sleep(Duration::from_secs(10));
         })

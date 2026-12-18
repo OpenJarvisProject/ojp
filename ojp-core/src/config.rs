@@ -119,6 +119,9 @@ keyboard_on_return = false
 # url = "http://127.0.0.1:8080"   # use a server you run yourself instead (ojpd then never starts or stops it)
 # idle_unload_minutes = 10
 # max_steps = 20             # tool rounds per request before it stops and reports
+# game_mode = true           # free the graphics card when a game starts (Steam games are found by themselves)
+# game_processes = []        # more programs that count as games, e.g. ["Minecraft", "heroic"]
+# game_low_vram_mb = 300     # while a game runs, unload the model if free graphics memory falls below this
 #
 # [[brain.tiers]]
 # name = "8B"
@@ -186,12 +189,25 @@ pub struct Brain {
     pub url: Option<String>,
     pub idle_unload_minutes: u64,
     pub max_steps: usize,
+    pub game_mode: bool,
+    pub game_processes: Vec<String>,
+    pub game_low_vram_mb: u64,
     pub tiers: Vec<BrainTier>,
 }
 
 impl Default for Brain {
     fn default() -> Self {
-        Brain { server: "llama-server".into(), port: 18080, url: None, idle_unload_minutes: 10, max_steps: 20, tiers: Vec::new() }
+        Brain {
+            server: "llama-server".into(),
+            port: 18080,
+            url: None,
+            idle_unload_minutes: 10,
+            max_steps: 20,
+            game_mode: true,
+            game_processes: Vec::new(),
+            game_low_vram_mb: 300,
+            tiers: Vec::new(),
+        }
     }
 }
 

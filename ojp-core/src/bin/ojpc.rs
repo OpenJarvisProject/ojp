@@ -4,12 +4,14 @@
 //!   ojpc what time is it  ask one thing and exit
 //!   ojpc --status         what is loaded, and how much graphics memory is free
 //!   ojpc --unload         free the graphics card now
+//!   ojpc --watch          just show reminders and other events as they happen
 //!
 //! Ctrl-C stops the reply being written; a second Ctrl-C quits.
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 use ojp_core::daemon::{ClientMsg, Connection, DaemonMsg};
 
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
@@ -20,13 +22,30 @@ extern "C" fn on_interrupt(_: libc::c_int) {
     }
 }
 
-struct Style {
-    tty: bool,
+fn dim(s: &str) -> String {
+    if std::io::stdout().is_terminal() { format!("\x1b[2m{s}\x1b[0m") } else { s.to_string() }
 }
 
-impl Style {
-    fn dim(&self, s: &str) -> String {
-        if self.tty { format!("\x1b[2m{s}\x1b[0m") } else { s.to_string() }
+fn bold(s: &str) -> String {
+    if std::io::stdout().is_terminal() { format!("\x1b[1m{s}\x1b[0m") } else { s.to_string() }
+}
+
+/// Show an event (a reminder, game mode) on a line of its own, whatever else is on screen.
+fn show_event(kind: &str, text: &str) {
+    let line = match kind {
+        "reminder" => bold(&format!("⏰ {text}")),
+        _ => dim(&format!("  · {text}")),
+    };
+    if std::io::stdout().is_terminal() {
+        // Over the "> " prompt, which is printed again after.
+        print!("\r\x1b[2K{line}\n> ");
+        let _ = std::io::stdout().flush();
+    } else {
+        println!("{line}");
+    }
+    if kind == "reminder" {
+        print!("\x07"); // the terminal bell
+        let _ = std::io::stdout().flush();
     }
 }
 
@@ -37,28 +56,68 @@ fn main() {
     }
 }
 
+/// The client's side of a connection: messages arrive through `rx` from a reader thread, which shows
+/// events itself so they appear even while waiting for typing.
+struct Client {
+    conn: Connection,
+    rx: Receiver<DaemonMsg>,
+}
+
+impl Client {
+    fn open() -> Result<(Client, String)> {
+        let mut conn = Connection::open()?;
+        let name = match conn.recv()? {
+            Some(DaemonMsg::Hello { name, .. }) => name,
+            _ => "assistant".into(),
+        };
+        let mut reader = conn.reader()?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(Some(msg)) = reader.recv() {
+                match msg {
+                    DaemonMsg::Event { kind, text } => show_event(&kind, &text),
+                    other => {
+                        if tx.send(other).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok((Client { conn, rx }, name))
+    }
+
+    fn recv(&self) -> Result<DaemonMsg> {
+        self.rx.recv().map_err(|_| anyhow!("ojpd closed the connection"))
+    }
+}
+
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let style = Style { tty: std::io::stdout().is_terminal() };
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
-        println!("ojpc [message]   talk to the ojpd assistant (no message: interactive)\nojpc --status | --unload");
+        println!("ojpc [message]   talk to the ojpd assistant (no message: interactive)\nojpc --status | --unload | --watch");
         return Ok(());
     }
-    let mut conn = Connection::open()?;
-    let name = match conn.recv()? {
-        Some(DaemonMsg::Hello { name, .. }) => name,
-        _ => "assistant".into(),
-    };
+    let (mut client, name) = Client::open()?;
     unsafe {
         libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
     }
     match args.first().map(String::as_str) {
-        Some("--status") => return command(&mut conn, ClientMsg::Status, &style),
-        Some("--unload") => return command(&mut conn, ClientMsg::Unload, &style),
-        Some(_) => return ask(&mut conn, &args.join(" "), &style),
+        Some("--status") => return command(&mut client, ClientMsg::Status),
+        Some("--unload") => return command(&mut client, ClientMsg::Unload),
+        Some("--watch") => {
+            println!("{}", dim("Showing reminders and events; Ctrl-C quits."));
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if INTERRUPTS.load(Ordering::SeqCst) > 0 {
+                    return Ok(());
+                }
+            }
+        }
+        Some(_) => return ask(&mut client, &args.join(" ")),
         None => {}
     }
-    println!("{}", style.dim(&format!("Talking to {name}. /new starts over, /status, /unload, /quit.")));
+    println!("{}", dim(&format!("Talking to {name}. /new starts over, /status, /unload, /quit.")));
     let stdin = std::io::stdin();
     loop {
         print!("> ");
@@ -73,37 +132,39 @@ fn run() -> Result<()> {
             "" => continue,
             "/quit" | "/exit" => return Ok(()),
             "/new" => {
-                command(&mut conn, ClientMsg::New, &style)?;
-                println!("{}", style.dim("(new conversation)"));
+                command(&mut client, ClientMsg::New)?;
+                println!("{}", dim("(new conversation)"));
             }
-            "/status" => command(&mut conn, ClientMsg::Status, &style)?,
-            "/unload" => command(&mut conn, ClientMsg::Unload, &style)?,
-            text => ask(&mut conn, text, &style)?,
+            "/status" => command(&mut client, ClientMsg::Status)?,
+            "/unload" => command(&mut client, ClientMsg::Unload)?,
+            text => ask(&mut client, text)?,
         }
     }
 }
 
 /// Send a command and print its answer.
-fn command(conn: &mut Connection, msg: ClientMsg, style: &Style) -> Result<()> {
-    conn.send(&msg)?;
-    match conn.recv()? {
-        Some(DaemonMsg::Status { brain, free_vram_mb }) => {
+fn command(client: &mut Client, msg: ClientMsg) -> Result<()> {
+    client.conn.send(&msg)?;
+    match client.recv()? {
+        DaemonMsg::Status { brain, free_vram_mb, game } => {
             println!("brain: {brain}");
             println!("free graphics memory: {}", free_vram_mb.map_or("unknown".into(), |m| format!("{m} MB")));
+            if let Some(game) = game {
+                println!("game running: {game}");
+            }
         }
-        Some(DaemonMsg::Error { text }) => eprintln!("error: {text}"),
-        Some(DaemonMsg::Done { text }) if !text.is_empty() => println!("{}", style.dim(&text)),
-        Some(_) => {}
-        None => anyhow::bail!("ojpd closed the connection"),
+        DaemonMsg::Error { text } => eprintln!("error: {text}"),
+        DaemonMsg::Done { text } if !text.is_empty() => println!("{}", dim(&text)),
+        _ => {}
     }
     Ok(())
 }
 
 /// Send one message and show everything until it is done.
-fn ask(conn: &mut Connection, text: &str, style: &Style) -> Result<()> {
-    conn.send(&ClientMsg::Say { text: text.to_string() })?;
+fn ask(client: &mut Client, text: &str) -> Result<()> {
+    client.conn.send(&ClientMsg::Say { text: text.to_string() })?;
     // A Ctrl-C while the reply is written sends Stop.
-    let mut stopper = conn.sender()?;
+    let mut stopper = client.conn.sender()?;
     let watcher = std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -124,10 +185,13 @@ fn ask(conn: &mut Connection, text: &str, style: &Style) -> Result<()> {
             let _ = writeln!(out);
             *mid = false;
         }
-        let _ = writeln!(out, "{}", style.dim(&s));
+        let _ = writeln!(out, "{}", dim(&s));
     };
     let result = loop {
-        let Some(msg) = conn.recv()? else { break Err(anyhow::anyhow!("ojpd closed the connection")) };
+        let msg = match client.recv() {
+            Ok(m) => m,
+            Err(e) => break Err(e),
+        };
         match msg {
             DaemonMsg::Text { text } => {
                 print!("{text}");
@@ -150,7 +214,7 @@ fn ask(conn: &mut Connection, text: &str, style: &Style) -> Result<()> {
                 let mut answer = String::new();
                 std::io::stdin().lock().read_line(&mut answer)?;
                 let yes = matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "ok" | "sure" | "go" | "do it");
-                conn.send(&ClientMsg::Approve { yes })?;
+                client.conn.send(&ClientMsg::Approve { yes })?;
             }
             DaemonMsg::Done { .. } => break Ok(()),
             DaemonMsg::Error { text } => {
@@ -161,7 +225,7 @@ fn ask(conn: &mut Connection, text: &str, style: &Style) -> Result<()> {
                 eprintln!("error: {text}");
                 break Ok(());
             }
-            DaemonMsg::Hello { .. } | DaemonMsg::Status { .. } => {}
+            DaemonMsg::Hello { .. } | DaemonMsg::Status { .. } | DaemonMsg::Event { .. } => {}
         }
     };
     if mid_line {
@@ -169,5 +233,8 @@ fn ask(conn: &mut Connection, text: &str, style: &Style) -> Result<()> {
     }
     INTERRUPTS.store(u32::MAX, Ordering::SeqCst);
     let _ = watcher.join();
+    if result.is_err() {
+        bail!("ojpd closed the connection");
+    }
     result
 }
