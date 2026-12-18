@@ -176,6 +176,9 @@ impl Brain {
             tier.name,
             free.map_or_else(String::new, |f| format!(" ({f} MB of graphics memory free)"))
         ));
+        if std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], self.config.port)), Duration::from_millis(300)).is_ok() {
+            bail!("port {} is already used by another program (another ojpd or llama-server?); stop it or set a different [brain] port", self.config.port);
+        }
         let child = self.spawn(&tier)?;
         self.running = Some(Running { child, tier: index, vram_mb: None });
         let started = Instant::now();

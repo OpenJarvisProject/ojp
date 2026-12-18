@@ -37,12 +37,24 @@ fn game_from_args(args: &[String], extra: &[String]) -> Option<String> {
         if app == "0" || app.is_empty() {
             return None;
         }
-        // The game's folder (steamapps/common/<Name>/...) names it better than the number.
-        let name = args.iter().find_map(|a| a.split_once("/steamapps/common/").map(|(_, rest)| rest.split('/').next().unwrap_or(rest).to_string()));
-        return Some(name.unwrap_or_else(|| format!("Steam game {app}")));
+        return Some(steam_name(args, app).unwrap_or_else(|| format!("Steam game {app}")));
     }
     let line = args.join(" ");
     extra.iter().filter(|e| !e.trim().is_empty()).find(|e| program == e.as_str() || line.contains(e.as_str())).map(|e| e.to_string())
+}
+
+/// A Steam game's name: from Steam's own record of it, else from its folder (steamapps/common/<Name>/...).
+/// Most games are started through one of Steam's runtimes or Proton, which are in that folder too.
+fn steam_name(args: &[String], app: &str) -> Option<String> {
+    let places: Vec<(&str, &str)> = args.iter().filter_map(|a| a.split_once("/steamapps/common/")).collect();
+    for (library, _) in &places {
+        if let Ok(manifest) = std::fs::read_to_string(format!("{library}/steamapps/appmanifest_{app}.acf"))
+            && let Some(name) = manifest.lines().find_map(|l| l.trim().strip_prefix("\"name\"")?.trim().strip_prefix('"')?.strip_suffix('"'))
+        {
+            return Some(name.to_string());
+        }
+    }
+    places.iter().filter_map(|(_, rest)| rest.split('/').next()).find(|n| !n.starts_with("SteamLinuxRuntime") && !n.starts_with("Proton")).map(str::to_string)
 }
 
 #[cfg(test)]
@@ -59,6 +71,11 @@ mod tests {
         assert_eq!(game_from_args(&a, &[]), Some("Combat Master".into()));
         let a = args("/x/reaper|SteamLaunch|AppId=440|--|/x/run");
         assert_eq!(game_from_args(&a, &[]), Some("Steam game 440".into()));
+        // Started through Steam's runtime, and with nothing but the runtime to go by.
+        let a = args("/x/reaper|SteamLaunch|AppId=7|--|/l/steamapps/common/SteamLinuxRuntime_soldier/_v2-entry-point|--|/l/steamapps/common/Proton 9.0/proton|/l/steamapps/common/Foo Game/foo.exe");
+        assert_eq!(game_from_args(&a, &[]), Some("Foo Game".into()));
+        let a = args("/x/reaper|SteamLaunch|AppId=7|--|/l/steamapps/common/SteamLinuxRuntime_soldier/_v2-entry-point");
+        assert_eq!(game_from_args(&a, &[]), Some("Steam game 7".into()));
         // Steam itself and ordinary programs are not games.
         assert_eq!(game_from_args(&args("/usr/bin/steam|-silent"), &[]), None);
         assert_eq!(game_from_args(&args("/x/reaper|SteamLaunch|AppId=0"), &[]), None);
@@ -79,6 +96,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("self")).unwrap();
         std::fs::write(dir.join("12/cmdline"), b"/s/reaper\0SteamLaunch\0AppId=9\0--\0/l/steamapps/common/Foo/foo\0").unwrap();
         assert_eq!(running_in(&dir, &[]), Some("Foo".into()));
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(lib.join("steamapps")).unwrap();
+        std::fs::write(lib.join("steamapps/appmanifest_9.acf"), "\"AppState\"\n{\n\t\"appid\"\t\t\"9\"\n\t\"name\"\t\t\"Foo: The Game\"\n}\n").unwrap();
+        let a = args(&format!("/s/reaper|SteamLaunch|AppId=9|--|{}/steamapps/common/SteamLinuxRuntime_soldier/x", lib.display()));
+        assert_eq!(game_from_args(&a, &[]), Some("Foo: The Game".into()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

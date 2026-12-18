@@ -118,6 +118,7 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
     crate::tools_ext::set_policy(crate::tools_ext::Policy { internet: config.tools.internet });
+    crate::tools_ext::set_folders(&config.tools.folders);
     let clients = Clients::default();
     if reminders {
         let clients = clients.clone();
@@ -310,6 +311,7 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
         match msg {
             ClientMsg::Say { text } => {
                 stop.store(false, Ordering::Relaxed);
+                agent.game = game.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let reply = run_turn(&mut agent, brain, &text, &stop, &out, &rx);
                 match reply {
                     Ok(text) => send(&out, &DaemonMsg::Done { text })?,

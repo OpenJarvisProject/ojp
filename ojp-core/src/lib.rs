@@ -8,6 +8,7 @@ pub mod agent;
 pub mod brain;
 pub mod chats;
 pub mod games;
+pub mod todo;
 #[cfg(unix)]
 pub mod daemon;
 pub mod config;

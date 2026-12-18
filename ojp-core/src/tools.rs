@@ -98,6 +98,22 @@ const REGISTRY: &[Tool] = &[
     Tool { name: "notes_list", doc: "show the saved notes", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |_| notes_list() },
 ];
 
+/// Tools only the daemon's larger model is offered (see [`schemas`]). They stay out of the small models'
+/// prompt, which is close to filling their context, and whose tool probe is fitted to the list above.
+const BRAIN_ONLY: &[Tool] = &[
+    Tool { name: "todo_add", doc: "add a task to the user's todo list", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::todo::add(text(a, "text")?) },
+    Tool { name: "todo_list", doc: "show the user's todo list (tasks), with each item's number", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |_| crate::todo::show() },
+    Tool { name: "todo_done", doc: "check off a todo item the user has finished", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::todo::done(text(a, "item")?) },
+    Tool { name: "todo_remove", doc: "delete an item from the todo list without it being done; item is its number or words from it", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::todo::remove(text(a, "item")?) },
+    Tool { name: "git_projects", doc: "list the git projects (repositories, code projects) on this computer, most recently used first", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |_| ext::git_projects() },
+];
+
+/// Every tool the daemon's model has.
+fn brain_tools() -> Vec<&'static Tool> {
+    let more = BRAIN_ONLY.iter().filter(|t| !phone_mode() || t.name != "git_projects");
+    active().into_iter().chain(more).collect()
+}
+
 /// Tools only a phone has (see `tools_android`). Wi-Fi, Bluetooth and airplane mode are flipped with Shizuku and
 /// otherwise open their settings page; screenshots and raw shell commands need Shizuku and say so when it isn't there.
 const ANDROID_ONLY: &[Tool] = &[
@@ -142,9 +158,9 @@ fn active() -> Vec<&'static Tool> {
 
 /// The tools this device has, in the OpenAI function-calling format that larger models
 /// (and llama-server) understand natively: `[{"type": "function", "function": {...}}]`.
-/// Generated from the same registry as the small-model prompt, so both paths always offer the same tools.
+/// The small models' tools plus the daemon's own ([`BRAIN_ONLY`]).
 pub fn schemas() -> Vec<Value> {
-    active()
+    brain_tools()
         .into_iter()
         .map(|t| {
             let mut properties = serde_json::Map::new();
@@ -161,7 +177,7 @@ pub fn schemas() -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": t.name,
-                    "description": t.doc,
+                    "description": if t.name == "note_add" { "save a short note (not a task: those go on the todo list with todo_add)" } else { t.doc },
                     "parameters": {"type": "object", "properties": properties, "required": required},
                 },
             })
@@ -171,7 +187,7 @@ pub fn schemas() -> Vec<Value> {
 
 /// Whether this device has a tool of that name.
 pub fn exists(name: &str) -> bool {
-    active().iter().any(|t| t.name == name)
+    brain_tools().iter().any(|t| t.name == name)
 }
 
 /// Shorten a tool result to at most `max` characters, keeping the start and the end (where errors and
@@ -598,13 +614,27 @@ pub fn is_done(call: &Value) -> bool {
 
 fn find(call: &Value) -> Option<&'static Tool> {
     let name = call["tool"].as_str()?;
-    active().into_iter().find(|t| t.name == name)
+    brain_tools().into_iter().find(|t| t.name == name)
 }
 
 /// Does this call bring in text that someone else wrote (a web page, a file, the
 /// clipboard, command output)? Such text can contain instructions meant to trick the assistant.
 pub fn reads_untrusted(call: &Value) -> bool {
     matches!(call["tool"].as_str(), Some("web_search" | "web_fetch" | "read_file" | "search_text" | "clipboard" | "run_command" | "adb_shell" | "find_files"))
+}
+
+/// Does this call bring the user's private content (files, clipboard, command output) into the conversation?
+pub fn reads_private(call: &Value) -> bool {
+    matches!(call["tool"].as_str(), Some("read_file" | "search_text" | "clipboard" | "run_command" | "adb_shell"))
+}
+
+/// What a call would send out to the internet, if it does.
+pub fn sends_out(call: &Value) -> Option<&str> {
+    match call["tool"].as_str()? {
+        "web_search" => call["args"]["query"].as_str(),
+        "web_fetch" | "open_url" => call["args"]["url"].as_str(),
+        _ => None,
+    }
 }
 
 /// Is this a call that saves something to long-term memory?
@@ -700,7 +730,7 @@ pub fn run_typed(calls: &[Value]) -> Run {
 fn run_trusted(call: &Value) -> Result<Outcome> {
     eprintln!("[tool call: {call}]");
     let name = call["tool"].as_str().context("no tool name")?;
-    let tool = active().into_iter().find(|t| t.name == name).with_context(|| format!("unknown tool {name:?}"))?;
+    let tool = find(call).with_context(|| format!("unknown tool {name:?}"))?;
     let text = match (tool.run)(&call["args"]) {
         Ok(t) => t,
         Err(e) if name == "read_file" && format!("{e:#}").contains("doesn't exist") => {
@@ -1093,7 +1123,7 @@ fn open_url(url: &str) -> Result<String> {
     Ok(format!("Opening {url}."))
 }
 
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join("ojp")
 }
@@ -1204,6 +1234,25 @@ pub fn now_text() -> String {
     get_time().map(|t| t.trim().to_string()).unwrap_or_default()
 }
 
+/// How much compressed-memory swap (zram) holds and what it costs, if there is any.
+fn zram_status(block: &Path) -> Option<String> {
+    let (mut stored, mut used) = (0.0, 0.0);
+    for dev in std::fs::read_dir(block).ok()?.flatten() {
+        if !dev.file_name().to_string_lossy().starts_with("zram") {
+            continue;
+        }
+        // mm_stat: original size, compressed size, memory used in all, ... (bytes)
+        let Ok(stat) = std::fs::read_to_string(dev.path().join("mm_stat")) else { continue };
+        let n: Vec<f64> = stat.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        if n.len() > 2 {
+            stored += n[0];
+            used += n[2];
+        }
+    }
+    let gb = |b: f64| b / 1_073_741_824.0;
+    (stored > 0.0).then(|| format!("zram (compressed swap in memory): holds {:.1} GB of data, squeezed into {:.1} GB of memory", gb(stored), gb(used)))
+}
+
 fn system_status() -> Result<String> {
     let mut parts = Vec::new();
     if cfg!(target_os = "android")
@@ -1216,7 +1265,16 @@ fn system_status() -> Result<String> {
             mem.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse().ok()
         };
         if let (Some(total), Some(avail)) = (kb("MemTotal:"), kb("MemAvailable:")) {
-            parts.push(format!("memory: {:.1} GB free out of {:.1} GB total", avail / 1e6, total / 1e6));
+            let gb = |kb: f64| kb / 1_048_576.0;
+            parts.push(format!("memory: {:.1} GB in use, {:.1} GB available, {:.1} GB total", gb(total - avail), gb(avail), gb(total)));
+            if let (Some(swap), Some(free)) = (kb("SwapTotal:"), kb("SwapFree:"))
+                && swap > 0.0
+            {
+                parts.push(format!("swap: {:.1} GB in use of {:.1} GB", gb(swap - free), gb(swap)));
+            }
+            if let Some(zram) = zram_status(Path::new("/sys/block")) {
+                parts.push(zram);
+            }
         }
     }
     if let Ok(load) = std::fs::read_to_string("/proc/loadavg")
@@ -1276,19 +1334,20 @@ fn find_files(query: &str) -> Result<String> {
     if query.is_empty() || !query.chars().all(|c| c.is_alphanumeric() || " ._-".contains(c)) {
         bail!("{query:?} isn't a simple file name to search for");
     }
-    let home = std::env::var("HOME").context("no home folder")?;
     // "packing list" should find packing-list.txt and packing_list.txt: the words may be joined any way.
     let pattern = format!("*{}*", query.split_whitespace().collect::<Vec<_>>().join("*"));
-    let out = capture(
-        "find",
-        &[
-            &home, "-maxdepth", "6", "(", "-name", ".*", "-o", "-name", "node_modules", "-o", "-name", "target", ")", "-prune",
-            "-o", "-iname", &pattern, "-print",
-        ],
-    )?;
+    let roots = ext::roots()?;
+    // Some folders can't be opened (find then exits with an error): what it did find still counts.
+    let found = Command::new("find")
+        .args(&roots)
+        .args(["-mindepth", "1", "-maxdepth", "6", "(", "-name", ".*", "-o", "-name", "node_modules", "-o", "-name", "target", ")", "-prune"])
+        .args(["-o", "-iname", &pattern, "-print"])
+        .output()
+        .context("couldn't run find")?;
+    let out = String::from_utf8_lossy(&found.stdout);
     let hits: Vec<String> = out.lines().take(8).map(|l| ext::shorten(Path::new(l))).collect();
     if hits.is_empty() {
-        return Ok(format!("No files matching {query:?} in your home folder."));
+        return Ok(format!("No files matching {query:?} in {}.", ext::roots_text()));
     }
     let total = out.lines().count();
     Ok(format!("{total} match(es){}:\n{}", if total > 8 { ", first 8" } else { "" }, hits.join("\n")))
@@ -1739,13 +1798,25 @@ mod tests {
     #[test]
     fn schemas_describe_every_tool_with_typed_arguments() {
         let schemas = schemas();
-        assert_eq!(schemas.len(), active().len());
+        assert_eq!(schemas.len(), brain_tools().len());
+        assert!(!system_prompt().contains("todo_add"), "the small models' prompt must not grow");
         let timer = schemas.iter().find(|s| s["function"]["name"] == "set_timer").unwrap();
         assert_eq!(timer["function"]["parameters"]["properties"]["minutes"]["type"], "integer");
         assert_eq!(timer["function"]["parameters"]["required"][0], "minutes");
         let mute = schemas.iter().find(|s| s["function"]["name"] == "mute").unwrap();
         assert_eq!(mute["function"]["parameters"]["properties"]["state"]["enum"][1], "off");
         assert!(exists("get_time") && !exists("launch_rockets"));
+    }
+
+    #[test]
+    fn zram_is_added_up() {
+        let dir = std::env::temp_dir().join(format!("ojp-zram-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("zram0")).unwrap();
+        std::fs::create_dir_all(dir.join("sda")).unwrap();
+        assert_eq!(zram_status(&dir), None);
+        std::fs::write(dir.join("zram0/mm_stat"), "9143881728 4407263510 4531838976 0 5056835584 15705 511460 577372\n").unwrap();
+        assert!(zram_status(&dir).unwrap().contains("holds 8.5 GB of data, squeezed into 4.2 GB"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

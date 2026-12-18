@@ -97,6 +97,8 @@ voices = "models/tts/voices.bin"
 # means pages you never asked for can reach the model. Addresses on your own
 # machine or network are always refused.
 internet = false
+# Folders outside your home folder the assistant daemon may also look in, e.g. ["/mnt/data"].
+folders = []
 
 [ui]
 # "system", "light" or "dark".
@@ -274,6 +276,7 @@ impl Default for Link {
 #[serde(default)]
 pub struct ToolsConfig {
     pub internet: bool,
+    pub folders: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

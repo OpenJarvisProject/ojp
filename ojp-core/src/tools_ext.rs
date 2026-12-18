@@ -2,7 +2,7 @@
 //! Everything here is built to be safe to hand to a small model that can be
 //! fooled by text it reads (a web page or a file can contain instructions):
 //!
-//! - Reading is limited to your home folder, with secrets (keys, browser
+//! - Reading is limited to your home folder (and `[tools] folders`), with secrets (keys, browser
 //!   profiles, password stores, .env files) always off limits.
 //! - Anything that changes something (writing a file, running a command)
 //!   is never done directly: the engine asks you first (see `Risk`).
@@ -36,6 +36,26 @@ fn policy() -> Policy {
     *POLICY.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Folders outside home the user has opened to the assistant (config `[tools] folders`).
+static FOLDERS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+pub fn set_folders(folders: &[PathBuf]) {
+    *FOLDERS.write().unwrap_or_else(|e| e.into_inner()) = folders.iter().filter_map(|f| f.canonicalize().ok()).filter(|f| f.is_dir()).collect();
+}
+
+/// The folders the assistant may look in: home, then the configured ones.
+pub fn roots() -> Result<Vec<PathBuf>> {
+    let mut roots = vec![home()?.canonicalize().context("home folder")?];
+    roots.extend(FOLDERS.read().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+    Ok(roots)
+}
+
+/// The same in words: "your home folder, /mnt/data".
+pub fn roots_text() -> String {
+    let more = FOLDERS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|f| f.display().to_string()).collect::<Vec<_>>();
+    std::iter::once("your home folder".to_string()).chain(more).collect::<Vec<_>>().join(", ")
+}
+
 fn home() -> Result<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()).context("no home folder")
 }
@@ -47,10 +67,19 @@ const SECRET_PATHS: &[&str] = &[
     ".config/ojp", ".local/share/ojp/chats", ".claude", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
 ];
 
-fn is_secret(path: &Path, home: &Path) -> bool {
-    let Ok(rel) = path.strip_prefix(home) else { return true };
+/// `root`: the folder (home or a configured one) the path was reached through. Outside home the secret
+/// folders count at any depth: a mounted disk may hold an old home folder.
+fn is_secret(path: &Path, root: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else { return true };
     if SECRET_PATHS.iter().any(|s| rel.starts_with(s)) {
         return true;
+    }
+    let is_home = home().ok().and_then(|h| h.canonicalize().ok()).is_some_and(|h| h == root);
+    if !is_home {
+        let whole = format!("{}/", path.display());
+        if SECRET_PATHS.iter().any(|s| whole.contains(&format!("/{s}/"))) {
+            return true;
+        }
     }
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     name == ".env"
@@ -94,10 +123,10 @@ pub fn resolve(input: &str) -> Result<PathBuf> {
         }
         resolved.push(part);
     }
-    if !resolved.starts_with(&home) {
-        bail!("{input:?} is outside your home folder, which I don't touch.");
-    }
-    if is_secret(&resolved, &home) {
+    let Some(root) = roots()?.into_iter().find(|r| resolved.starts_with(r)) else {
+        bail!("{input:?} is outside the folders I may use ({}); more can be added with `folders` under [tools] in the config.", roots_text());
+    };
+    if is_secret(&resolved, &root) {
         bail!("{input:?} looks like a private file or folder (keys, passwords, browser data), so I won't open it.");
     }
     Ok(resolved)
@@ -138,10 +167,10 @@ pub fn read_file(path: &str) -> Result<String> {
 pub fn list_dir(path: &str) -> Result<String> {
     let path = resolve(if path.trim().is_empty() { "~" } else { path })?;
     let read = std::fs::read_dir(&path).with_context(|| format!("{} isn't a folder I can open", shorten(&path)))?;
-    let home = home()?.canonicalize()?;
+    let root = roots()?.into_iter().find(|r| path.starts_with(r)).context("not a folder I may use")?;
     let mut entries: Vec<(bool, String)> = read
         .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && !is_secret(&e.path(), &home))
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && !is_secret(&e.path(), &root))
         .map(|e| (e.path().is_dir(), e.file_name().to_string_lossy().into_owned()))
         .collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
@@ -164,19 +193,19 @@ pub fn search_text(query: &str) -> Result<String> {
     // still finds the line "Rent 1200".
     let words: Vec<&str> = query.split_whitespace().filter(|w| w.chars().count() >= 3 || query.split_whitespace().count() == 1).collect();
     let words = if words.is_empty() { vec![query.as_str()] } else { words };
-    let home = home()?.canonicalize()?;
     let started = Instant::now();
     let mut hits: Vec<(usize, String)> = Vec::new();
     let mut files_seen = 0usize;
-    let mut stack = vec![(home.clone(), 0usize)];
-    'walk: while let Some((dir, depth)) = stack.pop() {
+    // Home is searched first (the last one pushed).
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = roots()?.into_iter().rev().map(|r| (r.clone(), r, 0)).collect();
+    'walk: while let Some((root, dir, depth)) = stack.pop() {
         let Ok(read) = std::fs::read_dir(&dir) else { continue };
         let mut entries: Vec<_> = read.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || is_secret(&path, &home) || matches!(name.as_str(), "node_modules" | "target" | "__pycache__" | "venv" | "SteamLibrary") {
+            if name.starts_with('.') || is_secret(&path, &root) || matches!(name.as_str(), "node_modules" | "target" | "__pycache__" | "venv" | "SteamLibrary" | "steamapps") {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };
@@ -185,7 +214,7 @@ pub fn search_text(query: &str) -> Result<String> {
             }
             if meta.is_dir() {
                 if depth < 6 {
-                    stack.push((path, depth + 1));
+                    stack.push((root.clone(), path, depth + 1));
                 }
             } else if meta.len() <= 1_000_000 {
                 files_seen += 1;
@@ -217,17 +246,73 @@ pub fn search_text(query: &str) -> Result<String> {
         }
     }
     if hits.is_empty() {
-        return Ok(format!("No text file in your home folder mentions {query:?}."));
+        return Ok(format!("No text file in {} mentions {query:?}.", roots_text()));
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0));
     let lines: Vec<String> = hits.into_iter().take(8).map(|(_, h)| h).collect();
     Ok(format!("Found in {} file(s):\n{}", lines.len(), lines.join("\n")))
 }
 
+/// The git projects in the folders the assistant may use, most recently used first.
+pub fn git_projects() -> Result<String> {
+    // Each folder on its own thread with its own time, so a big home folder doesn't use up a disk's share.
+    let scans: Vec<_> = roots()?.into_iter().map(|r| std::thread::spawn(move || find_projects(&r, Duration::from_secs(8)))).collect();
+    let mut found = Vec::new();
+    let mut cut_short = false;
+    for scan in scans {
+        let (projects, cut) = scan.join().unwrap_or_default();
+        found.extend(projects);
+        cut_short |= cut;
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    // A project reached through two folders (one inside the other) is listed once.
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|f| seen.insert(f.1.clone()));
+    let note = if cut_short { " (the search was stopped after 8 seconds, so there may be more)" } else { "" };
+    if found.is_empty() {
+        return Ok(format!("No git projects in {}{note}. Other places can be added with `folders` under [tools] in the config.", roots_text()));
+    }
+    let lines: Vec<&str> = found.iter().take(40).map(|f| f.1.as_str()).collect();
+    Ok(format!("{} git project(s) in {}{}{note}:\n{}", found.len(), roots_text(), if found.len() > 40 { ", first 40" } else { "" }, lines.join("\n")))
+}
+
+/// (last used, path and branch) of each project under `root`, nearest the top first, and whether time ran out.
+fn find_projects(root: &Path, limit: Duration) -> (Vec<(std::time::SystemTime, String)>, bool) {
+    let started = Instant::now();
+    let mut found = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        if started.elapsed() > limit {
+            return (found, true);
+        }
+        let git = dir.join(".git");
+        if git.exists() {
+            // These change with commits, checkouts and staging.
+            let used = ["index", "HEAD", "logs/HEAD"].iter().filter_map(|f| git.join(f).metadata().ok()?.modified().ok()).max();
+            let branch = std::fs::read_to_string(git.join("HEAD")).ok().and_then(|h| h.trim().strip_prefix("ref: refs/heads/").map(|b| format!(" (branch {b})"))).unwrap_or_default();
+            found.push((used.unwrap_or(std::time::UNIX_EPOCH), format!("{}{branch}", shorten(&dir))));
+            continue; // not the projects inside a project (submodules, vendored code)
+        }
+        if depth >= 6 {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let skip = name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "__pycache__" | "venv" | "SteamLibrary" | "steamapps");
+            if !skip && entry.file_type().is_ok_and(|t| t.is_dir()) && !is_secret(&entry.path(), root) {
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+    (found, false)
+}
+
 /// Describe what writing would do (shown to the user before they agree).
 pub fn write_plan(path: &str, text: &str) -> Result<String> {
     let resolved = resolve(path)?;
-    let hidden = resolved.strip_prefix(home()?.canonicalize()?).ok().is_some_and(|r| {
+    let root = roots()?.into_iter().find(|r| resolved.starts_with(r)).context("not a folder I may use")?;
+    let hidden = resolved.strip_prefix(root).ok().is_some_and(|r| {
         r.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
     });
     if hidden {
@@ -447,6 +532,27 @@ pub fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_folders_are_opened_but_their_secrets_are_not() {
+        let dir = std::env::temp_dir().join(format!("ojp-folders-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("code/app/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("code/app/vendored/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("oldhome/.ssh")).unwrap();
+        std::fs::write(dir.join("code/app/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(dir.join("code/app/readme.txt"), "hello").unwrap();
+        std::fs::write(dir.join("oldhome/.ssh/config"), "x").unwrap();
+        let file = dir.join("code/app/readme.txt");
+        assert!(resolve(file.to_str().unwrap()).is_err(), "closed until configured");
+        set_folders(std::slice::from_ref(&dir));
+        assert!(read_file(file.to_str().unwrap()).unwrap().contains("hello"));
+        assert!(resolve(dir.join("oldhome/.ssh/config").to_str().unwrap()).is_err(), "secrets stay closed at any depth");
+        assert!(resolve("/etc/passwd").is_err());
+        let (projects, cut) = find_projects(&dir.canonicalize().unwrap(), Duration::from_secs(5));
+        assert!(projects.len() == 1 && projects[0].1.ends_with("code/app (branch main)") && !cut, "{projects:?}");
+        set_folders(&[]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     use crate::TEST_ENV as ENV;
 
