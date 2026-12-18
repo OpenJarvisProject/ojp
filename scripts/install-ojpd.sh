@@ -56,7 +56,7 @@ fi
 # --- config: only add what isn't set yet ---
 mkdir -p "$(dirname "$conf")"
 touch "$conf"
-chmod 600 "$conf"  # it may hold a search key
+chmod 600 "$conf"
 backup=$conf.before-ojpd-$(date +%Y%m%d-%H%M%S)
 cp -p "$conf" "$backup"
 quote() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }

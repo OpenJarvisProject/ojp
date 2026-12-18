@@ -98,10 +98,8 @@ voices = "models/tts/voices.bin"
 # machine or network are always refused.
 internet = false
 # Your own search server (SearXNG, with "json" among its search formats) for web searches by the assistant
-# daemon. Without one it tries DuckDuckGo, which often refuses programs, and then Wikipedia.
+# daemon. Without one it uses Mwmbl (free, no account) and then Wikipedia.
 # search_url = "http://192.168.1.10:8080"
-# Or a key for Brave's search API (https://brave.com/search/api), which is made for programs.
-# brave_key = ""
 # Folders outside your home folder the assistant daemon may also look in, e.g. ["/mnt/data"].
 folders = []
 
@@ -283,7 +281,6 @@ pub struct ToolsConfig {
     pub internet: bool,
     pub folders: Vec<PathBuf>,
     pub search_url: Option<String>,
-    pub brave_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

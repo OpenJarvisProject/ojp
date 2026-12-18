@@ -430,40 +430,6 @@ pub fn set_search_url(url: Option<&str>) {
     *SEARCH_URL.write().unwrap_or_else(|e| e.into_inner()) = url.map(|u| u.trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
 }
 
-/// The user's own key for Brave's search API (config `[tools] brave_key`).
-static BRAVE_KEY: RwLock<Option<String>> = RwLock::new(None);
-
-pub fn set_brave_key(key: Option<&str>) {
-    *BRAVE_KEY.write().unwrap_or_else(|e| e.into_inner()) = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
-}
-
-/// Brave's API, not its website: the website asks programs to pass a captcha, and the API is its way in for them.
-/// The error is the reason in words, for the user.
-fn brave_search(base: &str, key: &str, q: &str) -> std::result::Result<Vec<Found>, String> {
-    // No redirects, so the key only ever goes to Brave.
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(12))).max_redirects(0).build().into();
-    let url = format!("{base}/res/v1/web/search?count=5&text_decorations=false&q={q}");
-    let mut response = agent.get(&url).header("Accept", "application/json").header("X-Subscription-Token", key).call().map_err(|e| match e {
-        ureq::Error::StatusCode(401 | 403 | 422) => "Brave search refused the request (is brave_key in the config right?)".to_string(),
-        ureq::Error::StatusCode(402 | 429) => "Brave search's limit is used up for now".to_string(),
-        ureq::Error::StatusCode(n) => format!("Brave search failed (error {n})"),
-        _ => "Brave search couldn't be reached".to_string(),
-    })?;
-    let body = response.body_mut().with_config().limit(1_500_000).read_to_string().map_err(|_| "Brave search's answer couldn't be read".to_string())?;
-    parse_brave(&body).ok_or_else(|| "Brave search's answer wasn't understood".to_string())
-}
-
-/// No `web` part means nothing was found.
-fn parse_brave(body: &str) -> Option<Vec<Found>> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    if v["type"] != "search" {
-        return None;
-    }
-    let s = |r: &serde_json::Value, k: &str| html_to_text(r[k].as_str().unwrap_or(""));
-    let found = v["web"]["results"].as_array().into_iter().flatten();
-    Some(found.map(|r| (s(r, "title"), r["url"].as_str().unwrap_or("").to_string(), s(r, "description"))).filter(|r| r.1.starts_with("http")).collect())
-}
-
 pub fn web_search(query: &str) -> Result<String> {
     require_internet()?;
     let q = percent_encode(query.trim());
@@ -472,39 +438,29 @@ pub fn web_search(query: &str) -> Result<String> {
         let body = get_page(&format!("{server}/search?format=json&q={q}")).with_context(|| format!("the search server {server} (is its JSON format turned on?)"))?;
         return Ok(list_results(query, &parse_searxng(&body).context("the search server's answer isn't SearXNG JSON")?));
     }
-    let mut failed = String::new();
-    if let Some(key) = BRAVE_KEY.read().unwrap_or_else(|e| e.into_inner()).clone() {
-        match brave_search("https://api.search.brave.com", &key, &q) {
-            Ok(results) => return Ok(list_results(query, &results)),
-            Err(why) => failed = format!("{why}. "),
+    // Mwmbl is a non-profit search engine whose API is open to programs without a key (1,000 searches a
+    // month for each internet connection). Its index is small, so Wikipedia fills in when it has nothing.
+    let mwmbl = get_page(&format!("https://api.mwmbl.org/api/v2/search/?q={q}"));
+    let missing = match mwmbl.as_deref().map(parse_searxng) {
+        Ok(Some(results)) if !results.is_empty() => {
+            return Ok(format!("{}\n(From Mwmbl, a small search engine: some of these may be old or off-topic.)", list_results(query, &results)));
         }
-    }
-    let blocked = match http_get(&format!("https://html.duckduckgo.com/html/?q={q}")) {
-        Ok(body) => {
-            let results = parse_search_results(&body);
-            if !results.is_empty() || !is_challenge(&body) {
-                return Ok(format!("{failed}{}", list_results(query, &results)));
-            }
-            "DuckDuckGo refused this automated search (it wants a person to solve a puzzle)"
-        }
-        Err(_) => "DuckDuckGo couldn't be reached",
+        Ok(Some(_)) => "The web search (Mwmbl) found nothing",
+        Ok(None) => "The web search's (Mwmbl's) answer wasn't understood",
+        Err(e) if matches!(e.downcast_ref(), Some(ureq::Error::StatusCode(402 | 403 | 429))) => "The web search (Mwmbl) turned this down, most likely because its free searches are used up for now",
+        Err(_) => "The web search (Mwmbl) couldn't be reached",
     };
-    // Wikipedia's search is open to programs. It isn't the whole web, and the answer says so.
     let url = format!("https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=5&srsearch={q}");
-    let results = http_get(&url).ok().and_then(|b| parse_wikipedia(&b)).unwrap_or_default();
-    if results.is_empty() {
-        bail!("{failed}{blocked}, and Wikipedia has nothing on it. Full web search needs a working brave_key (Brave's search API) or search_url (a SearXNG server) under [tools] in the config.");
+    match http_get(&url).ok().and_then(|b| parse_wikipedia(&b)) {
+        Some(results) if !results.is_empty() => Ok(format!("{missing}, so these are from Wikipedia only.\n{}", list_results(query, &results))),
+        Some(_) => Ok(format!("{missing}, and Wikipedia has nothing on {query:?}.")),
+        None => bail!("{missing}, and Wikipedia couldn't be reached"),
     }
-    Ok(format!("{failed}{blocked}, so these are from Wikipedia only (full web search needs a working brave_key or search_url under [tools] in the config).\n{}", list_results(query, &results)))
-}
-
-/// DuckDuckGo's "are you human" page, which has no results in it.
-fn is_challenge(html: &str) -> bool {
-    html.contains("anomaly-modal") || html.contains("complete the following challenge")
 }
 
 type Found = (String, String, String);
 
+/// SearXNG's JSON, which Mwmbl's has the same shape as.
 fn parse_searxng(body: &str) -> Option<Vec<Found>> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let s = |r: &serde_json::Value, k: &str| r[k].as_str().unwrap_or("").trim().to_string();
@@ -531,60 +487,6 @@ fn list_results(query: &str, results: &[Found]) -> String {
 
 fn percent_encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(if b[i] == b'+' { b' ' } else { b[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// (title, url, snippet) from DuckDuckGo's plain-HTML result page.
-pub fn parse_search_results(html: &str) -> Vec<(String, String, String)> {
-    let mut results = Vec::new();
-    let mut rest = html;
-    while let Some(i) = rest.find("class=\"result__a\"") {
-        rest = &rest[i..];
-        let href = attr(rest, "href").unwrap_or_default();
-        let title = rest.find('>').map(|s| html_to_text(rest[s + 1..].split("</a>").next().unwrap_or(""))).unwrap_or_default();
-        let url = match href.split_once("uddg=") {
-            Some((_, enc)) => percent_decode(enc.split('&').next().unwrap_or("")),
-            None => href.clone(),
-        };
-        let next = rest[1..].find("class=\"result__a\"").map_or(rest.len(), |n| n + 1);
-        let snippet = rest[..next]
-            .find("class=\"result__snippet\"")
-            .and_then(|s| rest[s..].find('>').map(|g| html_to_text(rest[s + g + 1..].split("</a>").next().unwrap_or(""))))
-            .unwrap_or_default();
-        if !title.is_empty() && url.starts_with("http") {
-            results.push((title, url, snippet));
-        }
-        rest = &rest[next.min(rest.len())..];
-        if rest.is_empty() {
-            break;
-        }
-    }
-    results
-}
-
-fn attr(tag_start: &str, name: &str) -> Option<String> {
-    let end = tag_start.find('>')?;
-    let tag = &tag_start[..end];
-    let key = format!("{name}=\"");
-    let i = tag.find(&key)? + key.len();
-    Some(tag[i..].split('"').next()?.to_string())
 }
 
 /// Readable text from HTML: drops scripts, styles and tags, decodes common entities.
@@ -631,47 +533,27 @@ pub fn html_to_text(html: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Uses the network and one of the month's free searches: `cargo test -- --ignored live_search`.
     #[test]
-    fn search_answers_are_read_and_a_puzzle_is_not_no_results() {
+    #[ignore]
+    fn live_search() {
+        set_policy(Policy { internet: true });
+        let answer = web_search("slint rust gui").unwrap();
+        println!("{answer}\n---\n{}", web_search("zqxv blorptang nonsense").unwrap());
+        assert!(answer.contains("Mwmbl, a small") && answer.contains("http"));
+    }
+
+    #[test]
+    fn search_answers_are_read() {
         let searx = r#"{"query":"x","results":[{"title":"Slint","url":"https://slint.dev","content":"A toolkit"},{"title":"bad","url":"","content":""}]}"#;
         assert_eq!(parse_searxng(searx).unwrap(), vec![("Slint".into(), "https://slint.dev".into(), "A toolkit".into())]);
         assert!(parse_searxng("<html>").is_none());
-        let brave = r#"{"type":"search","web":{"results":[{"title":"Slint &amp; Rust","url":"https://slint.dev","description":"A <strong>toolkit</strong>"}]}}"#;
-        assert_eq!(parse_brave(brave).unwrap(), vec![("Slint & Rust".into(), "https://slint.dev".into(), "A toolkit".into())]);
-        assert!(parse_brave(r#"{"type":"search"}"#).unwrap().is_empty());
-        assert!(parse_brave(r#"{"type":"ErrorResponse"}"#).is_none() && parse_brave("<html>").is_none());
+        let mwmbl = r#"{"query":"x","number_of_results":1,"results":[{"url":"https://lib.rs/slint","title":"Slint","title_highlights":["Slint"],"content":" A toolkit","engine":"mwmbl","score":1.0}],"monthly_usage":1,"monthly_limit":1000}"#;
+        assert_eq!(parse_searxng(mwmbl).unwrap(), vec![("Slint".into(), "https://lib.rs/slint".into(), "A toolkit".into())]);
         let wiki = r#"{"query":{"search":[{"title":"Rust (programming language)","snippet":"<span class=\"searchmatch\">Rust</span> is fast"}]}}"#;
         let found = parse_wikipedia(wiki).unwrap();
         assert_eq!(found[0].1, "https://en.wikipedia.org/wiki/Rust_%28programming_language%29");
         assert!(found[0].2.contains("is fast") && !found[0].2.contains('<'));
-        assert!(is_challenge("<p>Please complete the following challenge to confirm"));
-        assert!(!is_challenge("<div class=\"no-results\">No results.</div>"));
-    }
-
-    #[test]
-    fn brave_gets_the_key_and_its_refusals_are_explained() {
-        use std::io::{Read, Write};
-        let ask = |status: &'static str, body: &'static str| {
-            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let base = format!("http://{}", server.local_addr().unwrap());
-            let seen = std::thread::spawn(move || {
-                let (mut s, _) = server.accept().unwrap();
-                let (mut got, mut buf) = (Vec::new(), [0u8; 2048]);
-                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = s.read(&mut buf).unwrap();
-                    assert!(n > 0);
-                    got.extend_from_slice(&buf[..n]);
-                }
-                write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                String::from_utf8_lossy(&got).to_lowercase()
-            });
-            (brave_search(&base, "k123", "slint%20gui"), seen.join().unwrap())
-        };
-        let (found, seen) = ask("200 OK", r#"{"type":"search","web":{"results":[{"title":"S","url":"https://slint.dev","description":"d"}]}}"#);
-        assert_eq!(found.unwrap().len(), 1);
-        assert!(seen.contains("q=slint%20gui") && seen.contains("x-subscription-token: k123"), "{seen}");
-        assert!(ask("422 Unprocessable Entity", "{}").0.unwrap_err().contains("brave_key"));
-        assert!(ask("429 Too Many Requests", "{}").0.unwrap_err().contains("limit"));
     }
 
     #[test]
@@ -799,12 +681,4 @@ mod tests {
         assert_eq!(html_to_text(html), "Hi & welcome\nFirst line\nSecond bold it's");
     }
 
-    #[test]
-    fn search_results_are_parsed() {
-        let html = r#"<div class="result"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.rust-lang.org%2F&amp;rut=abc">Rust <b>Programming</b> Language</a><a class="result__snippet" href="x">A language empowering everyone.</a></div><div class="result"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fbook%2F&amp;rut=def">The Book</a><a class="result__snippet" href="y">Learn Rust.</a></div>"#;
-        let r = parse_search_results(html);
-        assert_eq!(r.len(), 2);
-        assert_eq!(r[0], ("Rust Programming Language".into(), "https://www.rust-lang.org/".into(), "A language empowering everyone.".into()));
-        assert_eq!(r[1].1, "https://doc.rust-lang.org/book/");
-    }
 }

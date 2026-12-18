@@ -84,16 +84,11 @@ Files in your home folder, and in `[tools] folders = ["/mnt/data"]`. Keys, passw
 profiles are never opened. Web access is off until `[tools] internet = true`; once it has read
 something of yours in a conversation, it asks before sending anything to the web.
 
-Web search: DuckDuckGo often answers programs with a puzzle for people, and then only Wikipedia is
-searched (the assistant says so). For full web search, either:
-
-- get a key for [Brave's search API](https://brave.com/search/api) and set `[tools] brave_key = "..."`
-  (searches then go to Brave under your account; it has a monthly free credit and charges past it, so
-  set a spending limit there), or
-- run a [SearXNG](https://docs.searxng.org) server with `json` in its `search.formats` and set
-  `[tools] search_url = "http://host:port"`. It is used first if both are set.
-
-Restart after changing the config: `systemctl --user restart ojpd`.
+Web search is free and needs no account: searches go to [Mwmbl](https://mwmbl.org), a non-profit search
+engine open to programs (1,000 searches a month for each internet connection), and to Wikipedia when
+Mwmbl has nothing. Mwmbl is small, so some results are old or off-topic. If you run your own
+[SearXNG](https://docs.searxng.org) with `json` in its `search.formats`, set
+`[tools] search_url = "http://host:port"` and it is used instead.
 
 ## Running it
 
