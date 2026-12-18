@@ -140,6 +140,52 @@ fn active() -> Vec<&'static Tool> {
     if crate::tools_ext::internet_on() { all } else { all.into_iter().filter(|t| !matches!(t.name, "web_search" | "web_fetch")).collect() }
 }
 
+/// The tools this device has, in the OpenAI function-calling format that larger models
+/// (and llama-server) understand natively: `[{"type": "function", "function": {...}}]`.
+/// Generated from the same registry as the small-model prompt, so both paths always offer the same tools.
+pub fn schemas() -> Vec<Value> {
+    active()
+        .into_iter()
+        .map(|t| {
+            let mut properties = serde_json::Map::new();
+            for a in t.args {
+                let schema = match &a.kind {
+                    ArgKind::Int { max } => serde_json::json!({"type": "integer", "minimum": 0, "maximum": max}),
+                    ArgKind::Text { max } => serde_json::json!({"type": "string", "maxLength": max}),
+                    ArgKind::Choice(c) => serde_json::json!({"type": "string", "enum": c}),
+                };
+                properties.insert(a.name.to_string(), schema);
+            }
+            let required: Vec<&str> = t.args.iter().map(|a| a.name).collect();
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.doc,
+                    "parameters": {"type": "object", "properties": properties, "required": required},
+                },
+            })
+        })
+        .collect()
+}
+
+/// Whether this device has a tool of that name.
+pub fn exists(name: &str) -> bool {
+    active().iter().any(|t| t.name == name)
+}
+
+/// Shorten a tool result to at most `max` characters, keeping the start and the end (where errors and
+/// totals usually are) and saying how much was left out.
+pub fn clip(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max * 2 / 3).collect();
+    let tail: String = text.chars().skip(n - max / 3).collect();
+    format!("{head}\n[... {} characters left out ...]\n{tail}", n - head.chars().count() - tail.chars().count())
+}
+
 /// The tool-use instructions given to the model, generated from the registry.
 pub fn system_prompt() -> String {
     system_prompt_for(false)
@@ -1153,6 +1199,11 @@ fn get_time() -> Result<String> {
     capture("date", &["+%A, %B %-d, %Y, %-I:%M %p"])
 }
 
+/// The current date and time in words, for a system prompt ("" if it can't be read).
+pub fn now_text() -> String {
+    get_time().map(|t| t.trim().to_string()).unwrap_or_default()
+}
+
 fn system_status() -> Result<String> {
     let mut parts = Vec::new();
     if cfg!(target_os = "android")
@@ -1683,6 +1734,26 @@ mod tests {
         assert!(typed.contains("\"hi\"") && typed.contains("own keyboard"), "{typed}");
         assert!(needs_confirmation(&json!({"tool": "list_windows", "args": {}})).is_none());
         assert!(needs_confirmation(&json!({"tool": "scroll_window", "args": {"window": "x", "direction": "down"}})).is_none());
+    }
+
+    #[test]
+    fn schemas_describe_every_tool_with_typed_arguments() {
+        let schemas = schemas();
+        assert_eq!(schemas.len(), active().len());
+        let timer = schemas.iter().find(|s| s["function"]["name"] == "set_timer").unwrap();
+        assert_eq!(timer["function"]["parameters"]["properties"]["minutes"]["type"], "integer");
+        assert_eq!(timer["function"]["parameters"]["required"][0], "minutes");
+        let mute = schemas.iter().find(|s| s["function"]["name"] == "mute").unwrap();
+        assert_eq!(mute["function"]["parameters"]["properties"]["state"]["enum"][1], "off");
+        assert!(exists("get_time") && !exists("launch_rockets"));
+    }
+
+    #[test]
+    fn clip_keeps_both_ends() {
+        let text = format!("{}END", "a".repeat(100));
+        let c = clip(&text, 30);
+        assert!(c.starts_with("aaaa") && c.ends_with("END") && c.contains("left out"));
+        assert_eq!(clip("short", 30), "short");
     }
 
     #[test]

@@ -108,6 +108,40 @@ material = false
 # Android: open the keyboard by itself when you come back to the app (otherwise tap the text box).
 keyboard_on_return = false
 
+[brain]
+# The assistant daemon (ojpd) uses a larger model through llama.cpp's llama-server, which it starts and stops
+# itself: loaded when a request comes, unloaded after a while with nothing to do. It picks the first tier
+# below that fits in the graphics card's free memory when it loads, so a smaller model is used while a game
+# holds part of the card. With no tier that fits (or no graphics card it can measure) it uses the last tier.
+# Leave tiers empty to use the in-process models above instead (the old pipeline).
+# server = "llama-server"   # path to llama-server, or its name on PATH
+# port = 18080
+# url = "http://127.0.0.1:8080"   # use a server you run yourself instead (ojpd then never starts or stops it)
+# idle_unload_minutes = 10
+# max_steps = 20             # tool rounds per request before it stops and reports
+#
+# [[brain.tiers]]
+# name = "8B"
+# model = "models/Qwen3-8B-IQ4_XS.gguf"
+# min_free_vram_mb = 5200    # free graphics memory needed to load this tier (model + context + margin)
+# gpu_layers = 99
+# context = 8192
+# thinking = false           # Qwen3-style "thinking" off: faster replies
+#
+# [[brain.tiers]]
+# name = "4B"
+# model = "models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+# min_free_vram_mb = 3300
+# gpu_layers = 99
+# context = 8192
+#
+# [[brain.tiers]]
+# name = "CPU"
+# model = "models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+# gpu_layers = 0
+# context = 4096
+# threads = 4
+
 [download]
 # Where the app fetches a model whose file above is missing (first run:
 # the "Download" button). Each is verified against its SHA-256 before use.
@@ -140,6 +174,49 @@ pub struct Config {
     pub tts: Tts,
     pub tools: ToolsConfig,
     pub link: Link,
+    pub brain: Brain,
+}
+
+/// `[brain]`: the larger model the assistant daemon (ojpd) runs through llama-server. See DEFAULT_CONFIG.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Brain {
+    pub server: String,
+    pub port: u16,
+    pub url: Option<String>,
+    pub idle_unload_minutes: u64,
+    pub max_steps: usize,
+    pub tiers: Vec<BrainTier>,
+}
+
+impl Default for Brain {
+    fn default() -> Self {
+        Brain { server: "llama-server".into(), port: 18080, url: None, idle_unload_minutes: 10, max_steps: 20, tiers: Vec::new() }
+    }
+}
+
+/// One model the daemon may load, and how much free graphics memory it needs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BrainTier {
+    pub name: String,
+    pub model: PathBuf,
+    /// Free graphics memory (MB) needed to load it; 0 = always fits (a CPU tier).
+    pub min_free_vram_mb: u64,
+    pub gpu_layers: i32,
+    pub context: u32,
+    /// CPU threads (0 = llama-server's default).
+    pub threads: u32,
+    /// Let Qwen3-style models think before answering (slower).
+    pub thinking: bool,
+    /// Extra llama-server arguments, passed as they are.
+    pub extra_args: Vec<String>,
+}
+
+impl Default for BrainTier {
+    fn default() -> Self {
+        BrainTier { name: String::new(), model: PathBuf::new(), min_free_vram_mb: 0, gpu_layers: 99, context: 8192, threads: 0, thinking: false, extra_args: Vec::new() }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -340,7 +417,7 @@ pub struct Download {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { persona: Persona::default(), models: Models::default(), download: Download::default(), ui: Ui::default(), tts: Tts::default(), tools: ToolsConfig::default(), link: Link::default() }
+        Config { persona: Persona::default(), models: Models::default(), download: Download::default(), ui: Ui::default(), tts: Tts::default(), tools: ToolsConfig::default(), link: Link::default(), brain: Brain::default() }
     }
 }
 
@@ -444,6 +521,14 @@ impl Config {
             self.models.chat_template = "chatml-nothink".into();
             self.download.router = Some(url.into());
             self.download.router_sha256 = Some(sha.into());
+        }
+        for tier in &mut self.brain.tiers {
+            if tier.model.is_relative() {
+                tier.model = base.join(&tier.model);
+            }
+            if tier.name.is_empty() {
+                tier.name = tier.model.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            }
         }
         if self.tts.moss_dir.as_os_str().is_empty() {
             self.tts.moss_dir = data_dir.join("moss");

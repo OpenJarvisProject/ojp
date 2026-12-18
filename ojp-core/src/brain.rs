@@ -1,0 +1,403 @@
+//! The daemon's brain: a larger model served by llama.cpp's `llama-server`, spoken to through the
+//! OpenAI-compatible chat API with native tool calls.
+//!
+//! [`Brain`] starts the server itself when a request needs it and stops it after a while with nothing
+//! to do, so the model only holds the graphics card while it is being used. When it starts the server it
+//! picks the first configured tier that fits in the card's free memory (a smaller model while a game holds
+//! part of the card), and the last tier when none fits. With `[brain] url` set it uses a server the user
+//! runs themselves and never starts or stops anything.
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use crate::config::{Brain as BrainConfig, BrainTier};
+
+/// Free graphics memory in MB, summed over the cards this can measure (AMD and Intel through sysfs,
+/// NVIDIA through `nvidia-smi`). None when there is no card it can measure.
+pub fn free_vram_mb() -> Option<u64> {
+    let mut total: Option<u64> = None;
+    if let Ok(cards) = std::fs::read_dir("/sys/class/drm") {
+        for card in cards.flatten() {
+            let name = card.file_name();
+            let name = name.to_string_lossy();
+            // card0, card1 ...: not the connectors (card0-DP-1).
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let dev = card.path().join("device");
+            let read = |f: &str| std::fs::read_to_string(dev.join(f)).ok().and_then(|s| s.trim().parse::<u64>().ok());
+            if let (Some(all), Some(used)) = (read("mem_info_vram_total"), read("mem_info_vram_used")) {
+                *total.get_or_insert(0) += all.saturating_sub(used) / (1024 * 1024);
+            }
+        }
+    }
+    if total.is_none()
+        && let Ok(out) = Command::new("nvidia-smi").args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"]).output()
+        && out.status.success()
+    {
+        let sum: u64 = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse::<u64>().ok()).sum();
+        total = Some(sum);
+    }
+    total
+}
+
+/// The tier to load: the first whose memory need fits in `free` (None = unknown: only tiers that need
+/// no graphics memory fit), else the last one.
+pub fn pick_tier(tiers: &[BrainTier], free: Option<u64>) -> Option<usize> {
+    if tiers.is_empty() {
+        return None;
+    }
+    let fits = |t: &BrainTier| t.min_free_vram_mb == 0 || free.is_some_and(|f| f >= t.min_free_vram_mb);
+    Some(tiers.iter().position(fits).unwrap_or(tiers.len() - 1))
+}
+
+/// One reply from the model: text, tool calls, or both.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Reply {
+    pub content: String,
+    /// (id, name, arguments as the model wrote them: normally a JSON object in a string)
+    pub tool_calls: Vec<(String, String, String)>,
+    /// Tokens generated, and generation speed, when the server reports them.
+    pub tokens: Option<u64>,
+    pub tokens_per_second: Option<f64>,
+}
+
+impl Reply {
+    /// The reply as a chat message, to append to the conversation.
+    pub fn to_message(&self) -> Value {
+        let mut m = json!({"role": "assistant", "content": self.content});
+        if !self.tool_calls.is_empty() {
+            m["tool_calls"] = self
+                .tool_calls
+                .iter()
+                .map(|(id, name, args)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}))
+                .collect();
+        }
+        m
+    }
+}
+
+/// A llama-server this brain started, and what it is running.
+struct Running {
+    child: Child,
+    tier: usize,
+}
+
+pub struct Brain {
+    config: BrainConfig,
+    running: Option<Running>,
+    last_used: Instant,
+    http: ureq::Agent,
+}
+
+impl Brain {
+    pub fn new(config: BrainConfig) -> Brain {
+        let http = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(5)))
+            // Covers a whole streamed reply: up to 1,500 tokens, minutes on a CPU tier.
+            .timeout_recv_body(Some(Duration::from_secs(600)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        Brain { config, running: None, last_used: Instant::now(), http }
+    }
+
+    /// Whether there is anything to run (a server URL or at least one tier).
+    pub fn configured(&self) -> bool {
+        self.config.url.is_some() || !self.config.tiers.is_empty()
+    }
+
+    fn base_url(&self) -> String {
+        match &self.config.url {
+            Some(u) => u.trim_end_matches('/').to_string(),
+            None => format!("http://127.0.0.1:{}", self.config.port),
+        }
+    }
+
+    /// The tier that is loaded now, if this brain started one.
+    pub fn loaded(&self) -> Option<&BrainTier> {
+        self.running.as_ref().map(|r| &self.config.tiers[r.tier])
+    }
+
+    /// A line for status displays: what runs where.
+    pub fn describe(&self) -> String {
+        if let Some(url) = &self.config.url {
+            return format!("using the server at {url}");
+        }
+        match self.loaded() {
+            Some(t) => format!("{} loaded ({})", t.name, t.model.display()),
+            None if self.config.tiers.is_empty() => "no brain configured ([brain] tiers in config.toml)".into(),
+            None => format!("not loaded; tiers: {}", self.config.tiers.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")),
+        }
+    }
+
+    /// Whether Qwen3-style thinking is wanted for the loaded tier.
+    fn thinking(&self) -> bool {
+        self.loaded().is_some_and(|t| t.thinking)
+    }
+
+    /// Make sure a server is up, starting one if needed; `notice` hears what is happening.
+    pub fn ensure(&mut self, notice: &mut dyn FnMut(String)) -> Result<()> {
+        self.last_used = Instant::now();
+        if self.config.url.is_some() {
+            return Ok(());
+        }
+        if let Some(r) = &mut self.running {
+            match r.child.try_wait() {
+                Ok(None) => return Ok(()),
+                _ => {
+                    notice("the model server had stopped; starting it again".into());
+                    self.running = None;
+                }
+            }
+        }
+        let free = free_vram_mb();
+        let Some(index) = pick_tier(&self.config.tiers, free) else {
+            bail!("no brain is configured: add [brain] tiers (or a url) to config.toml");
+        };
+        let tier = self.config.tiers[index].clone();
+        if !tier.model.exists() {
+            bail!("the {} model isn't there: {}", tier.name, tier.model.display());
+        }
+        notice(format!(
+            "loading the {} model{}",
+            tier.name,
+            free.map_or_else(String::new, |f| format!(" ({f} MB of graphics memory free)"))
+        ));
+        let child = self.spawn(&tier)?;
+        self.running = Some(Running { child, tier: index });
+        let started = Instant::now();
+        loop {
+            if self.healthy() {
+                notice(format!("{} ready in {:.1} s", tier.name, started.elapsed().as_secs_f32()));
+                return Ok(());
+            }
+            if let Some(r) = &mut self.running
+                && let Ok(Some(status)) = r.child.try_wait()
+            {
+                self.running = None;
+                bail!("the model server stopped while loading ({status}); see {}", log_path().display());
+            }
+            if started.elapsed() > Duration::from_secs(180) {
+                self.unload();
+                bail!("the model server didn't get ready within 3 minutes");
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    fn spawn(&self, tier: &BrainTier) -> Result<Child> {
+        let mut cmd = Command::new(&self.config.server);
+        cmd.arg("-m").arg(&tier.model);
+        cmd.args(["--jinja", "--host", "127.0.0.1", "--port", &self.config.port.to_string()]);
+        cmd.args(["-c", &tier.context.to_string(), "-ngl", &tier.gpu_layers.to_string()]);
+        if tier.gpu_layers > 0 {
+            // Flash attention and an 8-bit cache: measured on an RX 580, they keep an 8B model inside the card's
+            // memory at long contexts (without them it spilled out and slowed to a third).
+            cmd.args(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"]);
+        } else {
+            cmd.args(["--device", "none"]);
+        }
+        if tier.threads > 0 {
+            cmd.args(["-t", &tier.threads.to_string()]);
+        }
+        cmd.args(&tier.extra_args);
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path()).context("opening the server log")?;
+        cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        cmd.spawn().with_context(|| format!("starting {} (is llama.cpp's llama-server installed? set [brain] server)", self.config.server))
+    }
+
+    fn healthy(&self) -> bool {
+        self.http.get(format!("{}/health", self.base_url())).call().is_ok_and(|r| r.status() == 200)
+    }
+
+    /// Stop the server this brain started (if any), freeing the graphics card.
+    pub fn unload(&mut self) {
+        if let Some(mut r) = self.running.take() {
+            let _ = r.child.kill();
+            let _ = r.child.wait();
+        }
+    }
+
+    /// Unload if nothing has used the model for the configured time. Returns true if it unloaded.
+    pub fn unload_if_idle(&mut self) -> bool {
+        let limit = Duration::from_secs(self.config.idle_unload_minutes.max(1) * 60);
+        if self.running.is_some() && self.last_used.elapsed() > limit {
+            self.unload();
+            return true;
+        }
+        false
+    }
+
+    /// Ask the model for the next message of `messages`, offering `tools`. Text is streamed to `on_text`
+    /// as it arrives. Setting `stop` ends the reply early (what arrived so far is returned).
+    pub fn chat(&mut self, messages: &[Value], tools: &[Value], stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+        self.last_used = Instant::now();
+        let mut body = json!({
+            "messages": messages,
+            "stream": true,
+            "temperature": 0.3,
+            "max_tokens": 1500,
+            "chat_template_kwargs": {"enable_thinking": self.thinking()},
+        });
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools.to_vec());
+        }
+        let response = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.base_url()))
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .context("the model server didn't answer")?;
+        let status = response.status();
+        let reader = BufReader::new(response.into_body().into_reader());
+        if status != 200 {
+            let text: String = reader.lines().map_while(Result::ok).collect::<Vec<_>>().join(" ");
+            bail!("the model server said {status}: {}", text.chars().take(300).collect::<String>());
+        }
+        let reply = read_stream(reader, stop, on_text)?;
+        self.last_used = Instant::now();
+        Ok(reply)
+    }
+}
+
+impl Drop for Brain {
+    fn drop(&mut self) {
+        self.unload();
+    }
+}
+
+/// Where llama-server's own output goes.
+pub fn log_path() -> std::path::PathBuf {
+    let (_, data) = crate::config::desktop_paths();
+    let _ = std::fs::create_dir_all(&data);
+    data.join("llama-server.log")
+}
+
+/// Read an OpenAI-style server-sent-event stream (`data: {...}` lines, ending with `data: [DONE]`) into one
+/// reply. Tool calls arrive in pieces keyed by `index`: the name once, the arguments in fragments.
+pub fn read_stream(reader: impl BufRead, stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+    let mut reply = Reply::default();
+    let mut calls: Vec<(String, String, String)> = Vec::new();
+    for line in reader.lines() {
+        if stop.load(Ordering::Relaxed) {
+            break; // dropping the connection makes llama-server stop generating
+        }
+        let line = line.context("reading the model's reply")?;
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
+        if let Some(err) = chunk.get("error") {
+            bail!("the model server reported an error: {}", err["message"].as_str().unwrap_or(&err.to_string()));
+        }
+        if let Some(t) = chunk.get("timings") {
+            reply.tokens = t["predicted_n"].as_u64().or(reply.tokens);
+            reply.tokens_per_second = t["predicted_per_second"].as_f64().or(reply.tokens_per_second);
+        }
+        let Some(delta) = chunk["choices"].get(0).map(|c| &c["delta"]) else { continue };
+        if let Some(text) = delta["content"].as_str()
+            && !text.is_empty()
+        {
+            reply.content.push_str(text);
+            on_text(text);
+        }
+        if let Some(parts) = delta["tool_calls"].as_array() {
+            for part in parts {
+                let index = part["index"].as_u64().unwrap_or(calls.len() as u64) as usize;
+                while calls.len() <= index {
+                    calls.push(Default::default());
+                }
+                let call = &mut calls[index];
+                if let Some(id) = part["id"].as_str() {
+                    call.0 = id.to_string();
+                }
+                if let Some(name) = part["function"]["name"].as_str() {
+                    call.1.push_str(name);
+                }
+                if let Some(args) = part["function"]["arguments"].as_str() {
+                    call.2.push_str(args);
+                }
+            }
+        }
+    }
+    for (i, c) in calls.iter_mut().enumerate() {
+        if c.0.is_empty() {
+            c.0 = format!("call_{i}");
+        }
+    }
+    reply.tool_calls = calls.into_iter().filter(|c| !c.1.is_empty()).collect();
+    Ok(reply)
+}
+
+/// Whether `path` looks like a model file this brain could load (for status checks and tests).
+pub fn is_model(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "gguf") && path.exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tier(name: &str, need: u64) -> BrainTier {
+        BrainTier { name: name.into(), min_free_vram_mb: need, ..Default::default() }
+    }
+
+    #[test]
+    fn picks_the_biggest_tier_that_fits() {
+        let tiers = [tier("8B", 5200), tier("4B", 3300), tier("CPU", 0)];
+        assert_eq!(pick_tier(&tiers, Some(6000)), Some(0));
+        assert_eq!(pick_tier(&tiers, Some(4000)), Some(1));
+        assert_eq!(pick_tier(&tiers, Some(500)), Some(2));
+        // No card it can measure: only a tier that needs no graphics memory.
+        assert_eq!(pick_tier(&tiers, None), Some(2));
+        // Nothing fits and there is no CPU tier: the last (smallest) one is tried anyway.
+        assert_eq!(pick_tier(&tiers[..2], Some(100)), Some(1));
+        assert_eq!(pick_tier(&[], Some(9999)), None);
+    }
+
+    #[test]
+    fn stream_with_text_and_split_tool_calls() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Let me \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"check.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a1\",\"function\":{\"name\":\"set_timer\",\"arguments\":\"{\\\"min\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"utes\\\": 5}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"get_time\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{}}],\"timings\":{\"predicted_n\":12,\"predicted_per_second\":40.5}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut streamed = String::new();
+        let r = read_stream(sse.as_bytes(), &AtomicBool::new(false), &mut |t| streamed.push_str(t)).unwrap();
+        assert_eq!(r.content, "Let me check.");
+        assert_eq!(streamed, "Let me check.");
+        assert_eq!(r.tool_calls, vec![
+            ("a1".into(), "set_timer".into(), "{\"minutes\": 5}".into()),
+            ("call_1".into(), "get_time".into(), "{}".into()),
+        ]);
+        assert_eq!((r.tokens, r.tokens_per_second), (Some(12), Some(40.5)));
+        let m = r.to_message();
+        assert_eq!(m["tool_calls"][0]["function"]["name"], "set_timer");
+    }
+
+    #[test]
+    fn stream_errors_are_reported() {
+        let sse = "data: {\"error\":{\"message\":\"context too long\"}}\n\n";
+        let e = read_stream(sse.as_bytes(), &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        assert!(format!("{e:#}").contains("context too long"));
+    }
+
+    #[test]
+    fn stop_ends_the_reply_early() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n";
+        let stop = AtomicBool::new(true);
+        let r = read_stream(sse.as_bytes(), &stop, &mut |_| {}).unwrap();
+        assert_eq!(r.content, "");
+    }
+}
