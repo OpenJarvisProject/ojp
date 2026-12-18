@@ -119,7 +119,7 @@ fn ask(conn: &mut Connection, text: &str, style: &Style) -> Result<()> {
     });
     let mut mid_line = false;
     let mut out = std::io::stdout();
-    let mut grey = |out: &mut std::io::Stdout, mid: &mut bool, s: String| {
+    let grey = |out: &mut std::io::Stdout, mid: &mut bool, s: String| {
         if *mid {
             let _ = writeln!(out);
             *mid = false;

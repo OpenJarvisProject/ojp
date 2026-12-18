@@ -37,6 +37,15 @@ breaking:
 
 The persona (name, wake word, pronunciation, TTS voice) is plain config.
 
+### ojpd: the assistant as a background service
+
+`ojpd` runs the assistant as a daemon with a larger model in llama.cpp's
+`llama-server`, which it starts on demand (picking a model by free graphics
+memory) and stops when idle; `ojpc` is its terminal client. The model there
+works in an agent loop: it sees the conversation and the tools on every step
+and calls as many as it needs, with risky ones still put to you first. See
+[docs/ojpd.md](docs/ojpd.md).
+
 ## Setup
 
 The installed app is called **OpenJarvis**. On first run it offers a
