@@ -131,7 +131,7 @@ keyboard_on_return = false
 # [[brain.tiers]]
 # name = "8B"
 # model = "models/Qwen3-8B-IQ4_XS.gguf"
-# min_free_vram_mb = 5200    # free graphics memory needed to load this tier (model + context + margin)
+# min_free_vram_mb = 5000    # free graphics memory needed to load this tier (model + context + margin)
 # gpu_layers = 99
 # context = 8192
 # thinking = false           # Qwen3-style "thinking" off: faster replies
@@ -147,7 +147,7 @@ keyboard_on_return = false
 # name = "CPU"
 # model = "models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 # gpu_layers = 0
-# context = 4096
+# context = 8192
 # threads = 4
 
 [daemon]

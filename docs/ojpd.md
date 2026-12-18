@@ -30,7 +30,7 @@ idle_unload_minutes = 10
 [[brain.tiers]]                      # the card is mostly free
 name = "8B"
 model = "/models/Qwen3-8B-IQ4_XS.gguf"
-min_free_vram_mb = 5200
+min_free_vram_mb = 5000
 context = 8192
 
 [[brain.tiers]]                      # a light game is running
@@ -43,7 +43,7 @@ context = 8192
 name = "CPU"
 model = "/models/small.gguf"
 gpu_layers = 0
-context = 4096
+context = 8192
 threads = 4
 ```
 
