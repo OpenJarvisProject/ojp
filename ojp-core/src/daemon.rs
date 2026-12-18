@@ -135,6 +135,13 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
         std::thread::spawn(move || watch(&brain, &clients, &game, &extra));
     }
     let config = Arc::new(config);
+    if config.daemon.remote {
+        let (brain, config, clients, game) = (brain.clone(), config.clone(), clients.clone(), game.clone());
+        let remote = std::net::TcpListener::bind(("0.0.0.0", config.daemon.port)).with_context(|| format!("listening for other devices on port {}", config.daemon.port))?;
+        let me = crate::link::Identity::load_or_create()?;
+        eprintln!("ojpd: paired devices can connect on port {} (this device: {})", config.daemon.port, me.name);
+        std::thread::spawn(move || accept_remote(remote, me, brain, config, clients, game));
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let (brain, config, clients, game) = (brain.clone(), config.clone(), clients.clone(), game.clone());
@@ -145,6 +152,85 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Most remote clients connected at once.
+const MAX_REMOTE: usize = 8;
+
+/// Clients on other devices: an encrypted channel (Noise, each side proves its key), accepted only from
+/// devices paired through `ojpd --pair`; the protocol lines travel inside it and are bridged to an
+/// ordinary session, so everything works the same as locally.
+fn accept_remote(listener: std::net::TcpListener, me: crate::link::Identity, brain: Arc<Mutex<Brain>>, config: Arc<Config>, clients: Clients, game: Arc<Mutex<Option<String>>>) {
+    let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for stream in listener.incoming().flatten() {
+        if live.fetch_add(1, Ordering::SeqCst) >= MAX_REMOTE {
+            live.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (me, brain, config, clients, game, live) = (me.clone(), brain.clone(), config.clone(), clients.clone(), game.clone(), live.clone());
+        std::thread::spawn(move || {
+            let from = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+            let result = (|| -> Result<()> {
+                let mut ch = crate::link::Channel::respond(stream, &me.private_key())?;
+                let peer = crate::link::Peers::load().by_key(&ch.remote).cloned();
+                let Some(peer) = peer.filter(|p| p.perms.daemon) else {
+                    let refusal = DaemonMsg::Error { text: format!("{} doesn't let this device use its assistant; pair with `ojpd --pair` there first", me.name) };
+                    let _ = ch.send(&crate::link::Msg::Daemon { line: serde_json::to_string(&refusal)? });
+                    anyhow::bail!("refused {from}: not a device paired with ojpd --pair")
+                };
+                eprintln!("ojpd: {} connected from {from}", peer.name);
+                ch.set_timeout(None)?;
+                let (local, bridge) = UnixStream::pair()?;
+                let relay = std::thread::spawn(move || bridge_channel(ch, bridge));
+                let r = session(local, &config, &brain, &clients, &game);
+                let _ = relay.join();
+                eprintln!("ojpd: {} disconnected", peer.name);
+                r
+            })();
+            if let Err(e) = result {
+                eprintln!("ojpd: remote client: {e:#}");
+            }
+            live.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+/// Pass protocol lines between an encrypted channel and a local socket until either side closes.
+fn bridge_channel(ch: crate::link::Channel, local: UnixStream) {
+    use crate::link::Msg;
+    let Ok((mut reader, mut writer)) = ch.split() else { return };
+    let Ok(mut local_out) = local.try_clone() else { return };
+    let inbound = std::thread::spawn(move || {
+        while let Ok(Some(msg)) = reader.recv() {
+            let Msg::Daemon { mut line } = msg else { continue };
+            line.push('\n');
+            if local_out.write_all(line.as_bytes()).is_err() {
+                break;
+            }
+        }
+        let _ = local_out.shutdown(std::net::Shutdown::Both);
+    });
+    for line in BufReader::new(local).lines() {
+        let Ok(line) = line else { break };
+        if writer.send(&Msg::Daemon { line }).is_err() {
+            break;
+        }
+    }
+    writer.shutdown();
+    let _ = inbound.join();
+}
+
+/// Pair with another device so it can use this daemon (`ojpc --join` there). Shows a code; returns the
+/// new device's name.
+pub fn pair(config: &Config, announce: &mut dyn FnMut(&str, &crate::link::Identity)) -> Result<String> {
+    let me = crate::link::Identity::load_or_create()?;
+    let peer = crate::link::pair::host(&me, config.daemon.port, Duration::from_secs(180), &mut |offer| announce(&offer.code, &me))?;
+    let mut peers = crate::link::Peers::load();
+    let p = peers.peers.iter_mut().find(|p| p.public == peer.public).context("the paired device wasn't saved")?;
+    p.perms.daemon = true;
+    let name = p.name.clone();
+    peers.save()?;
+    Ok(name)
 }
 
 /// Every few seconds: game mode (free the card when a game starts or runs short of memory) and
@@ -303,6 +389,48 @@ impl Connection {
         let path = socket_path();
         let stream = UnixStream::connect(&path).with_context(|| format!("couldn't reach ojpd at {} (is it running?)", path.display()))?;
         Ok(Connection { writer: stream.try_clone()?, reader: BufReader::new(stream) })
+    }
+
+    /// Connect to ojpd on a paired device (paired with `ojpd --pair` there and `join` here), trying each
+    /// address it was seen at on `port`.
+    pub fn remote(device: &str, port: u16) -> Result<Connection> {
+        use crate::link::{Channel, Identity, Peers};
+        let me = Identity::load_or_create()?;
+        let peer = Peers::load().by_name(device).cloned().with_context(|| format!("no paired device called {device} (pair with `ojpd --pair` there and `ojpc --join <code>` here)"))?;
+        let want = crate::link::unhex(&peer.public).unwrap_or_default();
+        let mut hosts: Vec<std::net::IpAddr> = Vec::new();
+        for a in &peer.addrs {
+            if let Ok(addr) = a.parse::<std::net::SocketAddr>()
+                && !hosts.contains(&addr.ip())
+            {
+                hosts.push(addr.ip());
+            }
+        }
+        let mut last = anyhow::anyhow!("no known address for {device}");
+        for ip in hosts {
+            let addr = std::net::SocketAddr::new(ip, port);
+            let attempt = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                .map_err(anyhow::Error::from)
+                .and_then(|s| Channel::initiate(s, &me.private_key()))
+                .and_then(|ch| if ch.remote == want { Ok(ch) } else { anyhow::bail!("a different device answered at {addr}") });
+            match attempt {
+                Ok(ch) => {
+                    ch.set_timeout(None)?;
+                    let (local, bridge) = UnixStream::pair()?;
+                    std::thread::spawn(move || bridge_channel(ch, bridge));
+                    return Ok(Connection { writer: local.try_clone()?, reader: BufReader::new(local) });
+                }
+                Err(e) => last = e.context(format!("trying {addr}")),
+            }
+        }
+        Err(last.context(format!("couldn't reach ojpd on {device} (is `[daemon] remote = true` set there?)")))
+    }
+
+    /// Pair with a device running `ojpd --pair`, entering the code it shows. `addr` is its address
+    /// ("ip:port" from its screen) when it can't be found on this network by itself.
+    pub fn join(code: &str, addr: Option<std::net::SocketAddr>) -> Result<String> {
+        let me = crate::link::Identity::load_or_create()?;
+        Ok(crate::link::pair::join(&me, code, 0, addr)?.name)
     }
 
     pub fn send(&mut self, msg: &ClientMsg) -> Result<()> {

@@ -145,6 +145,12 @@ keyboard_on_return = false
 # context = 4096
 # threads = 4
 
+[daemon]
+# Let your other devices use this assistant daemon (ojpd) over the network. Only devices paired with
+# `ojpd --pair` get in (encrypted, each device proves its key); then `ojpc --to <name>` on them.
+remote = false
+port = 47610
+
 [download]
 # Where the app fetches a model whose file above is missing (first run:
 # the "Download" button). Each is verified against its SHA-256 before use.
@@ -178,6 +184,21 @@ pub struct Config {
     pub tools: ToolsConfig,
     pub link: Link,
     pub brain: Brain,
+    pub daemon: Daemon,
+}
+
+/// `[daemon]`: the assistant daemon's own settings (ojpd). See DEFAULT_CONFIG.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Daemon {
+    pub remote: bool,
+    pub port: u16,
+}
+
+impl Default for Daemon {
+    fn default() -> Self {
+        Daemon { remote: false, port: 47610 }
+    }
 }
 
 /// `[brain]`: the larger model the assistant daemon (ojpd) runs through llama-server. See DEFAULT_CONFIG.
@@ -433,7 +454,7 @@ pub struct Download {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { persona: Persona::default(), models: Models::default(), download: Download::default(), ui: Ui::default(), tts: Tts::default(), tools: ToolsConfig::default(), link: Link::default(), brain: Brain::default() }
+        Config { persona: Persona::default(), models: Models::default(), download: Download::default(), ui: Ui::default(), tts: Tts::default(), tools: ToolsConfig::default(), link: Link::default(), brain: Brain::default(), daemon: Daemon::default() }
     }
 }
 
@@ -624,6 +645,8 @@ mod tests {
         assert_eq!(parsed.download.skip_main, d.skip_main);
         assert_eq!((parsed.download.router, parsed.download.router_sha256), (d.router, d.router_sha256));
         assert_eq!((parsed.download.main, parsed.download.main_sha256), (d.main, d.main_sha256));
+        let dd = Daemon::default();
+        assert_eq!((parsed.daemon.remote, parsed.daemon.port), (dd.remote, dd.port));
     }
 }
 

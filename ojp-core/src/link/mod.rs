@@ -154,11 +154,15 @@ pub struct Perms {
     pub notify: bool,
     /// May exchange memories.
     pub sync: bool,
+    /// May talk to this device's assistant daemon (ojpd) as a client: full use, the same as sitting at
+    /// this device, with anything risky still put to that client's user first. Only granted when
+    /// pairing through `ojpd --pair`.
+    pub daemon: bool,
 }
 
 impl Default for Perms {
     fn default() -> Self {
-        Perms { chat: true, ask: AskLevel::Basic, notify: true, sync: true }
+        Perms { chat: true, ask: AskLevel::Basic, notify: true, sync: true, daemon: false }
     }
 }
 

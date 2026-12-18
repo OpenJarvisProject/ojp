@@ -90,6 +90,34 @@ WantedBy=default.target
 
 The model server's own output goes to `~/.local/share/ojp/llama-server.log`.
 
+## Game mode
+
+On by default (`[brain] game_mode`). Every 5 seconds ojpd looks for a running game: Steam games
+are found by themselves (Steam starts each one through `reaper SteamLaunch AppId=...`; the name
+comes from its `steamapps/common` folder), and `game_processes = ["Minecraft", ...]` adds others.
+
+- When a game starts, a model on the graphics card is unloaded at once. The next request loads
+  whichever tier fits in what the game left free (the 4B beside a light game, the CPU tier beside a
+  heavy one).
+- While a game runs, the model is also unloaded if free graphics memory drops below
+  `game_low_vram_mb` (300 MB), so a game that grows into the card isn't pushed out of it.
+- Clients hear about both as events; `ojpc --status` shows the game.
+
+## Other devices
+
+ojpd can serve your other devices over the network, through the same encrypted link the apps use
+for pairing (Noise XX: each device proves its own key; nothing else gets in).
+
+1. On the computer running ojpd, set `remote = true` under `[daemon]` (port 47610 by default) and
+   restart it. Then run `ojpd --pair`: it shows a code.
+2. On the other device run `ojpc --join <code>` (add `<ip>:47620` if they aren't on the same
+   network). It prints the daemon's device name.
+3. From then on: `ojpc --to <name>` (or `OJPC_TO=<name> ojpc`). It works like a local client:
+   approvals are asked on the device you're typing on, and timers reach it as events.
+
+`ojpd --devices` lists the devices that may use it; `ojpd --unpair <name>` takes that away. The
+permission (`daemon` in `peers.json`) is only given by `ojpd --pair`, not by pairing the apps.
+
 ## Protocol
 
 A Unix socket at `$XDG_RUNTIME_DIR/ojp/ojpd.sock` (or `$OJPD_SOCKET`), in a directory only your user
@@ -118,7 +146,8 @@ Daemon to client:
 | `ask` | `question` | wants a yes or no: answer with `approve` |
 | `done` | `text` | the request is finished; `text` is the whole answer |
 | `error` | `text` | the request failed |
-| `status` | `brain`, `free_vram_mb` | |
+| `status` | `brain`, `free_vram_mb`, `game` | `game` is the running game's name, if any |
+| `event` | `kind`, `text` | sent to every client by itself: `reminder` (a timer or reminder is due), `brain` (game mode unloaded the model) |
 
 Each connection is its own conversation; the brain is shared, so a second client's request waits
 for the first one's (it gets a `notice` saying so). Anything other than `approve` sent while an `ask`
@@ -135,8 +164,7 @@ is waiting counts as no. Closing the connection stops whatever it asked for.
 
 ## Not done yet
 
-- Reaching ojpd from other devices (the Noise-encrypted device link in `link/` is the plan), and the
-  desktop and phone apps as clients.
-- Game mode: unload or switch tiers when a game starts, not only when the next request loads a model.
+- The desktop and phone apps as clients (today: `ojpc`).
+- Wake-on-LAN for a sleeping daemon computer.
 - Idle tasks that propose instead of act, with an approval inbox.
 - Speech in and out through the daemon.

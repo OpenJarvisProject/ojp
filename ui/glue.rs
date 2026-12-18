@@ -1046,6 +1046,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                         },
                         notify,
                         sync,
+                        daemon: p.perms.daemon,
                     };
                     let _ = peers.save();
                 }

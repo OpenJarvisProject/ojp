@@ -5,6 +5,8 @@
 //!   ojpc --status         what is loaded, and how much graphics memory is free
 //!   ojpc --unload         free the graphics card now
 //!   ojpc --watch          just show reminders and other events as they happen
+//!   ojpc --to DEVICE ...  use the daemon on another device (or set OJPC_TO=DEVICE)
+//!   ojpc --join CODE      pair with a device showing a code from `ojpd --pair`
 //!
 //! Ctrl-C stops the reply being written; a second Ctrl-C quits.
 use std::io::{BufRead, IsTerminal, Write};
@@ -64,10 +66,15 @@ struct Client {
 }
 
 impl Client {
-    fn open() -> Result<(Client, String)> {
-        let mut conn = Connection::open()?;
+    fn open(remote: Option<&str>, port: u16) -> Result<(Client, String)> {
+        let mut conn = match remote {
+            Some(device) => Connection::remote(device, port)?,
+            None => Connection::open()?,
+        };
         let name = match conn.recv()? {
             Some(DaemonMsg::Hello { name, .. }) => name,
+            Some(DaemonMsg::Error { text }) => bail!("{text}"),
+            None => bail!("ojpd closed the connection"),
             _ => "assistant".into(),
         };
         let mut reader = conn.reader()?;
@@ -93,12 +100,35 @@ impl Client {
 }
 
 fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
-        println!("ojpc [message]   talk to the ojpd assistant (no message: interactive)\nojpc --status | --unload | --watch");
+        println!(
+            "ojpc [message]          talk to the ojpd assistant (no message: interactive)\n\
+             ojpc --status | --unload | --watch\n\
+             ojpc --to DEVICE ...    use the daemon on a paired device (or OJPC_TO=DEVICE; --port N if not 47610)\n\
+             ojpc --join CODE [ip:port]   pair with a device running `ojpd --pair`"
+        );
         return Ok(());
     }
-    let (mut client, name) = Client::open()?;
+    if args.first().map(String::as_str) == Some("--join") {
+        let code = args.get(1).ok_or_else(|| anyhow!("usage: ojpc --join CODE [ip:port]"))?;
+        let addr = args.get(2).map(|a| a.parse()).transpose().map_err(|e| anyhow!("{e}: give the address as ip:port"))?;
+        let name = Connection::join(code, addr)?;
+        println!("Paired with {name}. Talk to its assistant with:  ojpc --to {name}");
+        return Ok(());
+    }
+    let mut remote = std::env::var("OJPC_TO").ok().filter(|v| !v.is_empty());
+    let mut port = 47610;
+    while matches!(args.first().map(String::as_str), Some("--to" | "--port")) {
+        let flag = args.remove(0);
+        let value = if args.is_empty() { bail!("{flag} needs a value") } else { args.remove(0) };
+        if flag == "--to" {
+            remote = Some(value);
+        } else {
+            port = value.parse().map_err(|_| anyhow!("--port takes a number"))?;
+        }
+    }
+    let (mut client, name) = Client::open(remote.as_deref(), port)?;
     unsafe {
         libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
     }
