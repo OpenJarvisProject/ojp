@@ -194,7 +194,9 @@ impl Brain {
     fn spawn(&self, tier: &BrainTier) -> Result<Child> {
         let mut cmd = Command::new(&self.config.server);
         cmd.arg("-m").arg(&tier.model);
-        cmd.args(["--jinja", "--host", "127.0.0.1", "--port", &self.config.port.to_string()]);
+        // One slot: one conversation at a time, so each request reuses the previous one's cached prompt
+        // (with several slots the next request can land in an empty one and re-read everything).
+        cmd.args(["--jinja", "-np", "1", "--host", "127.0.0.1", "--port", &self.config.port.to_string()]);
         cmd.args(["-c", &tier.context.to_string(), "-ngl", &tier.gpu_layers.to_string()]);
         if tier.gpu_layers > 0 {
             // Flash attention and an 8-bit cache: measured on an RX 580, they keep an 8B model inside the card's
@@ -209,6 +211,15 @@ impl Brain {
         cmd.args(&tier.extra_args);
         let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path()).context("opening the server log")?;
         cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        // If the daemon dies (killed, crashed), the server goes with it instead of holding the card.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
         cmd.spawn().with_context(|| format!("starting {} (is llama.cpp's llama-server installed? set [brain] server)", self.config.server))
     }
 

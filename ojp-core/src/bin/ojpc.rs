@@ -1,0 +1,173 @@
+//! ojpc: a terminal client for the ojpd assistant daemon.
+//!
+//!   ojpc                  talk to it (one line per message; /new, /status, /unload, /quit)
+//!   ojpc what time is it  ask one thing and exit
+//!   ojpc --status         what is loaded, and how much graphics memory is free
+//!   ojpc --unload         free the graphics card now
+//!
+//! Ctrl-C stops the reply being written; a second Ctrl-C quits.
+use std::io::{BufRead, IsTerminal, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use anyhow::Result;
+use ojp_core::daemon::{ClientMsg, Connection, DaemonMsg};
+
+static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn on_interrupt(_: libc::c_int) {
+    if INTERRUPTS.fetch_add(1, Ordering::SeqCst) >= 1 {
+        std::process::exit(130);
+    }
+}
+
+struct Style {
+    tty: bool,
+}
+
+impl Style {
+    fn dim(&self, s: &str) -> String {
+        if self.tty { format!("\x1b[2m{s}\x1b[0m") } else { s.to_string() }
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("ojpc: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let style = Style { tty: std::io::stdout().is_terminal() };
+    let mut conn = Connection::open()?;
+    let name = match conn.recv()? {
+        Some(DaemonMsg::Hello { name, .. }) => name,
+        _ => "assistant".into(),
+    };
+    unsafe {
+        libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
+    }
+    match args.first().map(String::as_str) {
+        Some("--status") => return command(&mut conn, ClientMsg::Status, &style),
+        Some("--unload") => return command(&mut conn, ClientMsg::Unload, &style),
+        Some("-h" | "--help") => {
+            println!("ojpc [message]   talk to the ojpd assistant (no message: interactive)\nojpc --status | --unload");
+            return Ok(());
+        }
+        Some(_) => return ask(&mut conn, &args.join(" "), &style),
+        None => {}
+    }
+    println!("{}", style.dim(&format!("Talking to {name}. /new starts over, /status, /unload, /quit.")));
+    let stdin = std::io::stdin();
+    loop {
+        print!("> ");
+        std::io::stdout().flush()?;
+        INTERRUPTS.store(0, Ordering::SeqCst);
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let line = line.trim();
+        match line {
+            "" => continue,
+            "/quit" | "/exit" => return Ok(()),
+            "/new" => {
+                command(&mut conn, ClientMsg::New, &style)?;
+                println!("{}", style.dim("(new conversation)"));
+            }
+            "/status" => command(&mut conn, ClientMsg::Status, &style)?,
+            "/unload" => command(&mut conn, ClientMsg::Unload, &style)?,
+            text => ask(&mut conn, text, &style)?,
+        }
+    }
+}
+
+/// Send a command and print its answer.
+fn command(conn: &mut Connection, msg: ClientMsg, style: &Style) -> Result<()> {
+    conn.send(&msg)?;
+    match conn.recv()? {
+        Some(DaemonMsg::Status { brain, free_vram_mb }) => {
+            println!("brain: {brain}");
+            println!("free graphics memory: {}", free_vram_mb.map_or("unknown".into(), |m| format!("{m} MB")));
+        }
+        Some(DaemonMsg::Error { text }) => eprintln!("error: {text}"),
+        Some(DaemonMsg::Done { text }) if !text.is_empty() => println!("{}", style.dim(&text)),
+        Some(_) => {}
+        None => anyhow::bail!("ojpd closed the connection"),
+    }
+    Ok(())
+}
+
+/// Send one message and show everything until it is done.
+fn ask(conn: &mut Connection, text: &str, style: &Style) -> Result<()> {
+    conn.send(&ClientMsg::Say { text: text.to_string() })?;
+    // A Ctrl-C while the reply is written sends Stop.
+    let mut stopper = conn.sender()?;
+    let watcher = std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            match INTERRUPTS.load(Ordering::SeqCst) {
+                0 => {}
+                u32::MAX => return,
+                _ => {
+                    let _ = stopper.write_all(b"{\"type\":\"stop\"}\n");
+                    return;
+                }
+            }
+        }
+    });
+    let mut mid_line = false;
+    let mut out = std::io::stdout();
+    let mut grey = |out: &mut std::io::Stdout, mid: &mut bool, s: String| {
+        if *mid {
+            let _ = writeln!(out);
+            *mid = false;
+        }
+        let _ = writeln!(out, "{}", style.dim(&s));
+    };
+    let result = loop {
+        let Some(msg) = conn.recv()? else { break Err(anyhow::anyhow!("ojpd closed the connection")) };
+        match msg {
+            DaemonMsg::Text { text } => {
+                print!("{text}");
+                out.flush()?;
+                mid_line = !text.ends_with('\n');
+            }
+            DaemonMsg::Notice { text } => grey(&mut out, &mut mid_line, format!("  · {text}")),
+            DaemonMsg::Tool { call } => grey(&mut out, &mut mid_line, format!("  ⚙ {call}")),
+            DaemonMsg::ToolResult { text, ok } => {
+                let first = text.lines().next().unwrap_or("").chars().take(100).collect::<String>();
+                grey(&mut out, &mut mid_line, format!("    {} {first}", if ok { "→" } else { "✗" }));
+            }
+            DaemonMsg::Ask { question } => {
+                if mid_line {
+                    println!();
+                    mid_line = false;
+                }
+                print!("{question} [y/N] ");
+                out.flush()?;
+                let mut answer = String::new();
+                std::io::stdin().lock().read_line(&mut answer)?;
+                let yes = matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "ok" | "sure" | "go" | "do it");
+                conn.send(&ClientMsg::Approve { yes })?;
+            }
+            DaemonMsg::Done { .. } => break Ok(()),
+            DaemonMsg::Error { text } => {
+                if mid_line {
+                    println!();
+                    mid_line = false;
+                }
+                eprintln!("error: {text}");
+                break Ok(());
+            }
+            DaemonMsg::Hello { .. } | DaemonMsg::Status { .. } => {}
+        }
+    };
+    if mid_line {
+        println!();
+    }
+    INTERRUPTS.store(u32::MAX, Ordering::SeqCst);
+    let _ = watcher.join();
+    result
+}

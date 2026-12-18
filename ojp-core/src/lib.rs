@@ -7,6 +7,8 @@
 pub mod agent;
 pub mod brain;
 pub mod chats;
+#[cfg(unix)]
+pub mod daemon;
 pub mod config;
 pub mod cpu;
 pub mod dsp;
