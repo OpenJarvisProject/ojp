@@ -120,6 +120,9 @@ impl Agent {
         if let Some(open) = crate::todo::context() {
             s.push_str(&format!(" Open todo items: {open}."));
         }
+        if let Some((id, text)) = crate::todo::maybe_done(request) {
+            s.push_str(&format!(" The user may be saying that todo item {id} ({text}) is done. If so, call todo_done with item {id} before you answer."));
+        }
         if let Some(memory) = crate::memory::context_for(request) {
             s.push_str(&format!(" {} Use these only when relevant.", memory.trim_start_matches('[').trim_end_matches(']')));
         }
@@ -205,6 +208,9 @@ impl Agent {
             return "You already made exactly this call in this request; its result is above. Use it, or answer.".into();
         }
         made.push((name.to_string(), args.clone()));
+        if name == "todo_add" && self.said.trim_end().lines().next_back().is_some_and(crate::todo::is_report) {
+            return "Not added: the user said they already did this, so it isn't a task. Just answer them.".into();
+        }
         let call = tools::normalize(&json!({"tool": name, "args": args}));
         let shown = tools::describe_call(&call);
         events(AgentEvent::Tool(shown.clone()));

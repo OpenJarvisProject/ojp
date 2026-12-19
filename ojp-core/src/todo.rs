@@ -125,6 +125,44 @@ pub fn context() -> Option<String> {
     (!open.is_empty()).then(|| open.join("; "))
 }
 
+/// Is this only a report of something already done ("I finished my homework")? Then it is no new task.
+pub fn is_report(said: &str) -> bool {
+    let lower = said.to_lowercase().replace('’', "'");
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    let mut start = words.iter().skip_while(|w| matches!(**w, "ok" | "okay" | "hey" | "so" | "and" | "well" | "yay")).copied();
+    matches!(start.next(), Some("i" | "i've" | "we" | "we've"))
+        && start.find(|w| !matches!(*w, "have" | "just" | "finally" | "already" | "also")).is_some_and(|w| {
+            matches!(w, "finished" | "did" | "completed" | "done" | "bought" | "called" | "paid" | "cleaned" | "fixed" | "sent" | "made" | "got" | "went" | "washed" | "wrote")
+        })
+        && !words.iter().any(|w| matches!(*w, "add" | "todo" | "list" | "task" | "need" | "remind" | "but" | "now" | "next" | "should" | "must"))
+}
+
+/// The open item the user may be saying they finished ("I bought the milk"), for a hint to the model: small
+/// models tend to congratulate the user and forget to check it off.
+pub fn maybe_done(said: &str) -> Option<(u64, String)> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    finished(&load(&path()).ok()?.items, said).map(|i| (i.id, i.text.clone()))
+}
+
+fn finished<'a>(items: &'a [Item], said: &str) -> Option<&'a Item> {
+    let lower = said.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if said.contains('?') || words.len() > 25 || words.iter().any(|w| matches!(*w, "add" | "remind" | "need" | "should" | "must" | "tomorrow" | "later" | "not" | "didn" | "haven" | "still" | "will" | "remove" | "delete")) {
+        return None;
+    }
+    let said = crate::memory::terms(&lower);
+    let hits: Vec<&Item> = items
+        .iter()
+        .filter(|i| {
+            let item = crate::memory::terms(&i.text);
+            // At least half of it; the verb usually changes ("buy", "bought").
+            let found = item.iter().filter(|w| said.contains(w)).count();
+            !i.done && found > 0 && found * 2 >= item.len()
+        })
+        .collect();
+    if let [one] = hits[..] { Some(one) } else { None }
+}
+
 pub fn show() -> Result<String> {
     let list = {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -143,6 +181,28 @@ pub fn show() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_is_not_a_new_task() {
+        for yes in ["I finished my homework", "ok I just cleaned the kitchen", "I've finally paid the rent!"] {
+            assert!(is_report(yes), "{yes}");
+        }
+        for no in ["add finish my homework", "I need to call Dana", "I bought paint, now I need brushes", "I got a task for my list: call Dana", "buy milk", "I did the sink but the tub is left", "what did I do"] {
+            assert!(!is_report(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_finished_item_is_noticed() {
+        let item = |id, text: &str, done| Item { id, text: text.into(), done };
+        let items = [item(1, "buy milk", false), item(2, "call the dentist", false), item(3, "buy bread", true)];
+        let id = |said: &str| finished(&items, said).map(|i| i.id);
+        assert_eq!(id("I bought the milk"), Some(1));
+        assert_eq!(id("ok called the dentist just now"), Some(2));
+        for no in ["I finished my homework", "I still need to buy milk", "how much is milk?", "remind me about the milk", "I bought the bread", "I didn't buy milk", "buy milk, call the dentist"] {
+            assert_eq!(id(no), None, "{no}");
+        }
+    }
 
     #[test]
     fn add_check_off_remove() {

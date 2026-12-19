@@ -173,6 +173,11 @@ fn accept(answer: &str, said: &[&str], known: &[Memory]) -> Vec<NewMemory> {
         }
         let replaces = item["replaces"].as_u64().filter(|id| known.iter().any(|m| m.id == *id && memory::share_a_word(&m.text, fact)));
         let tags = item["tags"].as_array().map(|t| t.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        // The first tag is nearly always right; a second one only when the words themselves bear it out.
+        let mut tags: Vec<String> = tags;
+        let mut first = true;
+        let by_words = memory::auto_tags(fact);
+        tags.retain(|t| std::mem::take(&mut first) || by_words.contains(t));
         out.push(NewMemory { text: fact.to_string(), quote: quote.to_string(), tags, replaces });
     }
     out
@@ -312,6 +317,14 @@ mod tests {
         assert!(!ok("my rent is 900 a month", "I do not pay my rent of 900 a month"), "turned around");
         assert!(!ok("my wifi password is hunter22", "My wifi password is hunter22"), "a secret");
         assert!(accept("not json", &said, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_second_tag_needs_a_reason() {
+        let said = ["I'm allergic to penicillin", "my sister has a birthday on friday"];
+        let tags = |quote: &str, tags: [&str; 2]| accept(&json!({"memories": [{"quote": quote, "fact": quote, "tags": tags, "replaces": 0}]}).to_string(), &said, &[])[0].tags.clone();
+        assert_eq!(tags(said[0], ["health", "pets"]), ["health"]);
+        assert_eq!(tags(said[1], ["people", "schedule"]), ["people", "schedule"]);
     }
 
     #[test]
