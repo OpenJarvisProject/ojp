@@ -88,6 +88,8 @@ struct Running {
     tier: usize,
     /// Graphics memory the server took when it loaded (free before minus free after), if measurable.
     vram_mb: Option<u64>,
+    /// The instructions (see [`Brain::prime`]) that the server has read, if nothing replaced them since.
+    primed: Option<String>,
 }
 
 pub struct Brain {
@@ -180,7 +182,7 @@ impl Brain {
             bail!("port {} is already used by another program (another ojpd or llama-server?); stop it or set a different [brain] port", self.config.port);
         }
         let child = self.spawn(&tier)?;
-        self.running = Some(Running { child, tier: index, vram_mb: None });
+        self.running = Some(Running { child, tier: index, vram_mb: None, primed: None });
         let started = Instant::now();
         loop {
             if self.healthy() {
@@ -218,6 +220,12 @@ impl Brain {
         } else {
             cmd.args(["--device", "none"]);
         }
+        // Its cache of earlier prompts in system memory may grow to 8 GB otherwise, which a game may need.
+        // (As a variable: servers too old to know it ignore it. `extra_args` still win.)
+        cmd.env("LLAMA_ARG_CACHE_RAM", "512");
+        if let Some(dir) = cache_dir() {
+            cmd.arg("--slot-save-path").arg(dir);
+        }
         if tier.threads > 0 {
             cmd.args(["-t", &tier.threads.to_string()]);
         }
@@ -234,8 +242,17 @@ impl Brain {
     /// Stop the server this brain started (if any), freeing the graphics card.
     pub fn unload(&mut self) {
         if let Some(mut r) = self.running.take() {
+            let before = r.vram_mb.filter(|mb| *mb > 0).and_then(|mb| Some((free_vram_mb()?, mb)));
             let _ = r.child.kill();
             let _ = r.child.wait();
+            // The driver takes a moment to give the memory back. A request right after this would see a full
+            // card and load a smaller model than fits.
+            if let Some((free, took)) = before {
+                let until = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < until && free_vram_mb().is_some_and(|now| now < free + took * 8 / 10) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
         }
     }
 
@@ -278,8 +295,9 @@ impl Brain {
     /// Ask the model for the next message of `messages`, offering `tools`. Text is streamed to `on_text`
     /// as it arrives. Setting `stop` ends the reply early (what arrived so far is returned).
     pub fn chat(&mut self, messages: &[Value], tools: &[Value], stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+        self.prime(messages, tools, stop);
         let mut wrote = false;
-        let first = self.chat_once(messages, tools, None, stop, &mut |t| {
+        let first = self.chat_once(messages, tools, None, 1500, stop, &mut |t| {
             wrote = true;
             on_text(t);
         });
@@ -295,16 +313,67 @@ impl Brain {
             return Err(e);
         }
         self.ensure(&mut |_| {})?;
-        let second = self.chat_once(messages, tools, None, stop, on_text);
+        let second = self.chat_once(messages, tools, None, 1500, stop, on_text);
         if second.as_ref().is_err_and(lost_the_card) {
             self.unload();
         }
         second
     }
 
+    /// Have the server read the instructions and the tool list, which every request starts with, from a copy
+    /// on disk instead of working through them again after each load: 0.2 s instead of half a minute for a
+    /// 4B beside a game. The first time, they are read and the copy is made. It holds nothing but them, no
+    /// conversation. Failing only costs time.
+    fn prime(&mut self, messages: &[Value], tools: &[Value], stop: &AtomicBool) {
+        let (Some(system), Some(tier), Some(dir)) = (messages.first().filter(|m| m["role"] == "system"), self.loaded(), cache_dir()) else { return };
+        if tools.is_empty() {
+            return;
+        }
+        let key = prompt_key(&self.config.server, tier, system, tools);
+        let primed = self.running.as_ref().and_then(|r| r.primed.as_ref());
+        if primed == Some(&key) {
+            return;
+        }
+        let file = dir.join(format!("{key}.bin"));
+        if file.exists() {
+            if self.slot("restore", &format!("{key}.bin")) {
+                // The time says which copies are in use.
+                let _ = std::fs::File::options().append(true).open(&file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                self.set_primed(key);
+                return;
+            }
+            let _ = std::fs::remove_file(&file);
+        }
+        let hello = [system.clone(), json!({"role": "user", "content": "hi"})];
+        if self.chat_once(&hello, tools, None, 1, stop, &mut |_| {}).is_err() || stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let new = dir.join(format!("{key}.new"));
+        if !(self.slot("save", &format!("{key}.new")) && std::fs::rename(&new, &file).is_ok()) {
+            let _ = std::fs::remove_file(&new);
+        }
+        keep_newest(&dir, 3);
+        self.set_primed(key);
+    }
+
+    fn set_primed(&mut self, key: String) {
+        if let Some(r) = &mut self.running {
+            r.primed = Some(key);
+        }
+    }
+
+    /// Save or restore what the server has read. False if it can't.
+    fn slot(&self, action: &str, filename: &str) -> bool {
+        let sent = self.http.post(format!("{}/slots/0?action={action}", self.base_url())).header("Content-Type", "application/json").send(json!({"filename": filename}).to_string());
+        sent.is_ok_and(|r| r.status() == 200)
+    }
+
     /// An answer that has to be JSON of this shape (the server holds the model to it).
     pub fn json(&mut self, messages: &[Value], schema: &Value, stop: &AtomicBool) -> Result<String> {
-        let reply = self.chat_once(messages, &[], Some(schema), stop, &mut |_| {});
+        let reply = self.chat_once(messages, &[], Some(schema), 1500, stop, &mut |_| {});
+        if let Some(r) = &mut self.running {
+            r.primed = None; // this prompt took the place of the instructions
+        }
         if reply.as_ref().is_err_and(lost_the_card) {
             self.unload();
         }
@@ -321,13 +390,13 @@ impl Brain {
         tier.is_some_and(|t| t.gpu_layers != 0)
     }
 
-    fn chat_once(&mut self, messages: &[Value], tools: &[Value], schema: Option<&Value>, stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+    fn chat_once(&mut self, messages: &[Value], tools: &[Value], schema: Option<&Value>, max_tokens: u32, stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
         self.last_used = Instant::now();
         let mut body = json!({
             "messages": messages,
             "stream": true,
             "temperature": 0.3,
-            "max_tokens": 1500,
+            "max_tokens": max_tokens,
             "chat_template_kwargs": {"enable_thinking": self.thinking()},
         });
         if !tools.is_empty() {
@@ -357,6 +426,47 @@ impl Brain {
         let reply = read_stream(reader, stop, on_text)?;
         self.last_used = Instant::now();
         Ok(reply)
+    }
+}
+
+/// Where the copies of read instructions are kept (hundreds of MB each).
+fn cache_dir() -> Option<std::path::PathBuf> {
+    let dir = crate::config::desktop_paths().1.join("brain-cache");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// A name for what the server has read: different for anything that makes a copy unusable.
+fn prompt_key(server: &str, tier: &BrainTier, system: &Value, tools: &[Value]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for file in [Path::new(server), tier.model.as_path()] {
+        file.hash(&mut h);
+        if let Ok(m) = std::fs::metadata(file) {
+            (m.len(), m.modified().ok()).hash(&mut h);
+        }
+    }
+    (tier.context, tier.gpu_layers != 0, tier.thinking, &tier.extra_args).hash(&mut h);
+    system.to_string().hash(&mut h);
+    tools.iter().for_each(|t| t.to_string().hash(&mut h));
+    format!("{:016x}", h.finish())
+}
+
+/// Delete all but the `keep` copies used last, and unfinished ones.
+fn keep_newest(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut copies = Vec::new();
+    for path in entries.flatten().map(|e| e.path()) {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("bin") => copies.push((std::fs::metadata(&path).and_then(|m| m.modified()).ok(), path)),
+            Some("new") => drop(std::fs::remove_file(path)),
+            _ => {}
+        }
+    }
+    copies.sort();
+    let extra = copies.len().saturating_sub(keep);
+    for (_, path) in copies.into_iter().take(extra) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -502,6 +612,29 @@ mod tests {
         // Nothing fits and there is no CPU tier: the last (smallest) one is tried anyway.
         assert_eq!(pick_tier(&tiers[..2], Some(100)), Some(1));
         assert_eq!(pick_tier(&[], Some(9999)), None);
+    }
+
+    #[test]
+    fn copies_of_the_instructions_are_told_apart_and_cleaned_up() {
+        let (t, sys) = (tier("4B", 1), json!({"role": "system", "content": "a"}));
+        let tools = [json!({"name": "mute"})];
+        let key = prompt_key("llama-server", &t, &sys, &tools);
+        assert_eq!(key, prompt_key("llama-server", &t, &sys, &tools));
+        assert_ne!(key, prompt_key("llama-server", &t, &json!({"role": "system", "content": "b"}), &tools));
+        assert_ne!(key, prompt_key("llama-server", &t, &sys, &[]));
+        assert_ne!(key, prompt_key("llama-server", &BrainTier { context: 1, ..t.clone() }, &sys, &tools));
+
+        let dir = std::env::temp_dir().join(format!("ojp-copies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, name) in ["old.bin", "b.bin", "c.bin", "half.new", "other.txt"].iter().enumerate() {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1000 + i as u64)).unwrap();
+        }
+        keep_newest(&dir, 2);
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, ["b.bin", "c.bin", "other.txt"]);
     }
 
     #[test]

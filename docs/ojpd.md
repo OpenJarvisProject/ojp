@@ -173,6 +173,14 @@ for pairing (Noise XX: each device proves its own key; nothing else gets in).
 `ojpd --devices` lists the devices that may use it; `ojpd --unpair <name>` takes that away. The
 permission (`daemon` in `peers.json`) is only given by `ojpd --pair`, not by pairing the apps.
 
+## Starting quickly
+
+Every request starts with the same instructions and tool list, about 4,300 tokens, which a 4B beside a
+game needs about half a minute to read. ojpd keeps what the server has read in `brain-cache/` in its data
+folder (200 to 300 MB each for a 4B, the three used last) and loads it back after the model was unloaded:
+the first answer then takes a few seconds. Only the instructions are kept there, no conversation. It is
+made again when the model, the server or the instructions change, and can be deleted at any time.
+
 ## Protocol
 
 A Unix socket at `$XDG_RUNTIME_DIR/ojp/ojpd.sock` (or `$OJPD_SOCKET`), in a directory only your user
