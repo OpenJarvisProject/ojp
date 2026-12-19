@@ -116,7 +116,7 @@ try:
         turns = re.split(r"(?m)^> ", out)[1:]
         last = turns[len(said) - 1] if len(turns) >= len(said) else out
         used = re.findall(r"⚙ (\w+)\(", last)
-        answer = "\n".join(l for l in last.splitlines() if not re.match(r"\s+(⚙|→|·)", l)).strip()
+        answer = "\n".join(l for l in last.splitlines() if not re.match(r"\s+(⚙|→|·|✗)", l)).strip()
         why = []
         if tool is None and used: why.append(f"used {used}")
         if tool and not (set(tool.split("|")) & set(used) or (tool.endswith("|") and not used)): why.append(f"used {used or 'no tool'}, not {tool}")

@@ -533,20 +533,22 @@ fn own_words(out: &str, request: &str) -> bool {
     split(out).iter().all(|w| PLAIN.contains(&w.as_str()) || said.contains(w))
 }
 
-/// Does the answer to a question ask the user for the facts, or say it has no way to see them?
+/// Does the answer to a question, or to a request about files, ask the user for the facts, or say it has no way
+/// to see them?
 fn wants_to_be_told(request: &str, answer: &str) -> bool {
     let request = request.trim().to_lowercase();
     let first = request.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
     let question = request.ends_with('?') || ["what", "which", "how", "when", "where", "who", "is", "are", "do", "does", "did"].contains(&first);
     let answer = answer.to_lowercase().replace('\u{2019}', "'");
-    question && ["provide", "i need to know", "i would need", "i'd need", "have access to your", "could you tell me", "can you tell me", "could you share", "please share", "please specify"].iter().any(|p| answer.contains(p))
+    let files = request.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "file" | "files" | "txt" | "md" | "notes" | "document" | "documents" | "csv" | "pdf"));
+    (question || files) && ["provide", "don't have a file", "don't have any file", "have access to a file", "have access to any file", "i need to know", "i would need", "i'd need", "have access to your", "could you tell me", "can you tell me", "could you share", "please share", "please specify"].iter().any(|p| answer.contains(p))
 }
 
 /// The words of a question that are worth searching files for.
 fn search_words(request: &str) -> Option<String> {
     const COMMON: &[&str] = &[
         "what", "whats", "which", "when", "where", "who", "how", "does", "did", "the", "and", "for", "that", "this", "isn", "already", "are", "was", "were", "has", "have", "had", "can", "could", "you", "tell", "need", "much", "many", "from", "with", "about",
-        "not", "get", "our", "mine", "there", "any", "will", "would", "should", "per", "please", "buy", "make", "create", "write", "file", "files", "called", "named", "txt", "summary", "all", "put", "into",
+        "not", "get", "our", "mine", "there", "any", "will", "would", "should", "per", "please", "buy", "make", "create", "write", "file", "files", "called", "named", "txt", "add", "delete", "remove", "everything", "summary", "all", "put", "into",
     ];
     let lower = request.to_lowercase();
     let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 2 && !COMMON.contains(w) && !w.chars().all(|c| c.is_ascii_digit())).take(6).collect();
@@ -730,6 +732,8 @@ mod tests {
         assert!(!wants_to_be_told("what's 15% of 60?", "15% of 60 is 9."));
         assert!(!wants_to_be_told("turn on the kitchen lights", "I can't control lights. Could you provide more details?"));
         assert_eq!(search_words("how are you?"), None);
+        assert!(wants_to_be_told("add butter to shopping.txt", "I don't have a file named \"shopping.txt\" to modify."));
+        assert_eq!(search_words("add butter to shopping.txt").as_deref(), Some("butter shopping"));
     }
 
     #[test]
