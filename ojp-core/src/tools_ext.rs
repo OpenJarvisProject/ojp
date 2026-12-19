@@ -402,13 +402,57 @@ pub fn check_public_url(url: &str) -> Result<()> {
 }
 
 fn http_get(url: &str) -> Result<String> {
-    check_public_url(url)?;
-    get_page(url)
+    http_get_within(url, Duration::from_secs(12))
 }
 
+/// Redirects are followed by hand, so that a page can't send us on to an address on the user's own network.
+fn http_get_within(url: &str, limit: Duration) -> Result<String> {
+    let started = Instant::now();
+    let mut url = url.to_string();
+    for _ in 0..6 {
+        check_public_url(&url)?;
+        let left = limit.checked_sub(started.elapsed()).filter(|d| !d.is_zero()).context("that page took too long")?;
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(left)).max_redirects(0).max_redirects_will_error(false).build().into();
+        let mut response = agent.get(&url).header("User-Agent", USER_AGENT).call().context("couldn't reach that page")?;
+        if response.status().is_redirection() {
+            let to = response.headers().get("location").and_then(|l| l.to_str().ok()).context("that page moved without saying where")?;
+            url = join_url(&url, to);
+            continue;
+        }
+        let kind = response.headers().get("content-type").and_then(|t| t.to_str().ok()).unwrap_or("text/html").to_lowercase();
+        if !["text/", "json", "xml"].iter().any(|t| kind.contains(t)) {
+            bail!("that address is a file ({kind}), not a page I can read");
+        }
+        return response.body_mut().with_config().limit(3_000_000).read_to_string().context("couldn't read that page");
+    }
+    bail!("that page keeps redirecting")
+}
+
+/// Where a redirect to `to` from the page `from` leads.
+fn join_url(from: &str, to: &str) -> String {
+    let (scheme, rest) = from.split_once("://").unwrap_or(("https", from));
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (host, path) = rest[..path_end].split_once('/').unwrap_or((&rest[..path_end], ""));
+    if to.contains("://") && !to.starts_with(['/', '?']) {
+        to.to_string()
+    } else if let Some(other) = to.strip_prefix("//") {
+        format!("{scheme}://{other}")
+    } else if to.starts_with('/') {
+        format!("{scheme}://{host}{to}")
+    } else if to.starts_with('?') {
+        format!("{scheme}://{host}/{path}{to}")
+    } else {
+        let dir = path.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
+        format!("{scheme}://{host}/{dir}{to}")
+    }
+}
+
+const USER_AGENT: &str = "OpenJarvis/0.1 (+https://github.com/OpenJarvisProject/ojp)";
+
+/// For addresses from the config or written here; anything else goes through `http_get`.
 fn get_page(url: &str) -> Result<String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(12))).build().into();
-    let mut response = agent.get(url).header("User-Agent", "OpenJarvis/0.1 (+https://github.com/OpenJarvisProject/ojp)").call().context("couldn't reach that page")?;
+    let mut response = agent.get(url).header("User-Agent", USER_AGENT).call().context("couldn't reach that page")?;
     let body = response.body_mut().with_config().limit(1_500_000).read_to_string().context("couldn't read that page")?;
     Ok(body)
 }
@@ -436,14 +480,14 @@ pub fn web_search(query: &str) -> Result<String> {
     if let Some(server) = SEARCH_URL.read().unwrap_or_else(|e| e.into_inner()).clone() {
         // The user's own setting, so it may well be on their network (no check_public_url).
         let body = get_page(&format!("{server}/search?format=json&q={q}")).with_context(|| format!("the search server {server} (is its JSON format turned on?)"))?;
-        return Ok(list_results(query, &parse_searxng(&body).context("the search server's answer isn't SearXNG JSON")?));
+        return Ok(results_with_pages(query, &parse_searxng(&body).context("the search server's answer isn't SearXNG JSON")?));
     }
     // Mwmbl is a non-profit search engine whose API is open to programs without a key (1,000 searches a
     // month for each internet connection). Its index is small, so Wikipedia fills in when it has nothing.
     let mwmbl = get_page(&format!("https://api.mwmbl.org/api/v2/search/?q={q}"));
     let missing = match mwmbl.as_deref().map(parse_searxng) {
         Ok(Some(results)) if !results.is_empty() => {
-            return Ok(format!("{}\n(From Mwmbl, a small search engine: some of these may be old or off-topic.)", list_results(query, &results)));
+            return Ok(format!("{}\n(From Mwmbl, a small search engine: some of these may be old or off-topic.)", results_with_pages(query, &results)));
         }
         Ok(Some(_)) => "The web search (Mwmbl) found nothing",
         Ok(None) => "The web search's (Mwmbl's) answer wasn't understood",
@@ -485,6 +529,96 @@ fn list_results(query: &str, results: &[Found]) -> String {
     format!("Web results for {query:?}:\n{}", lines.join("\n"))
 }
 
+fn shortened(text: &str, max: usize) -> String {
+    let short: String = text.chars().take(max).collect();
+    if short.len() < text.len() { format!("{short}…") } else { short }
+}
+
+/// The words of a search that say what it is about.
+fn key_words(query: &str) -> Vec<String> {
+    const COMMON: &[&str] = &["the", "and", "for", "what", "how", "who", "are", "was", "does", "did", "with", "from", "that", "this", "can", "you", "best", "latest"];
+    query.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| (w.len() >= 3 || w.chars().any(|c| c.is_ascii_digit())) && !COMMON.contains(w)).map(str::to_string).collect()
+}
+
+fn count_words(text: &str, words: &[String]) -> usize {
+    let text = text.to_lowercase();
+    words.iter().filter(|w| text.contains(w.as_str())).count()
+}
+
+/// The results, then what the most fitting two pages say: small models tend to answer from the titles
+/// alone instead of opening a page.
+fn results_with_pages(query: &str, results: &[Found]) -> String {
+    let words = key_words(query);
+    let mut best: Vec<&Found> = results.iter().take(8).collect();
+    best.sort_by_key(|r| std::cmp::Reverse(count_words(&format!("{} {}", r.0, r.2), &words)));
+    best.truncate(4);
+    let mut pages: Vec<(usize, String, String)> = std::thread::scope(|scope| {
+        let reads: Vec<_> = best
+            .iter()
+            .map(|r| {
+                scope.spawn(|| {
+                    let text = html_to_text(&http_get_within(&r.1, Duration::from_secs(6)).ok()?);
+                    Some((count_words(&text, &words), r.1.clone(), excerpt(&text, &words, 900)))
+                })
+            })
+            .collect();
+        reads.into_iter().filter_map(|t| t.join().ok().flatten()).filter(|p| p.0 > 0 && p.2.len() >= 200).collect()
+    });
+    pages.sort_by_key(|p| std::cmp::Reverse(p.0));
+    pages.truncate(2);
+    if pages.is_empty() {
+        return list_results(query, results);
+    }
+    let mut out = format!("Web results for {query:?}. I opened the most fitting pages; answer from what they say:");
+    for (_, url, text) in &pages {
+        out.push_str(&format!("\n\n[Page {url}]\n{text}"));
+    }
+    let others: Vec<String> = best.iter().filter(|r| pages.iter().all(|p| p.1 != r.1)).map(|r| format!("- {} {}\n  {}", shortened(&r.0, 80), r.1, shortened(&r.2.replace('\n', " "), 160))).collect();
+    if !others.is_empty() {
+        out.push_str(&format!("\n\nOther results (not opened):\n{}", others.join("\n")));
+    }
+    out
+}
+
+/// The parts of a page (from `html_to_text`) that have to do with `words`: its headings, which in a
+/// "best of" page are the answer, and the paragraphs that mention the most of them.
+fn excerpt(text: &str, words: &[String], max: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut headings = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Some(h) = line.strip_prefix("# ") else { continue };
+        // A heading with no text under it is a menu or a list of other articles.
+        let has_text = lines[i + 1..].iter().take(8).take_while(|l| !l.starts_with("# ")).any(|l| l.len() >= 80);
+        if has_text && !headings.contains(h) && headings.len() + h.len() < max * 2 / 5 {
+            headings.push_str(&format!("{}{}", if headings.is_empty() { "" } else { " | " }, shortened(h, 90)));
+        }
+    }
+    // Paragraphs, best first (the sort is stable, so the page's own order decides between equals)...
+    let mut paragraphs: Vec<(usize, &str)> = lines.iter().enumerate().filter(|(_, l)| l.len() >= 80 && !l.starts_with("# ")).map(|(i, l)| (i, *l)).collect();
+    paragraphs.sort_by_key(|(_, l)| std::cmp::Reverse(count_words(l, words)));
+    let mut left = max.saturating_sub(headings.len());
+    let mut chosen: Vec<(usize, String)> = Vec::new();
+    for (i, line) in paragraphs {
+        if left < 80 {
+            break;
+        }
+        let start: String = line.chars().take(60).collect();
+        if chosen.iter().any(|(_, c)| c.starts_with(&start)) {
+            continue;
+        }
+        let part = shortened(line, left.min(400));
+        left = left.saturating_sub(part.len());
+        chosen.push((i, part));
+    }
+    // ...but shown in the order they have on the page.
+    chosen.sort_by_key(|(i, _)| *i);
+    let mut parts: Vec<String> = chosen.into_iter().map(|(_, p)| p).collect();
+    if !headings.is_empty() {
+        parts.insert(0, format!("Headings: {headings}"));
+    }
+    parts.join("\n")
+}
+
 fn percent_encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
@@ -492,7 +626,8 @@ fn percent_encode(s: &str) -> String {
 /// Readable text from HTML: drops scripts, styles and tags, decodes common entities.
 pub fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len() / 3);
-    let lower = html.to_lowercase();
+    // ASCII only: the positions have to stay the same as in `html`.
+    let lower = html.to_ascii_lowercase();
     let (mut i, bytes) = (0, html.as_bytes());
     while i < bytes.len() {
         if bytes[i] == b'<' {
@@ -502,11 +637,17 @@ pub fn html_to_text(html: &str) -> String {
             if let Some(tag) = block {
                 let close = format!("</{}", &tag[1..]);
                 i = lower[i..].find(&close).map_or(bytes.len(), |c| i + c);
+            } else if let Some(tag) = ["<nav", "<footer", "<aside"].iter().find(|t| rest.starts_with(**t)) {
+                // Menus and the like, when they are closed properly.
+                i = lower[i..].find(&format!("</{}", &tag[1..])).map_or(i, |c| i + c);
             }
             let end = html[i..].find('>').map_or(bytes.len(), |e| i + e + 1);
             let name = lower[i..end.min(lower.len())].trim_start_matches(['<', '/']).split([' ', '>', '/']).next().unwrap_or("");
             if matches!(name, "p" | "br" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "section" | "article") {
                 out.push('\n');
+                if matches!(name, "h1" | "h2" | "h3") && bytes.get(i + 1) != Some(&b'/') {
+                    out.push_str("# ");
+                }
             }
             i = end;
         } else {
@@ -525,7 +666,7 @@ pub fn html_to_text(html: &str) -> String {
         .replace("&#x27;", "'")
         .replace("&rsquo;", "'")
         .replace("&mdash;", "—");
-    let lines: Vec<String> = decoded.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
+    let lines: Vec<String> = decoded.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty() && l != "#").collect();
     lines.join("\n")
 }
 
@@ -533,13 +674,36 @@ pub fn html_to_text(html: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn redirects_are_resolved_and_checked() {
+        let from = "https://a.com/x/y?q=1";
+        for (to, want) in [("https://b.com/", "https://b.com/"), ("//b.com/z", "https://b.com/z"), ("/z", "https://a.com/z"), ("z", "https://a.com/x/z"), ("?p=2", "https://a.com/x/y?p=2"), ("/login?next=https://a.com", "https://a.com/login?next=https://a.com")] {
+            assert_eq!(join_url(from, to), want, "{to}");
+        }
+        assert_eq!(join_url("https://a.com", "z"), "https://a.com/z");
+        assert!(check_public_url(&join_url(from, "//192.168.1.1/admin")).is_err());
+    }
+
+    #[test]
+    fn an_excerpt_has_the_headings_and_the_fitting_paragraphs() {
+        let filler = "Nothing to do with it at all, only here to take up room on the page, and it goes on for a while. ".repeat(3);
+        let html = format!(
+            "<nav><h2>Menu</h2></nav><h1>Good keyboards</h1><p>{filler}</p><h2>Keychron C1</h2><p>The Keychron C1 is a mechanical keyboard on a budget, and it comes with switches that can be swapped.</p><h3>Related</h3><p>{filler}</p><footer><p>{filler}</p></footer>"
+        );
+        let text = html_to_text(&html);
+        assert!(!text.contains("Menu"), "{text}");
+        let e = excerpt(&text, &key_words("best budget mechanical keyboards"), 300);
+        assert!(e.starts_with("Headings: Good keyboards | Keychron C1") && e.contains("switches that can be swapped"), "{e}");
+        assert!(e.len() < 400);
+    }
+
     /// Uses the network and one of the month's free searches: `cargo test -- --ignored live_search`.
     #[test]
     #[ignore]
     fn live_search() {
         set_policy(Policy { internet: true });
         let answer = web_search("slint rust gui").unwrap();
-        println!("{answer}\n---\n{}", web_search("zqxv blorptang nonsense").unwrap());
+        println!("{answer}\n---\n{}\n---\n{}", web_search("budget mechanical keyboards").unwrap(), web_search("zqxv blorptang nonsense").unwrap());
         assert!(answer.contains("Mwmbl, a small") && answer.contains("http"));
     }
 
@@ -678,7 +842,7 @@ mod tests {
     #[test]
     fn html_becomes_text() {
         let html = "<html><head><title>x</title><style>p{}</style></head><body><h1>Hi &amp; welcome</h1><script>evil()</script><p>First  line</p><p>Second <b>bold</b> it&#39;s</p></body></html>";
-        assert_eq!(html_to_text(html), "Hi & welcome\nFirst line\nSecond bold it's");
+        assert_eq!(html_to_text(html), "# Hi & welcome\nFirst line\nSecond bold it's");
     }
 
 }

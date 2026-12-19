@@ -83,7 +83,7 @@ impl Agent {
             name = self.name,
             folders = crate::tools_ext::roots_text(),
             web = if crate::tools_ext::internet_on() {
-                "- Use web_search for anything recent or that you aren't sure of, and web_fetch to read a result.\n"
+                "- Use web_search for anything recent or that you aren't sure of; it also opens the best pages. Answer with the actual facts and names from them, not with a list of pages, and give the address you used exactly as written. If they don't have the answer, use web_fetch on another result or say so.\n"
             } else {
                 "- Web access is switched off. If the user wants something from the web, say it can be turned on with `internet = true` under [tools] in the config.\n"
             },

@@ -86,7 +86,8 @@ something of yours in a conversation, it asks before sending anything to the web
 
 Web search is free and needs no account: searches go to [Mwmbl](https://mwmbl.org), a non-profit search
 engine open to programs (1,000 searches a month for each internet connection), and to Wikipedia when
-Mwmbl has nothing. Mwmbl is small, so some results are old or off-topic. If you run your own
+Mwmbl has nothing. Mwmbl is small, so some results are old or off-topic. Each search also opens the four most fitting
+results and gives the model the useful parts of the best two. If you run your own
 [SearXNG](https://docs.searxng.org) with `json` in its `search.formats`, set
 `[tools] search_url = "http://host:port"` and it is used instead.
 
