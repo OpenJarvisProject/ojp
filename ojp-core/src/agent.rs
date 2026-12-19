@@ -48,8 +48,8 @@ impl<F: FnMut(&str) -> bool> Client for F {
 
 /// Most characters of one tool result that go back to the model.
 const RESULT_CHARS: usize = 3000;
-/// Tokens kept free for the tool list, the system prompt and the reply when fitting the history in.
-const RESERVED_TOKENS: usize = 4500;
+/// Tokens kept free for the reply, on top of the instructions and the tool list, when fitting the history in.
+const RESERVED_TOKENS: usize = 1200;
 
 pub struct Agent {
     name: String,
@@ -66,11 +66,13 @@ pub struct Agent {
     offered: Vec<Value>,
     /// The latest request speaks of the computer, not the phone it was written on.
     about_computer: bool,
+    /// Web addresses the tools gave in this conversation, newest last.
+    links: Vec<String>,
 }
 
 impl Agent {
     pub fn new(config: &Config) -> Agent {
-        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), game: None, private: false, said: String::new(), offered: Vec::new(), about_computer: false }
+        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), game: None, private: false, said: String::new(), offered: Vec::new(), about_computer: false, links: Vec::new() }
     }
 
     /// Forget the conversation (a new chat).
@@ -78,6 +80,7 @@ impl Agent {
         self.history.clear();
         self.private = false;
         self.said.clear();
+        self.links.clear();
     }
 
     /// Continue an earlier conversation: what was said, as (by the user, text). What its tools read isn't
@@ -126,13 +129,37 @@ impl Agent {
         let computer = means_computer(request);
         let text = request.to_lowercase().replace("wi-fi", "wifi");
         let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
-        let found = WORDS.iter().filter(|(_, w)| w.iter().any(|w| words.contains(w)));
+        // "Open that page" isn't about an app.
+        let document = words.iter().any(|w| matches!(*w, "page" | "pages" | "link" | "links" | "site" | "website" | "article" | "url" | "result" | "results" | "file" | "files"));
+        let found = WORDS.iter().filter(|(tool, w)| w.iter().any(|w| words.contains(w)) && !(document && *tool == "open_app"));
         let names = found.map(|(tool, _)| if computer { tool.to_string() } else { format!("phone_{tool}") });
         (computer, names.filter(|n| if computer { tools::exists(n) } else { self.offers(n) }).collect())
     }
 
     fn offers(&self, tool: &str) -> bool {
         self.offered.iter().any(|t| t["function"]["name"] == tool)
+    }
+
+    /// Models make up likely-looking addresses, and then what "the page" says. What to tell them, if so.
+    fn made_up_address(&self, call: &Value) -> Option<String> {
+        let url = call["args"]["url"].as_str().filter(|_| call["tool"] == "web_fetch")?;
+        if self.knows_address(url) {
+            return None;
+        }
+        let known: Vec<&str> = self.links.iter().rev().take(6).map(String::as_str).collect();
+        let instead = if known.is_empty() { "Use web_search to find the page.".into() } else { format!("Addresses you do have: {}. Or use web_search.", known.join(" , ")) };
+        Some(format!("Error: {url} is not an address from the search results or the user, so it wasn't opened. {instead}"))
+    }
+
+    /// Is this an address the user wrote or a tool gave, or at least on a site one of them named?
+    fn knows_address(&self, url: &str) -> bool {
+        let host = |u: &str| {
+            let rest = u.split_once("://").map_or(u, |(_, r)| r);
+            rest.split(['/', '?', '#', ':']).next().unwrap_or("").trim_start_matches("www.").to_lowercase()
+        };
+        let site = host(url);
+        // Wikipedia's addresses can be told from the subject.
+        !site.is_empty() && (site.ends_with("wikipedia.org") || self.said.to_lowercase().contains(&site) || self.links.iter().any(|l| host(l) == site))
     }
 
     fn say(&mut self, text: &str) {
@@ -175,7 +202,7 @@ impl Agent {
             name = self.name,
             folders = crate::tools_ext::roots_text(),
             web = if crate::tools_ext::internet_on() {
-                "- Use web_search for anything recent or that you aren't sure of; it also opens the best pages. Answer with the actual facts and names from them, not with a list of pages, and give the address you used exactly as written. If they don't have the answer, use web_fetch on another result or say so.\n"
+                "- Use web_search for anything recent or that you aren't sure of; it also opens the best pages. Answer with the actual facts and names from them, not with a list of pages, and give the address you used exactly as written. Don't fill gaps in a page from your own knowledge: say what the page leaves out. If they don't have the answer, use web_fetch on another result or say so.\n"
             } else {
                 "- Web access is switched off. If the user wants something from the web, say it can be turned on with `internet = true` under [tools] in the config.\n"
             },
@@ -200,6 +227,9 @@ impl Agent {
         s.push_str("]\n\n");
         s.push_str(request);
         // After the request, where small models heed it best.
+        if asks_about_a_page(request) && tools::exists("web_fetch") {
+            s.push_str("\n\n[Tool for reading that page: web_fetch. Say only what it returns.]");
+        }
         let (computer, hints) = self.hints(request);
         if !hints.is_empty() {
             s.push_str(&format!("\n\n[Tool for this on the {}: {}]", if computer { "computer" } else { "phone" }, hints.join(", ")));
@@ -211,26 +241,39 @@ impl Agent {
     pub fn turn(&mut self, brain: &mut Brain, request: &str, stop: &AtomicBool, events: &mut dyn FnMut(AgentEvent), approve: Approve) -> Result<String> {
         brain.ensure(&mut |n| events(AgentEvent::Notice(n)))?;
         let context = brain.loaded().map_or(8192, |t| t.context as usize);
-        let start = self.history.len();
+        let mut start = self.history.len();
         self.say(request);
         self.history.push(json!({"role": "user", "content": self.user_message(request)}));
         let mut schemas = tools::schemas();
+        if !self.offered.is_empty() {
+            // Nobody is looking at the computer's windows; leaving those out keeps room for the phone's tools.
+            schemas.retain(|s| !matches!(s["function"]["name"].as_str(), Some("list_windows" | "click_window" | "type_text" | "press_keys" | "scroll_window" | "clipboard")));
+        }
         // Last, so what the model server has cached of the list before them still fits.
         schemas.extend(self.offered.iter().cloned());
         let system = self.system_prompt();
+        let fixed = system.len() + schemas.iter().map(|s| s.to_string().len()).sum::<usize>();
+        // In characters. The instructions are plain English and JSON (3.8 characters a token, measured); what
+        // people write and web pages hold can be denser.
+        let room = context.saturating_sub(RESERVED_TOKENS + fixed * 10 / 36).max(1000) * 3;
         // Calls already made in this turn, to catch a model that repeats itself instead of answering.
         let mut made: Vec<(String, Value)> = Vec::new();
         let mut repeats = 0;
         // Becomes true once the turn has read text that someone else wrote (files, web pages, command output).
         let mut tainted = false;
         let mut reminded = false;
-        let hinted = self.hints(request).1;
+        let mut hinted = self.hints(request).1;
+        // Asked what a page says, models recite what they remember of it, or say that it doesn't exist.
+        let must_read = asks_about_a_page(request) && tools::exists("web_fetch");
+        if must_read {
+            hinted.insert(0, "web_fetch".into());
+        }
 
         for step in 0..self.max_steps {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            fit_history(&mut self.history, start, context.saturating_sub(RESERVED_TOKENS) * 3);
+            start = fit_history(&mut self.history, start, room);
             let mut messages = vec![json!({"role": "system", "content": system})];
             messages.extend(self.history.iter().cloned());
             let mut reply = brain.chat(&messages, &schemas, stop, &mut |t| events(AgentEvent::Text(t.to_string())))?;
@@ -238,7 +281,7 @@ impl Agent {
             // Small models sometimes write down the call ("use `phone_flashlight(on)`") instead of making it.
             if reply.tool_calls.is_empty()
                 && !reminded
-                && let Some(tool) = names_a_call(&reply.content, &schemas).or_else(|| hinted.first().map(String::as_str).filter(|_| made.is_empty() && says_cant(&reply.content)))
+                && let Some(tool) = names_a_call(&reply.content, &schemas).or_else(|| hinted.first().map(String::as_str).filter(|_| made.is_empty() && (says_cant(&reply.content) || must_read)))
             {
                 reminded = true;
                 events(AgentEvent::Notice("trying again, with the tool for it".into()));
@@ -266,6 +309,7 @@ impl Agent {
         if stop.load(Ordering::Relaxed) {
             return Ok("(stopped)".into());
         }
+        fit_history(&mut self.history, start, room);
         self.history.push(json!({"role": "user", "content": "[Stop using tools now. Tell me briefly what you did and found so far, and what is still left to do.]"}));
         let mut messages = vec![json!({"role": "system", "content": system})];
         messages.extend(self.history.iter().cloned());
@@ -328,6 +372,9 @@ impl Agent {
             return text;
         }
         let call = tools::normalize(&json!({"tool": name, "args": args}));
+        if let Some(why) = self.made_up_address(&call) {
+            return why;
+        }
         let shown = tools::describe_call(&call);
         events(AgentEvent::Tool(shown.clone()));
 
@@ -361,6 +408,12 @@ impl Agent {
             Ok(o) => {
                 *tainted |= tools::reads_untrusted(&o.call);
                 self.private |= tools::reads_private(&o.call);
+                for link in links_in(&o.text) {
+                    self.links.retain(|l| *l != link);
+                    self.links.push(link);
+                }
+                let extra = self.links.len().saturating_sub(100);
+                self.links.drain(..extra);
                 events(AgentEvent::ToolResult { text: tools::clip(&o.text, 300), ok: true });
                 if o.text.trim().is_empty() { "(done; no output)".into() } else { o.text }
             }
@@ -377,6 +430,28 @@ fn means_computer(said: &str) -> bool {
     said.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "computer" | "pc" | "desktop" | "laptop" | "server" | "machine"))
 }
 
+/// Does the user want to know what is on a web page they name?
+fn asks_about_a_page(text: &str) -> bool {
+    let asks = ["read", "open", "say", "says", "what", "what's", "page", "summarize", "summarise", "summary", "check", "look", "tell", "fetch", "explain"];
+    names_a_page(text) && text.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| asks.contains(&w))
+}
+
+/// Does the user name a web page?
+fn names_a_page(text: &str) -> bool {
+    text.to_lowercase().split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).any(|w| {
+        let site = w.split('/').next().unwrap_or(w);
+        w.starts_with("http://") || w.starts_with("https://") || w.starts_with("www.") || [".com", ".org", ".net", ".io", ".dev"].iter().any(|end| site.len() > end.len() && site.ends_with(end))
+    })
+}
+
+/// The web addresses in a text.
+fn links_in(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '(' | ')' | '[' | ']'))
+        .filter(|w| w.starts_with("https://") || w.starts_with("http://"))
+        .map(|w| w.trim_end_matches(['.', ',', ';', ':']).to_string())
+        .collect()
+}
+
 /// Does an answer claim that something isn't possible?
 fn says_cant(text: &str) -> bool {
     let text = text.to_lowercase().replace('\u{2019}', "'");
@@ -391,13 +466,19 @@ fn names_a_call<'a>(text: &str, schemas: &'a [Value]) -> Option<&'a str> {
     })
 }
 
-/// Drop the oldest whole exchanges until the conversation fits in about `max_chars` characters. Never
-/// drops anything from the current turn (from `current` on), and always starts the kept part at a user
-/// message, so a tool result is never left without the call that asked for it.
-fn fit_history(history: &mut Vec<Value>, current: usize, max_chars: usize) {
+/// Make the conversation fit in about `max_chars` characters: drop the oldest whole exchanges, then
+/// shorten what tools returned earlier in the current turn (from `current` on). The kept part always
+/// starts at a user message, so a tool result is never left without the call that asked for it. Returns
+/// where the current turn starts now.
+fn fit_history(history: &mut Vec<Value>, current: usize, max_chars: usize) -> usize {
     let size = |h: &[Value]| h.iter().map(|m| m.to_string().len()).sum::<usize>();
+    if size(history) <= max_chars {
+        return current;
+    }
     let mut current = current;
-    while current > 0 && size(history) > max_chars {
+    // Well below the limit: every time the start changes the model has to read the whole conversation
+    // again, so it shouldn't change with each message.
+    while current > 0 && size(history) > max_chars * 6 / 10 {
         // Remove the first message, then anything up to the next user message.
         let mut cut = 1;
         while cut < current && history[cut]["role"] != "user" {
@@ -406,6 +487,19 @@ fn fit_history(history: &mut Vec<Value>, current: usize, max_chars: usize) {
         history.drain(..cut);
         current -= cut;
     }
+    // The newest result is what the model is about to use, so that one goes last.
+    for keep in [400, 150] {
+        for i in current..history.len() {
+            if size(history) <= max_chars {
+                return current;
+            }
+            if history[i]["role"] == "tool" && (i + 1 < history.len() || keep == 150) {
+                let short = tools::clip(history[i]["content"].as_str().unwrap_or_default(), if i + 1 < history.len() { keep } else { max_chars / 3 });
+                history[i]["content"] = short.into();
+            }
+        }
+    }
+    current
 }
 
 /// Remove a `<think>...</think>` block some models write even when told not to think.
@@ -478,6 +572,8 @@ mod tests {
         assert_eq!(agent.hints("What's my Wi-Fi signal like?"), (false, vec!["phone_read".to_string()]));
         assert_eq!(agent.hints("turn the volume up on my PC"), (true, vec!["volume".to_string()]));
         assert!(agent.hints("tell me about octopuses").1.is_empty());
+        assert!(agent.hints("open the best of those pages").1.is_empty());
+        assert_eq!(agent.hints("open spotify").1, ["phone_open_app"]);
         assert!(Agent::new(&Config::default()).hints("call mum").1.is_empty(), "nothing changes for someone at the computer");
         assert!(tools::phone_call("phone_adb_shell", &json!({})).is_none() && tools::phone_call("run_command", &json!({})).is_none());
         let size: usize = tools::phone_schemas().iter().map(|s| s.to_string().len()).sum();
@@ -491,6 +587,47 @@ mod tests {
         assert_eq!(names_a_call("Try `phone_flashlight`.", &schemas), Some("phone_flashlight"));
         assert_eq!(names_a_call("The flashlight is on. I can also mute (or unmute) it.", &schemas), None);
         assert_eq!(names_a_call("In Rust you'd write audio_mute(true).", &schemas), None);
+    }
+
+    #[test]
+    fn a_turn_with_many_long_results_still_fits() {
+        let size = |h: &[Value]| h.iter().map(|m| m.to_string().len()).sum::<usize>();
+        let mut h = vec![json!({"role": "user", "content": "old ".repeat(300)}), json!({"role": "assistant", "content": "yes"})];
+        let start = h.len();
+        h.push(json!({"role": "user", "content": "compare these"}));
+        for i in 0..8 {
+            h.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": i}]}));
+            h.push(json!({"role": "tool", "tool_call_id": i, "content": "word ".repeat(600)}));
+        }
+        let start = fit_history(&mut h, start, 8000);
+        assert!(size(&h) <= 8000, "{}", size(&h));
+        assert_eq!((start, h.len()), (0, 17), "the old exchange is gone, every call keeps its result");
+        assert!(h[16]["content"].as_str().unwrap().len() > 2000, "the newest result stays readable");
+
+        // Once full, it makes room for several messages at once.
+        let mut h: Vec<Value> = (0..20).flat_map(|_| [json!({"role": "user", "content": "x".repeat(200)}), json!({"role": "assistant", "content": "y".repeat(200)})]).collect();
+        let n = h.len();
+        let start = fit_history(&mut h, n, 6000);
+        assert!(size(&h) <= 3600 && start == h.len() && h[0]["role"] == "user");
+    }
+
+    #[test]
+    fn made_up_addresses_are_not_opened() {
+        let mut agent = Agent::new(&Config::default());
+        let call = json!({"tool": "web_fetch", "args": {"url": "http://delicious.example/lasagna"}});
+        agent.say("find me a lasagna recipe");
+        agent.links = links_in("1. Lasagna (https://food.example/a/lasagna).\nMore: <https://www.cook.example/b>");
+        assert_eq!(agent.links, ["https://food.example/a/lasagna", "https://www.cook.example/b"]);
+        let answer = agent.made_up_address(&call).unwrap();
+        assert!(answer.contains("wasn't opened") && answer.contains("https://food.example/a/lasagna"), "{answer}");
+        assert!(agent.knows_address("https://cook.example/c") && agent.knows_address("https://en.wikipedia.org/wiki/Lasagne"));
+        agent.say("read delicious.example/lasagna for me");
+        assert!(agent.made_up_address(&call).is_none());
+        assert!(names_a_page("read https://example.com and tell me what it says") && names_a_page("what's on example.org?"));
+        assert!(asks_about_a_page("read https://example.com") && !asks_about_a_page("I work at example.com"));
+        assert!(!names_a_page("open notes.txt") && !names_a_page("I like dogs. Come here"));
+        agent.clear();
+        assert!(!agent.knows_address("https://cook.example/c"));
     }
 
     #[test]

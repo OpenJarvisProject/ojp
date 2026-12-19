@@ -140,6 +140,9 @@ pub fn join(me: &Identity, code: &str, my_port: u16, addr: Option<SocketAddr>) -
                 found = super::net::browse(PAIR_SERVICE, Duration::from_secs(3)).into_iter().map(|f| f.addr).collect();
             }
             if found.is_empty() {
+                found = super::net::scan_again(&[PAIR_PORT]);
+            }
+            if found.is_empty() {
                 bail!("didn't find a device waiting to pair on this network (is pairing open on the other one? you can also give its address)");
             }
             found

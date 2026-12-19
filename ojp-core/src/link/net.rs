@@ -48,6 +48,16 @@ pub fn local_ips() -> Vec<Ipv4Addr> {
 /// multicast discovery doesn't (another program holding the mDNS port, a locked-down Wi-Fi).
 /// It only looks at this device's own /24 on each real network interface, and only at the given ports.
 pub(crate) fn scan(ports: &[u16]) -> Vec<SocketAddr> {
+    scan_net(ports, 0xFFFF_FF00, Duration::from_millis(250))
+}
+
+/// A slower [`scan`] for when that finds nothing: gives a dozing phone or a lost packet time (a connection
+/// is tried again after a second), and looks at up to 1,022 addresses where the network is that big.
+pub(crate) fn scan_again(ports: &[u16]) -> Vec<SocketAddr> {
+    scan_net(ports, 0xFFFF_FC00, Duration::from_millis(1300))
+}
+
+fn scan_net(ports: &[u16], widest: u32, patience: Duration) -> Vec<SocketAddr> {
     let mut targets: Vec<SocketAddr> = Vec::new();
     for iface in if_addrs::get_if_addrs().unwrap_or_default() {
         if !real_interface(&iface.name) || iface.is_loopback() {
@@ -59,10 +69,8 @@ pub(crate) fn scan(ports: &[u16]) -> Vec<SocketAddr> {
             continue;
         }
         let (ip, mut mask) = (u32::from(a.ip), u32::from(a.netmask));
-        // Big networks are not scanned whole: the 254 neighbours in this device's own /24.
-        if mask < 0xFFFF_FF00 {
-            mask = 0xFFFF_FF00;
-        }
+        // Big networks are not scanned whole, only this device's own part.
+        mask = mask.max(widest);
         let net = ip & mask;
         for host in 1..(!mask) {
             let candidate = net | host;
@@ -85,7 +93,7 @@ pub(crate) fn scan(ports: &[u16]) -> Vec<SocketAddr> {
             std::thread::spawn(move || {
                 loop {
                     let Some(t) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
-                    if TcpStream::connect_timeout(&t, Duration::from_millis(250)).is_ok() {
+                    if TcpStream::connect_timeout(&t, patience).is_ok() {
                         found.lock().unwrap_or_else(|e| e.into_inner()).push(t);
                     }
                 }

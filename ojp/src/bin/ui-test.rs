@@ -85,7 +85,7 @@ fn service(steps: Vec<String>) -> anyhow::Result<()> {
                 }
             }
             if text.starts_with("@pair ") {
-                std::thread::sleep(Duration::from_secs(9));
+                std::thread::sleep(Duration::from_secs(22)); // a pairing that has to look twice
                 let _ = ui.upgrade_in_event_loop(|ui| println!("   pairing: {} | brain choice {}", ui.global::<Settings>().get_pair_message(), ui.global::<Settings>().get_brain()));
             }
             show("after");
