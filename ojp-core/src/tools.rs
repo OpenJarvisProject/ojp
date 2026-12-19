@@ -160,7 +160,41 @@ fn active() -> Vec<&'static Tool> {
 /// (and llama-server) understand natively: `[{"type": "function", "function": {...}}]`.
 /// The small models' tools plus the daemon's own ([`BRAIN_ONLY`]).
 pub fn schemas() -> Vec<Value> {
-    brain_tools()
+    schemas_of(brain_tools())
+}
+
+/// What a phone offers to the assistant daemon it talks to (see `daemon::ClientMsg::Tools`): the tools that
+/// do something on the phone itself, named `phone_...`. Not raw shell commands.
+pub fn phone_schemas() -> Vec<Value> {
+    const ALSO: &[&str] = &["volume", "media", "open_app", "set_timer", "system_status"];
+    let offered = ANDROID_ONLY.iter().filter(|t| t.name != "adb_shell").chain(REGISTRY.iter().filter(|t| ALSO.contains(&t.name)));
+    let mut schemas = schemas_of(offered.collect());
+    for s in &mut schemas {
+        let f = &mut s["function"];
+        let name = f["name"].as_str().unwrap_or_default().to_string();
+        f["name"] = format!("phone_{}", name.trim_start_matches("phone_")).into();
+        f["description"] = match name.as_str() {
+            "system_status" => "the phone's battery level, storage and memory".into(),
+            // Its own description is long, and all of this is read by the model for every request.
+            "phone_read" => "look up something about the phone, such as its Wi-Fi network, band (2.4 or 5 GHz) and signal, with a read-only shell command run on the phone; `cmd wifi status` for the Wi-Fi, `ip -o addr` for its addresses, `getprop ro.product.model` for the model".into(),
+            _ => format!("on the user's phone: {}", f["description"].as_str().unwrap_or_default()).into(),
+        };
+    }
+    schemas
+}
+
+/// The call on this phone that a `phone_...` tool stands for, if it is one that was offered.
+pub fn phone_call(tool: &str, args: &Value) -> Option<Value> {
+    if !phone_schemas().iter().any(|s| s["function"]["name"] == tool) {
+        return None;
+    }
+    let name = if tool == "phone_read" { tool } else { tool.strip_prefix("phone_")? };
+    // Not through `normalize`-style guessing: a lookup that isn't one is refused by the tool itself.
+    Some(serde_json::json!({"tool": name, "args": args}))
+}
+
+fn schemas_of(tools: Vec<&'static Tool>) -> Vec<Value> {
+    tools
         .into_iter()
         .map(|t| {
             let mut properties = serde_json::Map::new();
@@ -1249,7 +1283,7 @@ fn zram_status(block: &Path) -> Option<String> {
 
 fn system_status() -> Result<String> {
     let mut parts = Vec::new();
-    if cfg!(target_os = "android")
+    if phone_mode()
         && let Ok(battery) = crate::tools_android::battery()
     {
         parts.push(battery);

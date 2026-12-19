@@ -94,17 +94,23 @@ fn check(config: &ojp_core::Config, config_path: &std::path::Path) -> anyhow::Re
 }
 
 fn pair(config: &ojp_core::Config, config_path: &std::path::Path) -> anyhow::Result<()> {
+    if !config.daemon.remote {
+        // Pairing is saying that other devices may connect.
+        ojp_core::storage::set_bool(config_path, "daemon", "remote", true)?;
+        println!("Turned on use from paired devices (`[daemon] remote = true`).");
+        let restarted = std::process::Command::new("systemctl").args(["--user", "try-restart", "ojpd"]).status().is_ok_and(|s| s.success());
+        println!("{}\n", if restarted { "Restarted ojpd." } else { "Restart ojpd for that to count." });
+    }
     let name = ojp_core::daemon::pair(config, &mut |code, me| {
         let ips: Vec<String> = ojp_core::link::net::local_ips().iter().map(ToString::to_string).collect();
-        println!("On the other device run:\n\n    ojpc --join {code}\n");
+        println!("Code:  {code}\n");
+        println!("On a phone: OpenJarvis > Settings > Devices > enter the code of another device.");
+        println!("On a computer: ojpc --join {code}\n");
         println!("(if it can't find this one by itself, add this device's address: ojpc --join {code} <ip>:47620,");
         println!(" where <ip> is one of {}; waiting up to 3 minutes)", ips.join(", "));
         println!("This device is called \"{}\".", me.name);
     })?;
     let me = ojp_core::link::Identity::load_or_create()?;
-    println!("\nPaired with {name}. On it, talk to this assistant with:  ojpc --to {}", me.name);
-    if !config.daemon.remote {
-        println!("First turn on remote use here: set `remote = true` under [daemon] in {}, then restart ojpd.", config_path.display());
-    }
+    println!("\nPaired with {name}. The phone app switches over by itself; on a computer, use:  ojpc --to {}", me.name);
     Ok(())
 }

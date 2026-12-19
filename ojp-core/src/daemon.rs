@@ -33,6 +33,11 @@ pub enum ClientMsg {
     New,
     /// Continue an earlier conversation that the client kept (empty: a new one).
     History { messages: Vec<Said> },
+    /// Tools that run on the client's own device, a phone (OpenAI function schemas, names `phone_...`).
+    /// The model may use them in this conversation; each use arrives as `call`.
+    Tools { tools: Vec<serde_json::Value> },
+    /// What the `call` with this number gave.
+    Result { id: u64, text: String, ok: bool },
     /// What is loaded and how much graphics memory is free.
     Status,
     /// Free the graphics card now.
@@ -61,6 +66,8 @@ pub enum DaemonMsg {
     ToolResult { text: String, ok: bool },
     /// "Shall I go ahead?": answer with `approve`.
     Ask { question: String },
+    /// Run this tool of yours; answer with `result`.
+    Call { id: u64, tool: String, args: serde_json::Value },
     /// The request is finished; `text` is the whole final answer.
     Done { text: String },
     Error { text: String },
@@ -141,7 +148,8 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
 
     let brain = Arc::new(Mutex::new(Brain::new(config.brain.clone())));
     eprintln!("ojpd: listening on {} ({})", path.display(), brain.lock().unwrap().describe());
-    let game = Arc::new(Mutex::new(None::<String>));
+    // A game may already be running.
+    let game = Arc::new(Mutex::new(crate::games::running(&config.brain.game_processes)));
     {
         let (brain, clients, game, extra) = (brain.clone(), clients.clone(), game.clone(), config.brain.game_processes.clone());
         std::thread::spawn(move || watch(&brain, &clients, &game, &extra));
@@ -252,7 +260,7 @@ pub fn pair(config: &Config, announce: &mut dyn FnMut(&str, &crate::link::Identi
 /// Every few seconds: game mode (free the card when a game starts or runs short of memory) and
 /// unloading a model nothing has used for a while.
 fn watch(brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>, extra: &[String]) {
-    let mut last: Option<String> = None;
+    let mut last: Option<String> = game.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // A game that started while the brain was busy with a request: handled once the request is done.
     let mut unhandled_start = false;
     let mut ticks = 0u32;
@@ -389,6 +397,9 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
                     Err(e) => send(&out, &DaemonMsg::Error { text: format!("{e:#}") })?,
                 }
             }
+            ClientMsg::Tools { tools } => agent.set_offered(tools),
+            // The answer to a call that isn't waited for any more.
+            ClientMsg::Result { .. } => {}
             ClientMsg::Approve { .. } => send(&out, &DaemonMsg::Error { text: "nothing is waiting for a yes or no".into() })?,
             ClientMsg::New => {
                 agent.clear();
@@ -441,24 +452,60 @@ fn run_turn(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBo
             stop.store(true, Ordering::Relaxed); // nobody is listening any more
         }
     };
-    let mut approve = |question: &str| -> bool {
-        if send(out, &DaemonMsg::Ask { question: question.to_string() }).is_err() {
+    agent.turn(&mut guard, text, stop, &mut events, &mut SessionClient { out, rx, stop, calls: 0 })
+}
+
+/// The agent's way to the client of a session.
+struct SessionClient<'a> {
+    out: &'a Mutex<UnixStream>,
+    rx: &'a Receiver<ClientMsg>,
+    stop: &'a AtomicBool,
+    calls: u64,
+}
+
+impl SessionClient<'_> {
+    /// The client's next message, or None when the request was stopped, the client is gone or it took too long.
+    fn next(&self, limit: Duration) -> Option<ClientMsg> {
+        let until = std::time::Instant::now() + limit;
+        while !self.stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+            match self.rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(msg) => return Some(msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl crate::agent::Client for SessionClient<'_> {
+    fn approve(&mut self, question: &str) -> bool {
+        if send(self.out, &DaemonMsg::Ask { question: question.to_string() }).is_err() {
             return false;
         }
-        // Wait for the answer; anything else that arrives meanwhile counts as "no".
+        // Anything else that arrives meanwhile counts as "no".
         loop {
-            if stop.load(Ordering::Relaxed) {
-                return false;
-            }
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(ClientMsg::Approve { yes }) => return yes,
-                Ok(_) => return false,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            match self.next(Duration::from_secs(24 * 3600)) {
+                Some(ClientMsg::Result { .. }) => continue,
+                Some(ClientMsg::Approve { yes }) => return yes,
+                _ => return false,
             }
         }
-    };
-    agent.turn(&mut guard, text, stop, &mut events, &mut approve)
+    }
+
+    fn call(&mut self, tool: &str, args: &serde_json::Value) -> Result<String> {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.calls = CALLS.fetch_add(1, Ordering::Relaxed);
+        send(self.out, &DaemonMsg::Call { id: self.calls, tool: tool.into(), args: args.clone() })?;
+        // Long enough for the phone's user to answer a question of its own.
+        loop {
+            match self.next(Duration::from_secs(120)) {
+                Some(ClientMsg::Result { id, text, ok }) if id == self.calls => return if ok { Ok(text) } else { Err(anyhow::anyhow!(text)) },
+                Some(_) => continue,
+                None => anyhow::bail!("the phone didn't answer"),
+            }
+        }
+    }
 }
 
 /// A client connection (used by `ojpc`, and usable by any Rust client).

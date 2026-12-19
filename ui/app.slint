@@ -1141,6 +1141,12 @@ component SettingsPage inherits Rectangle {
                         selected: Settings.brain == 2;
                         chosen => { Settings.brain = 2; Settings.brain-changed(2); }
                     }
+                    ChoiceRow {
+                        title: "My computer's assistant (ojpd)";
+                        description: "The assistant running on a paired computer answers, with its bigger model, its memory of you and its tools. This device answers by itself when the computer can't be reached. Pair it with `ojpd --pair` there.";
+                        selected: Settings.brain == 3;
+                        chosen => { Settings.brain = 3; Settings.brain-changed(3); }
+                    }
                     Text {
                         text: "Either way, a request runs on this device unless you name another one (\"remind me on my phone ...\", \"ask my laptop ...\").";
                         wrap: word-wrap;

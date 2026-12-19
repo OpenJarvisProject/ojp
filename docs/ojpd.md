@@ -159,9 +159,13 @@ comes from its `steamapps/common` folder), and `game_processes = ["Minecraft", .
 ojpd can serve your other devices over the network, through the same encrypted link the apps use
 for pairing (Noise XX: each device proves its own key; nothing else gets in).
 
-1. On the computer running ojpd, set `remote = true` under `[daemon]` (port 47610 by default) and
-   restart it. Then run `ojpd --pair`: it shows a code.
-2. On the other device run `ojpc --join <code>` (add `<ip>:47620` if they aren't on the same
+1. On the computer running ojpd, run `ojpd --pair`: it shows a code, and turns on `remote` under
+   `[daemon]` (port 47610 by default) if it was off.
+2. On a phone: OpenJarvis, Settings, Devices, enter the code. The app then uses this assistant
+   (Settings: "My computer's assistant (ojpd)") and goes back to the phone's own model when the
+   computer can't be reached. The assistant can also use the phone's tools (flashlight, battery,
+   alarms, calls, texts, apps and so on) while you talk to it from there; raw shell commands aren't
+   offered. On another computer run `ojpc --join <code>` (add `<ip>:47620` if they aren't on the same
    network). It prints the daemon's device name.
 3. From then on: `ojpc --to <name>` (or `OJPC_TO=<name> ojpc`). It works like a local client:
    approvals are asked on the device you're typing on, and timers reach it as events.
@@ -215,7 +219,6 @@ is waiting counts as no. Closing the connection stops whatever it asked for.
 
 ## Not done yet
 
-- The desktop and phone apps as clients (today: `ojpc`).
 - Wake-on-LAN for a sleeping daemon computer.
 - Idle tasks that propose instead of act, with an approval inbox.
 - Speech in and out through the daemon.

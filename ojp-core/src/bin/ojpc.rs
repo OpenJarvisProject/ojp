@@ -255,7 +255,7 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
                 eprintln!("error: {text}");
                 break Ok(());
             }
-            DaemonMsg::Hello { .. } | DaemonMsg::Status { .. } | DaemonMsg::Event { .. } => {}
+            DaemonMsg::Hello { .. } | DaemonMsg::Call { .. } | DaemonMsg::Status { .. } | DaemonMsg::Event { .. } => {}
         }
     };
     if mid_line {

@@ -4,6 +4,9 @@
 //! main model (in-process GGUF or any OpenAI-compatible server), tools, and
 //! the persona (name, wake word, voice). A piece that is missing or fails
 //! degrades gracefully instead of taking the rest down; see engine.rs.
+/// For the apps, which pass tool arguments along.
+pub use serde_json;
+
 pub mod agent;
 pub mod brain;
 pub mod chats;

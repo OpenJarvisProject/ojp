@@ -205,6 +205,11 @@ impl WarmProgress {
     }
 }
 
+/// With "ojpd" this engine only runs when that can't be reached, so it answers by itself.
+fn local_or(brain: &str) -> String {
+    if brain == "ojpd" { "local".into() } else { brain.to_string() }
+}
+
 impl Engine {
     pub fn new(config: &Config) -> Result<Engine> {
         Engine::new_with_progress(config, std::sync::Arc::new(|_, _| {}))
@@ -386,7 +391,7 @@ impl Engine {
         });
         Ok(Engine {
             link,
-            brain: config.link.brain.clone(),
+            brain: local_or(&config.link.brain),
             delegated: None,
             remote_pending: None,
             awaiting_remote: None,
@@ -853,7 +858,7 @@ impl Engine {
 
     /// Change where chat answers are written ("local", "auto", "remote"); see `[link] brain`.
     pub fn set_brain(&mut self, brain: &str) {
-        self.brain = brain.to_string();
+        self.brain = local_or(brain);
     }
 
     pub fn link(&self) -> Option<&LinkHandle> {

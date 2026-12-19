@@ -167,6 +167,7 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
     settings.set_brain(match setup.config.link.brain.as_str() {
         "auto" => 1,
         "remote" => 2,
+        "ojpd" => 3,
         _ => 0,
     });
     settings.set_profile(profile_index(&setup.config.models.profile));
@@ -462,19 +463,30 @@ fn stop_reply() {
 
 /// Use ojpd from now on, if it is running (and the config doesn't say otherwise).
 fn connect_service(setup: &Setup, ui: &slint::Weak<AppWindow>, tx: &mpsc::Sender<Request>, chat: &StoredChat) -> Option<Service> {
-    if cfg!(target_os = "android") || !setup.config.daemon.app {
-        return None;
-    }
-    let mut service = Service::connect(tx)?;
+    // The one on this computer; or, when that is what the user chose, a paired computer's.
+    let here = !ojp_core::tools::phone_mode() && setup.config.daemon.app;
+    let there = setup.config.link.brain == "ojpd";
+    let mut service = here.then(|| Service::connect(tx, false).ok()).flatten().or_else(|| there.then(|| Service::connect(tx, true).ok()).flatten())?;
     service.set_history(&chat.messages);
     set_download(ui, false, String::new(), -1.0);
     drop_setup_messages(ui);
-    set_model_note(ui, "The assistant service (ojpd) is running, so the app uses its model. The choice here is only for when it isn't running.".into(), false);
+    set_model_note(ui, "The app uses the assistant service (ojpd) and its model. The choice here is only for when that can't be reached.".into(), false);
     let info = format!("Using the assistant service (ojpd)\nSettings file: {}", setup.config_path.display());
     let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_info(info.into()));
     let status = service.status();
     set_state(ui, false, Some(status.unwrap_or_else(|| "ojpd".into())));
     Some(service)
+}
+
+/// Is the service gone for longer than a restart, or a phone's Wi-Fi dropping out, takes? Counts one look.
+fn lost_for(looks: &mut Option<u32>) -> bool {
+    let Some(n) = looks else { return false };
+    *n += 1;
+    let gone = *n >= if ojp_core::tools::phone_mode() { 3 } else { 1 };
+    if gone {
+        *looks = None;
+    }
+    gone
 }
 
 /// One reply from ojpd, shown as it is written: the answer, and the grey line's parts.
@@ -966,6 +978,16 @@ fn pair_in_background(ui: slint::Weak<AppWindow>, send: impl Fn(Request) + Send 
             Some(code) => link::pair::join(&me, code, DEFAULT_PORT, None),
         });
         let message = match result {
+            // A computer running ojpd: use its assistant from now on. It may need a moment to save the pairing.
+            Ok(peer) if code.is_some() && (0..4).any(|i| {
+                std::thread::sleep(Duration::from_millis(700 * i));
+                service::answers(&peer.name)
+            }) =>
+            {
+                send(Request::Brain(3));
+                let _ = ui.upgrade_in_event_loop(|ui| ui.global::<Settings>().set_brain(3));
+                format!("Paired with {}. This app now uses its assistant.", peer.name)
+            }
             Ok(peer) => format!("Paired with {} ({}).", peer.name, peer.kind),
             Err(e) => format!("Couldn't pair: {e:#}"),
         };
@@ -1011,7 +1033,8 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
     let mut chat = StoredChat::new();
     show_chat(&ui, &store, &chat);
     let mut service = connect_service(&setup, &ui, &tx, &chat);
-    let mut service_lost = false;
+    // Looks since the service was lost, until the app's own models have stepped in.
+    let mut service_lost: Option<u32> = None;
     let mut engine = if service.is_some() { None } else { load_engine(&setup, &ui) };
     warm_up(&mut engine, &ui);
     // The device link: one server for the life of the app (engines come and go as models change).
@@ -1047,7 +1070,8 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
             tts.stop();
         }
         // ojpd was started, or came back, since the last look.
-        if service.is_none() && matches!(request, Request::Ask(_) | Request::Devices) {
+        // A question doesn't wait for a computer out of reach when this device can answer it.
+        if service.is_none() && (matches!(request, Request::Devices) || matches!(request, Request::Ask(_)) && (engine.is_none() || setup.config.link.brain != "ojpd")) {
             service = connect_service(&setup, &ui, &tx, &chat);
             if service.is_some() {
                 engine = None;
@@ -1057,7 +1081,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                         ui.global::<Chat>().set_thinking(true);
                     });
                 }
-            } else if matches!(request, Request::Devices) && std::mem::take(&mut service_lost) && engine.is_none() && download::missing(&setup.config).is_empty() {
+            } else if matches!(request, Request::Devices) && engine.is_none() && lost_for(&mut service_lost) && download::missing(&setup.config).is_empty() {
                 // It is gone for longer than a restart takes: the app's own models step in.
                 engine = load_engine(&setup, &ui);
                 if let Some(engine) = engine.as_mut() {
@@ -1078,8 +1102,8 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
             Request::ServiceGone(id) => {
                 if service.as_ref().is_some_and(|s| s.id == id) {
                     service = None;
-                    service_lost = true;
-                    set_state(&ui, false, Some("The assistant service (ojpd) stopped".into()));
+                    service_lost = Some(0);
+                    set_state(&ui, false, Some("Lost the assistant service (ojpd); trying again".into()));
                 }
             }
             Request::Download(index, include_main) => {
@@ -1120,13 +1144,27 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 }
             }
             Request::Brain(choice) => {
-                let brain = ["local", "auto", "remote"].get(choice as usize).copied().unwrap_or("local");
+                let brain = ["local", "auto", "remote", "ojpd"].get(choice as usize).copied().unwrap_or("local");
                 if let Err(e) = storage::set_str(&setup.config_path, "link", "brain", brain) {
                     push_message(&ui, format!("Couldn't save that setting: {e:#}"), "settings");
                 }
                 let _ = reload_config(&mut setup);
                 if let Some(engine) = engine.as_mut() {
                     engine.set_brain(brain);
+                }
+                if brain == "ojpd" && service.is_none() {
+                    service = connect_service(&setup, &ui, &tx, &chat);
+                    if service.is_some() {
+                        engine = None;
+                    } else if let Err(e) = Service::connect(&tx, true) {
+                        push_message(&ui, format!("Couldn't reach a paired computer's assistant: {e:#}. I'll keep trying, and answer with this device's own model until then."), "settings");
+                    }
+                } else if brain != "ojpd" && service.as_ref().is_some_and(|s| !s.device.is_empty()) {
+                    service = None;
+                    engine = load_engine(&setup, &ui);
+                    if let Some(engine) = engine.as_mut() {
+                        engine.set_history(chat.messages.iter().map(|m| (m.from_user, m.text.clone())));
+                    }
                 }
             }
             Request::ShizukuAction => {
@@ -1329,8 +1367,15 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 }
             }
             Request::Ask(_) if engine.is_none() && service.is_none() => {
-                edit_last(&ui, |m| {
-                    m.text = "No model is loaded. Start the assistant service (`systemctl --user start ojpd`), or download a model in Settings.".into();
+                let text = if setup.config.link.brain == "ojpd" {
+                    "I can't reach your computer's assistant right now, and this device has no model of its own. Check that the computer is on and on the same network, or download a model in Settings."
+                } else if ojp_core::tools::phone_mode() {
+                    "No model is loaded yet. Use the Download button, or pair this phone with a computer running ojpd (Settings, Devices)."
+                } else {
+                    "No model is loaded. Start the assistant service (`systemctl --user start ojpd`), or download a model in Settings."
+                };
+                edit_last(&ui, move |m| {
+                    m.text = text.into();
                     m.meta = "".into();
                 });
                 set_state(&ui, false, None);

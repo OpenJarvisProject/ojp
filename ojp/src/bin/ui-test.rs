@@ -11,9 +11,23 @@ use std::time::Duration;
 
 /// `ui-test service STEP...` drives the app against a running ojpd (OJPD_SOCKET; give it folders of its own
 /// with XDG_CONFIG_HOME and XDG_DATA_HOME). A step is a message to send (yes is answered to questions, or no
-/// if it starts with "no:"), @new, @open (the newest saved chat) or @wait SECONDS.
+/// if it starts with "no:"), @new, @open (the newest saved chat),
+/// @pair CODE or @wait SECONDS. With OJP_PHONE_TOOLS it plays a phone.
 fn service(steps: Vec<String>) -> anyhow::Result<()> {
     let (config_path, data_dir) = ojp_core::config::desktop_paths();
+    if ojp_core::tools::phone_mode() {
+        // A phone where everything works.
+        ojp_core::platform::install(|method, arg| {
+            if !matches!(method, "busy" | "notify_reply" | "keepalive_get" | "shizuku_state") {
+                println!("   PHONE: {method} {arg}");
+            }
+            Ok(match method {
+                "battery" | "info" => "battery: 63%, not charging".into(),
+                "contact" => "Mia: +1 555 0100".into(),
+                _ => "ok".into(),
+            })
+        });
+    }
     let (config, warning) = ojp_core::Config::load_or_default(&config_path, &data_dir);
     let drive = move |ui: slint::Weak<AppWindow>| {
         let wait = |limit: u64| {
@@ -58,6 +72,7 @@ fn service(steps: Vec<String>) -> anyhow::Result<()> {
                     let c = ui.global::<Chat>();
                     match text.as_str() {
                         "@new" => c.invoke_clear(),
+                        t if t.starts_with("@pair ") => ui.global::<Settings>().invoke_pair_join(t[6..].into()),
                         "@open" => c.invoke_open_chat(c.get_chats().row_data(0).map(|c| c.id).unwrap_or_default()),
                         _ => c.invoke_send(text.into()),
                     }
@@ -68,6 +83,10 @@ fn service(steps: Vec<String>) -> anyhow::Result<()> {
                     let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Chat>().invoke_answer(yes));
                     std::thread::sleep(Duration::from_millis(300));
                 }
+            }
+            if text.starts_with("@pair ") {
+                std::thread::sleep(Duration::from_secs(9));
+                let _ = ui.upgrade_in_event_loop(|ui| println!("   pairing: {} | brain choice {}", ui.global::<Settings>().get_pair_message(), ui.global::<Settings>().get_brain()));
             }
             show("after");
         }

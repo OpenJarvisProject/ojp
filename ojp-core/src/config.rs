@@ -62,6 +62,7 @@ enabled = true
 # Where chat answers are written. "local" (the default): always on this device. Other devices are only used
 # when you name one ("ask my laptop ..." / "remind me on my phone ..."). "auto": borrow a paired device's
 # bigger model only when this device has none. "remote": a paired device's model whenever one is reachable.
+# "ojpd" uses the assistant daemon (ojpd) of a paired computer whenever it can be reached.
 brain = "local"
 
 [tts]

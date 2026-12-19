@@ -206,6 +206,8 @@ fn shorten(out: &str) -> String {
 /// Look something up on the phone with a read-only command: through Shizuku when it's on, otherwise by
 /// answering the common ones from what Android tells any app.
 pub fn phone_read(command: &str) -> Result<String> {
+    // A 4B sometimes leaves the "cmd" out.
+    let command = if command.trim() == "wifi status" { "cmd wifi status" } else { command };
     if !is_lookup(command) {
         bail!("that isn't a read-only lookup, so I won't run it on my own; adb_shell can run it after asking you");
     }
