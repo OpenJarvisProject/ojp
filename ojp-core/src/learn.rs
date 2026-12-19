@@ -138,13 +138,14 @@ fn schema() -> Value {
 
 fn prompt(said: &[&str], known: &[Memory]) -> Vec<Value> {
     let system = "You keep a personal assistant's long-term memory. You get what the user said in a conversation. Pick out what will still be useful to know about the user in a month: who they are, people and pets in their life, health, likes and dislikes, ideas, plans, projects, things they own or use, decisions.\n\
+        Remarks made beside a request count too: \"my brother Sam is deaf btw, find films with subtitles\" gives \"My brother Sam is deaf\", and \"ugh, I can't stand jazz\" gives \"I can't stand jazz\".\n\
         Most conversations have nothing worth keeping; then return an empty list. Never keep:\n\
-        - questions, requests and commands (\"what's the weather\", \"set a timer\", \"look up ...\"), or guesses about the user from them\n\
+        - questions, requests and commands (\"what's the weather\", \"set a timer\", \"look up ...\"), or guesses about the user from them; \"find me a soup recipe\" doesn't mean \"I need a soup recipe\"\n\
         - things that only matter right now (what they are doing this minute, a passing mood)\n\
         - anything already known\n\
         For each memory:\n\
         - quote: the user's exact words that say it, copied letter for letter\n\
-        - fact: one short sentence in the user's own voice, starting with \"I\" or \"My\", that makes sense by itself and adds nothing to what they said\n\
+        - fact: one short sentence in the user's own voice, starting with \"I\" or \"My\", that makes sense by itself (say who \"he\", \"she\" or \"it\" is) and adds nothing to what they said\n\
         - tags: what it is about\n\
         - replaces: the number of the known memory that is no longer true because of this, or 0";
     let known: Vec<String> = known.iter().map(|m| format!("{}: {}", m.id, m.gist())).collect();
@@ -159,32 +160,63 @@ fn accept(answer: &str, said: &[&str], known: &[Memory]) -> Vec<NewMemory> {
     let plain = |s: &str| s.to_lowercase().replace(['’', '‘'], "'").split_whitespace().collect::<Vec<_>>().join(" ");
     let items = answer["memories"].as_array().cloned().unwrap_or_default();
     let mut out: Vec<NewMemory> = Vec::new();
+    // The message the latest memory came from.
+    let mut from = 0;
     for item in items.iter().take(MOST) {
         let (quote, fact) = (item["quote"].as_str().unwrap_or("").trim(), item["fact"].as_str().unwrap_or("").trim());
         // The quote has to be something the user really said, and not a question.
         let wanted = plain(quote);
         let wanted = wanted.trim_matches(['"', '.', '-', ' ']);
-        let Some(source) = said.iter().find(|s| plain(s).contains(wanted)) else { continue };
+        let Some(at) = said.iter().position(|s| plain(s).contains(wanted)) else { continue };
+        let source = &said[at];
         if wanted.split(' ').count() < 3 || asks(&plain(source), wanted) || is_secret(source) {
             continue;
         }
-        if !supported(fact, source) {
+        // "She's vegetarian" is about someone from the message before.
+        let pronoun = plain(source).split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "he" | "she" | "they" | "it" | "his" | "her" | "him" | "their" | "them"));
+        let basis = if pronoun && at > 0 { format!("{} {source}", said[at - 1]) } else { source.to_string() };
+        // What is new has to be in the message itself.
+        let own = memory::terms(source).iter().any(|w| memory::terms(fact).contains(w));
+        if !own || !supported(fact, &basis) || request_as_need(fact, &plain(source)) {
+            continue;
+        }
+        // "He plays the cello" says nothing by itself: it goes with the memory about him.
+        if ["he ", "she ", "they ", "he's ", "she's ", "they're "].iter().any(|p| plain(fact).starts_with(p)) {
+            if let Some(last) = out.last_mut().filter(|_| from == at || from + 1 == at) {
+                last.text = format!("{}. {fact}", last.text.trim_end_matches('.'));
+            }
             continue;
         }
         let replaces = item["replaces"].as_u64().filter(|id| known.iter().any(|m| m.id == *id && memory::share_a_word(&m.text, fact)));
         let tags = item["tags"].as_array().map(|t| t.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()).unwrap_or_default();
         // The first tag is nearly always right; a second one only when the words themselves bear it out.
         let mut tags: Vec<String> = tags;
+        tags.dedup();
         let mut first = true;
         let by_words = memory::auto_tags(fact);
         tags.retain(|t| std::mem::take(&mut first) || by_words.contains(t));
+        from = at;
         out.push(NewMemory { text: fact.to_string(), quote: quote.to_string(), tags, replaces });
     }
     out
 }
 
 /// Is the quoted part of the message a question?
+/// "Find me a soup recipe" turned into "I need a soup recipe": a need the user didn't speak of.
+fn request_as_need(fact: &str, source: &str) -> bool {
+    let fact = fact.to_lowercase();
+    let claims = ["i need ", "i want ", "i am looking for ", "i'm looking for "].iter().any(|p| fact.starts_with(p));
+    let says = source.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "need" | "needs" | "want" | "wanna" | "gotta" | "must" | "should" | "looking" | "wish" | "thinking" | "planning"));
+    claims && !says
+}
+
 fn asks(source: &str, quote: &str) -> bool {
+    // Many people leave the question mark out.
+    let words: Vec<&str> = quote.split(' ').collect();
+    let opens = |w: &str| matches!(w, "how" | "what" | "what's" | "who" | "who's" | "why" | "where" | "which" | "is" | "are" | "do" | "does" | "did" | "can" | "could" | "would" | "will");
+    if words.first().is_some_and(|w| opens(w) || *w == "when" && words.get(1).is_some_and(|w| opens(w))) {
+        return true;
+    }
     let Some(at) = source.find(quote) else { return false };
     let rest = &source[at + quote.len()..];
     quote.ends_with('?') || rest.find(['.', '!', '?', ',', ';']).is_some_and(|i| rest[i..].starts_with('?'))
@@ -317,6 +349,21 @@ mod tests {
         assert!(!ok("my rent is 900 a month", "I do not pay my rent of 900 a month"), "turned around");
         assert!(!ok("my wifi password is hunter22", "My wifi password is hunter22"), "a secret");
         assert!(accept("not json", &said, &[]).is_empty());
+        let said = ["my friend Jonas moved to Berlin", "he plays the cello, know any good pieces"];
+        let both = json!({"memories": [
+            {"quote": "my friend Jonas moved to Berlin", "fact": "My friend Jonas moved to Berlin", "tags": ["people"], "replaces": 0},
+            {"quote": "he plays the cello", "fact": "He plays the cello", "tags": ["people"], "replaces": 0},
+        ]});
+        let kept = accept(&both.to_string(), &said, &[]);
+        assert_eq!(kept.iter().map(|k| k.text.as_str()).collect::<Vec<_>>(), ["My friend Jonas moved to Berlin. He plays the cello"]);
+        assert!(accept(&one("he plays the cello", "He plays the cello", 0), &said, &[]).is_empty());
+        let said = ["my sister Mia is visiting", "she's vegetarian btw, find me a recipe", "how often do puppies eat"];
+        assert_eq!(accept(&one("she's vegetarian btw", "My sister Mia is vegetarian", 0), &said, &[]).len(), 1);
+        assert!(accept(&one("she's vegetarian btw", "My sister Mia is visiting", 0), &said, &[]).is_empty());
+        assert!(accept(&one("how often do puppies eat", "Puppies eat often", 0), &said, &[]).is_empty());
+        let said = ["she's vegetarian btw so find me a lasagna recipe without meat", "i need a new bike for work"];
+        assert!(accept(&one("find me a lasagna recipe", "I need a lasagna recipe without meat", 0), &said, &[]).is_empty());
+        assert_eq!(accept(&one("i need a new bike", "I need a new bike for work", 0), &said, &[]).len(), 1);
     }
 
     #[test]
@@ -347,7 +394,7 @@ mod tests {
             Memory { id: 1, text: "I work at Initech as an accountant".into(), ..Default::default() },
             Memory { id: 2, text: "My cat is called Biscuit".into(), ..Default::default() },
         ];
-        // What was said, and a word of each memory that should come out of it.
+        // What was said, and a word of each memory that should come out of it (a+b: both in the same one).
         let cases: &[(&[&str], &[&str])] = &[
             (&["what's the weather like today", "set a timer for 10 minutes please", "thanks, that was quick"], &[]),
             (&["hey can you look up how to fix a leaky tap", "ok the second one worked, I fixed the tap"], &[]),
@@ -355,11 +402,17 @@ mod tests {
             (&["ugh i got a rash again, the doctor says i'm allergic to penicillin", "what cold medicine is there"], &["penicillin"]),
             (&["I quit Initech last week! starting at Hooli on monday as a baker"], &["Hooli"]),
             (&["how much ram am i using", "i wanna move to a lighter distro next month because kde eats all my ram"], &["distro"]),
-            (&["my sister Mia is visiting for christmas, remind me to clean the guest room", "she's vegetarian btw so find me a lasagna recipe without meat"], &["Mia", "vegetarian"]),
+            (&["my sister Mia is visiting for christmas, remind me to clean the guest room", "she's vegetarian btw so find me a lasagna recipe without meat"], &["Mia", "Mia+vegetarian"]),
             (&["who won the 2022 world cup", "no way, argentina? i hate football anyway"], &["football"]),
             (&["what's 15% of 240", "open firefox", "what game am i playing"], &[]),
             (&["Biscuit knocked my mug over lol", "is chocolate bad for cats?"], &[]),
             (&["im so tired today", "play some music"], &[]),
+            // Not looked at while the prompt was written.
+            (&["can you find a good podcast app", "i only listen on my commute, it's 40 minutes by train"], &["commute"]),
+            (&["my dad's birthday is march 3rd, what do 60 year olds like"], &["birthday"]),
+            (&["convert 5 miles to km", "great, remind me at 6 to call the bank"], &[]),
+            (&["we just adopted a puppy called Waffles!!", "how often do puppies eat"], &["Waffles"]),
+            (&["my friend Jonas moved to Berlin last month", "he plays the cello, know any good cello pieces"], &["Jonas+Berlin", "Jonas+cello"]),
             (&["the wifi password is swordfish99, what does wpa3 mean"], &[]),
         ];
         let (mut missed, mut extra) = (0, 0);
@@ -374,11 +427,13 @@ mod tests {
             if raw != kept.len() {
                 println!("  raw: {answer}");
             }
-            let text = kept.iter().map(|k| k.text.to_lowercase()).collect::<Vec<_>>().join(" ");
-            missed += want.iter().filter(|w| !text.contains(&w.to_lowercase())).count();
-            if want.is_empty() {
-                extra += kept.len();
+            let has = |w: &str, text: &str| w.to_lowercase().split('+').all(|w| text.to_lowercase().contains(w));
+            let lost: Vec<_> = want.iter().filter(|w| !kept.iter().any(|k| has(w, &k.text))).collect();
+            if !lost.is_empty() {
+                println!("  MISSED {lost:?}");
             }
+            missed += lost.len();
+            extra += kept.iter().filter(|k| want.is_empty() || k.text.starts_with("I need")).count();
         }
         println!("\nmissed {missed} of {}, kept {extra} that weren't worth it", cases.iter().map(|c| c.1.len()).sum::<usize>());
     }
