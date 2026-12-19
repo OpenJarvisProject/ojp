@@ -19,6 +19,7 @@ pub mod desktop;
 pub mod download;
 pub mod engine;
 pub mod format;
+pub mod learn;
 pub mod link;
 pub mod math;
 pub mod memory;

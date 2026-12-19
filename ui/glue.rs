@@ -652,15 +652,24 @@ fn push_message(ui: &slint::Weak<AppWindow>, text: String, meta: &'static str) {
     });
 }
 
+/// A small grey line on its own.
+fn push_note(ui: &slint::Weak<AppWindow>, meta: String) {
+    push_row(ui, move || Message { meta: meta.into(), ..Default::default() });
+}
+
 /// Like `push_message`, for something that came by itself: a question just sent and the empty reply that
 /// waits for its answer stay last.
 fn push_aside(ui: &slint::Weak<AppWindow>, text: String, meta: &'static str) {
+    push_row(ui, move || reply(&text, meta));
+}
+
+fn push_row(ui: &slint::Weak<AppWindow>, row: impl FnOnce() -> Message + Send + 'static) {
     let _ = ui.upgrade_in_event_loop(move |ui| {
         let chat = ui.global::<Chat>();
         let messages = chat.get_messages();
         let model = messages.as_any().downcast_ref::<VecModel<Message>>().expect("VecModel");
         let n = model.row_count();
-        model.insert(if chat.get_thinking() && n >= 2 { n - 2 } else { n }, reply(&text, meta));
+        model.insert(if chat.get_thinking() && n >= 2 { n - 2 } else { n }, row());
     });
 }
 
@@ -1058,7 +1067,9 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
         }
         match request {
             Request::ServiceEvent { kind, text } => {
-                if kind == "reminder" {
+                if kind == "memory" {
+                    push_note(&ui, text);
+                } else if kind == "reminder" {
                     push_aside(&ui, text, "reminder");
                 } else if let Some(status) = service.as_mut().and_then(|s| s.status()) {
                     set_state(&ui, false, Some(format!("{status} · {text}")));

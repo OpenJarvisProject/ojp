@@ -151,6 +151,9 @@ keyboard_on_return = false
 # threads = 4
 
 [daemon]
+# Remember useful things from your conversations by itself (kept on this computer; /review shows them, /undo
+# takes the last ones back, /private leaves a conversation out).
+learn = true
 # The desktop app uses the assistant daemon (ojpd) when it is running, instead of loading its own small models.
 app = true
 # Let your other devices use this assistant daemon (ojpd) over the network. Only devices paired with
@@ -199,13 +202,14 @@ pub struct Config {
 #[serde(default)]
 pub struct Daemon {
     pub app: bool,
+    pub learn: bool,
     pub remote: bool,
     pub port: u16,
 }
 
 impl Default for Daemon {
     fn default() -> Self {
-        Daemon { app: true, remote: false, port: 47610 }
+        Daemon { app: true, learn: true, remote: false, port: 47610 }
     }
 }
 

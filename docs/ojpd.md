@@ -95,6 +95,29 @@ What it remembers, your notes, todo list and chats stay on this computer, in `~/
 only your account can open. If a web search would contain a word it only knows from its memory of you, it
 asks first. Tool calls aren't written to the log unless `OJP_LOG_CALLS` is set.
 
+## What it remembers
+
+Two minutes after a conversation goes quiet (or when it ends), the model looks back over what you said and
+saves what may matter later, with tags: `saved: [ideas] I want to make a lighthouse game`. It sees only your own
+messages, must quote your exact words for each memory, and the quote and the fact are checked against them
+before anything is saved. It waits while a game runs or when only the CPU model fits. Passwords, card
+numbers and the like are only saved if you ask. A newer fact can replace an older one.
+
+These commands work in `ojpc` and the app, and don't use the model:
+
+| Command | What it does |
+|---|---|
+| `/memories` | everything, `/health`, `/ideas`, ...: one tag, `/tags`: all tags |
+| `/find health allergy` | search in a tag, or everywhere; `/find #12` shows one in full |
+| `/add plans learn Russian` | save something yourself |
+| `/review`, `/review ok` | what was remembered by itself lately, with your own words |
+| `/undo`, `/forget #12` | take back the last ones, or remove one |
+| `/tag add games steam,minecraft` | a new tag and the words that mean it |
+| `/private` | remember nothing from this conversation |
+
+It is all in `~/.local/share/ojp/memory.jsonl`, one JSON object per line. Switch the learning off with
+`[daemon] learn = false`.
+
 ## The desktop app
 
 While ojpd runs, the app (`openjarvis`) uses it instead of loading its own small models, and shares its

@@ -279,7 +279,7 @@ impl Brain {
     /// as it arrives. Setting `stop` ends the reply early (what arrived so far is returned).
     pub fn chat(&mut self, messages: &[Value], tools: &[Value], stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
         let mut wrote = false;
-        let first = self.chat_once(messages, tools, stop, &mut |t| {
+        let first = self.chat_once(messages, tools, None, stop, &mut |t| {
             wrote = true;
             on_text(t);
         });
@@ -295,14 +295,33 @@ impl Brain {
             return Err(e);
         }
         self.ensure(&mut |_| {})?;
-        let second = self.chat_once(messages, tools, stop, on_text);
+        let second = self.chat_once(messages, tools, None, stop, on_text);
         if second.as_ref().is_err_and(lost_the_card) {
             self.unload();
         }
         second
     }
 
-    fn chat_once(&mut self, messages: &[Value], tools: &[Value], stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+    /// An answer that has to be JSON of this shape (the server holds the model to it).
+    pub fn json(&mut self, messages: &[Value], schema: &Value, stop: &AtomicBool) -> Result<String> {
+        let reply = self.chat_once(messages, &[], Some(schema), stop, &mut |_| {});
+        if reply.as_ref().is_err_and(lost_the_card) {
+            self.unload();
+        }
+        crate::learn::bare_json(&reply?.content)
+    }
+
+    /// Would the model be one on the graphics card (loaded, or fitting right now)? The small CPU model is
+    /// only good for simple requests.
+    pub fn good_model(&self) -> bool {
+        if self.config.url.is_some() {
+            return true;
+        }
+        let tier = self.loaded().or_else(|| pick_tier(&self.config.tiers, free_vram_mb()).map(|i| &self.config.tiers[i]));
+        tier.is_some_and(|t| t.gpu_layers != 0)
+    }
+
+    fn chat_once(&mut self, messages: &[Value], tools: &[Value], schema: Option<&Value>, stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
         self.last_used = Instant::now();
         let mut body = json!({
             "messages": messages,
@@ -313,6 +332,10 @@ impl Brain {
         });
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools.to_vec());
+        }
+        if let Some(schema) = schema {
+            body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}});
+            body["temperature"] = json!(0.0);
         }
         let post = |http: &ureq::Agent, url: String| http.post(url).header("Content-Type", "application/json").send(body.to_string());
         let response = match post(&self.http, format!("{}/v1/chat/completions", self.base_url())) {

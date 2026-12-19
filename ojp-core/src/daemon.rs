@@ -66,7 +66,7 @@ pub enum DaemonMsg {
     Error { text: String },
     Status { brain: String, free_vram_mb: Option<u64>, game: Option<String> },
     /// Something that happened by itself, sent to every connected client: `kind` is "reminder" (a timer
-    /// or reminder is due) or "brain" (game mode loaded or unloaded the model).
+    /// or reminder is due), "brain" (game mode loaded or unloaded the model) or "memory" (something was remembered).
     Event { kind: String, text: String },
 }
 
@@ -145,6 +145,10 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
     {
         let (brain, clients, game, extra) = (brain.clone(), clients.clone(), game.clone(), config.brain.game_processes.clone());
         std::thread::spawn(move || watch(&brain, &clients, &game, &extra));
+    }
+    if config.daemon.learn && reminders {
+        let (brain, clients, game) = (brain.clone(), clients.clone(), game.clone());
+        std::thread::spawn(move || learn(&brain, &clients, &game));
     }
     let config = Arc::new(config);
     if config.daemon.remote {
@@ -278,6 +282,47 @@ fn watch(brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>, 
     }
 }
 
+/// Set when someone wants the model while it is looking back over a conversation: that can wait.
+static HURRY: AtomicBool = AtomicBool::new(false);
+
+/// Make memories from conversations that have gone quiet, while nobody needs the model and no game runs.
+fn learn(brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>) {
+    loop {
+        std::thread::sleep(Duration::from_secs(10));
+        if !crate::learn::waiting() || game.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            continue;
+        }
+        let Ok(mut b) = brain.try_lock() else { continue };
+        if !b.good_model() {
+            drop(b);
+            std::thread::sleep(Duration::from_secs(60));
+            continue;
+        }
+        HURRY.store(false, Ordering::Relaxed);
+        let made = b.ensure(&mut |_| {}).and_then(|_| crate::learn::look_back(&mut b, &HURRY));
+        drop(b);
+        match made {
+            Ok(made) if !made.is_empty() => {
+                clients.broadcast(&DaemonMsg::Event { kind: "memory".into(), text: crate::learn::describe(&made) });
+            }
+            Ok(_) => {}
+            // Not what was said: this goes to the system log.
+            Err(e) => {
+                eprintln!("ojpd: couldn't look back over a conversation: {e:#}");
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+    }
+}
+
+/// Numbers for conversations, different from those a previous run left waiting.
+fn next_chat() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    NEXT.fetch_max(now, Ordering::SeqCst);
+    NEXT.fetch_add(1, Ordering::SeqCst)
+}
+
 /// One client connection: its own conversation, sharing the one brain with other clients.
 fn session(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>) -> Result<()> {
     let out = Arc::new(Mutex::new(stream.try_clone()?));
@@ -318,10 +363,25 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
     }
     send(&out, &DaemonMsg::Hello { name: config.persona.name.clone(), version: env!("CARGO_PKG_VERSION").into() })?;
     let mut agent = Agent::new(config);
+    // For making memories: this conversation's number, or None when the user doesn't want any from it.
+    let mut chat = Some(next_chat());
     while let Ok(msg) = rx.recv() {
         match msg {
+            ClientMsg::Say { text } if text.trim() == "/private" => {
+                if let Some(chat) = chat.take() {
+                    crate::learn::drop_chat(chat);
+                }
+                send(&out, &DaemonMsg::Done { text: "I won't remember anything from this conversation by myself. A new conversation is normal again.".into() })?;
+            }
+            ClientMsg::Say { text } if let Some(answer) = crate::learn::command(&text) => match answer {
+                Ok(text) => send(&out, &DaemonMsg::Done { text })?,
+                Err(e) => send(&out, &DaemonMsg::Error { text: format!("{e:#}") })?,
+            },
             ClientMsg::Say { text } => {
                 stop.store(false, Ordering::Relaxed);
+                if let Some(chat) = chat.filter(|_| config.daemon.learn) {
+                    crate::learn::heard(chat, &text);
+                }
                 agent.game = game.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let reply = run_turn(&mut agent, brain, &text, &stop, &out, &rx);
                 match reply {
@@ -332,9 +392,13 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
             ClientMsg::Approve { .. } => send(&out, &DaemonMsg::Error { text: "nothing is waiting for a yes or no".into() })?,
             ClientMsg::New => {
                 agent.clear();
+                chat.into_iter().for_each(crate::learn::ended);
+                chat = Some(next_chat());
                 send(&out, &DaemonMsg::Done { text: String::new() })?;
             }
             ClientMsg::History { messages } => {
+                chat.into_iter().for_each(crate::learn::ended);
+                chat = Some(next_chat());
                 agent.set_history(messages.into_iter().map(|m| (m.user, m.text)));
                 send(&out, &DaemonMsg::Done { text: String::new() })?;
             }
@@ -353,6 +417,7 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
             ClientMsg::Stop => {}
         }
     }
+    chat.into_iter().for_each(crate::learn::ended);
     Ok(())
 }
 
@@ -360,6 +425,7 @@ fn run_turn(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBo
     let mut guard = match brain.try_lock() {
         Ok(g) => g,
         Err(_) => {
+            HURRY.store(true, Ordering::Relaxed);
             let _ = send(out, &DaemonMsg::Notice { text: "waiting for another request to finish".into() });
             brain.lock().unwrap_or_else(|e| e.into_inner())
         }
@@ -566,6 +632,7 @@ mod tests {
         config.persona.name = "Testy".into();
         config.brain.url = Some(format!("http://127.0.0.1:{port}"));
         config.brain.game_mode = false;
+        config.daemon.learn = false;
         std::thread::spawn(move || serve_with(config, false));
         let mut conn = (0..100)
             .find_map(|_| {

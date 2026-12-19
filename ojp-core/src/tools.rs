@@ -1179,19 +1179,10 @@ fn recall(query: &str) -> Result<String> {
     // "#3": the full text of one memory.
     if let Some(id) = query.strip_prefix('#').and_then(|n| n.trim().parse::<u64>().ok()) {
         let m = crate::memory::list().into_iter().find(|m| m.id == id).with_context(|| format!("I have no memory #{id}"))?;
-        return Ok(format!("#{} [{}]: {}", m.id, m.tags.join(", "), m.text));
+        let quote = if m.quote.is_empty() { String::new() } else { format!("\nThe user's own words: \"{}\"", m.quote) };
+        return Ok(format!("#{} [{}]: {}{quote}", m.id, m.tags.join(", "), m.text));
     }
-    let mut found: Vec<crate::memory::Memory> = Vec::new();
-    // A tag (or a word meaning one): everything filed under it.
-    if let Some(tag) = query.split_whitespace().find_map(crate::memory::tag_for_word).filter(|_| query.split_whitespace().count() <= 2) {
-        found.extend(crate::memory::with_tag(&tag));
-    }
-    for (_, m) in crate::memory::search(query, 6) {
-        if !found.iter().any(|f| f.id == m.id) {
-            found.push(m);
-        }
-    }
-    found.truncate(8);
+    let found = crate::memory::find(query, 8);
     if found.is_empty() {
         return Ok(format!("I don't remember anything about {query:?}."));
     }

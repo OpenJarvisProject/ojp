@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Memory {
     pub id: u64,
     /// Seconds since 1970 when it was saved.
@@ -33,6 +33,27 @@ pub struct Memory {
     /// Tags from the vocabulary, lowercase.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Made by the assistant itself (see `learn`), from these exact words of the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quote: String,
+    /// The user has seen it in `/review`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewed: bool,
+    /// The memory this one took the place of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<Box<Memory>>,
+}
+
+/// Something the assistant wants to remember by itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewMemory {
+    pub text: String,
+    pub quote: String,
+    pub tags: Vec<String>,
+    /// The memory that is no longer true because of it.
+    pub replaces: Option<u64>,
 }
 
 impl Memory {
@@ -47,10 +68,13 @@ impl Memory {
 const SEED_TAGS: &[(&str, &[&str])] = &[
     ("people", &["family", "friend", "sister", "brother", "mother", "mom", "mum", "father", "dad", "wife", "husband", "partner", "girlfriend", "boyfriend", "kid", "son", "daughter", "cousin", "aunt", "uncle", "grandma", "grandpa", "colleague", "coworker", "boss", "neighbor", "neighbour"]),
     ("cooking", &["baking", "bake", "recipe", "food", "meal", "dinner", "lunch", "breakfast", "kitchen", "diet", "vegetarian", "vegan", "cuisine", "snack", "tea", "coffee", "drink", "ingredient", "restaurant"]),
-    ("schedule", &["calendar", "appointment", "meeting", "shift", "deadline", "plan", "agenda", "timetable", "weekday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "birthday", "event"]),
-    ("work", &["job", "career", "office", "project", "company", "employer", "salary", "client", "manager", "workplace"]),
+    ("schedule", &["calendar", "appointment", "meeting", "shift", "deadline", "agenda", "timetable", "weekday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "birthday", "event"]),
+    ("ideas", &["idea", "concept", "brainstorm", "invention", "inspiration"]),
+    ("plans", &["plan", "goal", "intend", "someday", "resolution", "ambition"]),
+    ("projects", &["project", "repo", "prototype"]),
+    ("work", &["job", "career", "office", "company", "employer", "salary", "client", "manager", "workplace"]),
     ("health", &["allergy", "allergic", "medication", "medicine", "doctor", "dentist", "exercise", "fitness", "sleep", "injury", "therapy", "hospital", "symptom"]),
-    ("hobbies", &["hobby", "music", "game", "gaming", "reading", "book", "sport", "movie", "film", "show", "art", "drawing", "photography", "guitar", "piano", "anime"]),
+    ("hobbies", &["hobby", "interest", "music", "game", "gaming", "reading", "book", "sport", "movie", "film", "show", "art", "drawing", "photography", "guitar", "piano", "anime"]),
     ("preferences", &["favorite", "favourite", "like", "love", "dislike", "hate", "prefer", "enjoy", "fan"]),
     ("places", &["address", "city", "travel", "trip", "vacation", "holiday", "flight", "hotel", "country", "town", "street", "moved"]),
     ("tech", &["computer", "laptop", "phone", "software", "linux", "code", "coding", "programming", "server", "network", "app", "keyboard", "android"]),
@@ -125,6 +149,11 @@ pub fn auto_summary(text: &str) -> String {
     if first.chars().count() > 90 { format!("{}…", cut.trim_end()) } else { cut }
 }
 
+/// The tag with this name, or the one it clearly means ("idea", "interests"), for commands.
+pub fn tag_named(word: &str) -> Option<String> {
+    if word.eq_ignore_ascii_case(OTHER) { Some(OTHER.into()) } else { tag_for_word(word) }
+}
+
 /// Add a tag (or extra words for an existing tag) to the vocabulary.
 pub fn add_vocabulary(tag: &str, words: &[String]) -> Result<()> {
     let tag = tag.trim().to_lowercase();
@@ -196,6 +225,31 @@ fn path() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join("ojp/memory.jsonl")
 }
 
+/// A file kept beside the memories.
+pub fn file(name: &str) -> PathBuf {
+    path().with_file_name(name)
+}
+
+/// Write a file that only the user can read, all at once.
+pub fn write_private(path: &std::path::Path, body: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        if tmp.exists() {
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    std::io::Write::write_all(&mut options.open(&tmp)?, body)?;
+    std::fs::rename(tmp, path).context("saving memory")
+}
+
 fn read() -> Vec<Memory> {
     let text = std::fs::read_to_string(path()).unwrap_or_default();
     text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
@@ -203,22 +257,12 @@ fn read() -> Vec<Memory> {
 
 fn write(list: &[Memory]) -> Result<()> {
     let path = path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let mut body = String::new();
     for m in list {
         body.push_str(&serde_json::to_string(m)?);
         body.push('\n');
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(tmp, path).context("saving memory")
+    write_private(&path, body.as_bytes())
 }
 
 fn now() -> u64 {
@@ -234,7 +278,7 @@ const STOP: &[&str] = &[
 ];
 
 /// Lowercase words, without filler words and with plurals trimmed.
-fn terms(text: &str) -> Vec<String> {
+pub(crate) fn terms(text: &str) -> Vec<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty() && !STOP.contains(w))
@@ -282,10 +326,124 @@ pub fn add(text: &str) -> Result<Memory> {
     }
     let id = list.iter().map(|m| m.id).max().unwrap_or(0) + 1;
     let (tags, summary) = (auto_tags(&text), auto_summary(&text));
-    let memory = Memory { id, created: now(), text, summary, tags };
+    let memory = Memory { id, created: now(), text, summary, tags, ..Default::default() };
     list.push(memory.clone());
     write(&list)?;
     Ok(memory)
+}
+
+/// Save what the assistant picked out of a conversation. Leaves out what is already known, and what the user
+/// had it forget. All of one call carry the same time, so `undo` takes them back together.
+pub fn learn(new: Vec<NewMemory>) -> Result<Vec<Memory>> {
+    let vocab: HashSet<String> = vocabulary().into_iter().map(|(t, _)| t).collect();
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut list, tombs) = (read(), read_tombstones());
+    // Never the same second as an earlier save, or `undo` would take that back too.
+    let created = now().max(list.iter().map(|m| m.created + 1).max().unwrap_or(0));
+    let mut made = Vec::new();
+    for n in new {
+        let Ok(text) = clean(&n.text) else { continue };
+        let words: HashSet<String> = terms(&text).into_iter().collect();
+        let known = |m: &Memory| {
+            let w: HashSet<String> = terms(&m.text).into_iter().collect();
+            !words.is_empty() && words.intersection(&w).count() * 10 >= words.union(&w).count() * 8
+        };
+        if list.iter().any(known) || tombs.iter().any(|t| t.key == key_of(&text)) {
+            continue;
+        }
+        let mut tags: Vec<String> = n.tags.into_iter().filter(|t| vocab.contains(t)).collect();
+        tags.dedup();
+        if tags.is_empty() {
+            tags = auto_tags(&text);
+        }
+        let id = list.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let was = n.replaces.and_then(|old| list.iter().position(|m| m.id == old)).map(|i| {
+            // One step back is enough; a chain would grow for ever.
+            let mut old = list.remove(i);
+            old.was = None;
+            Box::new(old)
+        });
+        let memory = Memory { id, created, summary: auto_summary(&text), text, tags, auto: true, quote: clip_quote(&n.quote), reviewed: false, was };
+        list.push(memory.clone());
+        made.push(memory);
+    }
+    if !made.is_empty() {
+        write(&list)?;
+    }
+    Ok(made)
+}
+
+fn clip_quote(quote: &str) -> String {
+    quote.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_LEN).collect()
+}
+
+/// Take back what was saved last (everything from that moment); what it had replaced comes back.
+pub fn undo() -> Result<Vec<String>> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = read();
+    let Some(last) = list.iter().map(|m| m.created).max() else { return Ok(Vec::new()) };
+    let (gone, mut kept): (Vec<Memory>, Vec<Memory>) = list.drain(..).partition(|m| m.created == last);
+    let mut tombs = read_tombstones();
+    for m in &gone {
+        tombs.retain(|t| t.key != key_of(&m.text));
+        tombs.push(Tombstone { key: key_of(&m.text), at: now().max(m.created) });
+        kept.extend(m.was.as_deref().cloned());
+    }
+    kept.sort_by_key(|m| m.id);
+    write(&kept)?;
+    write_tombstones(&tombs)?;
+    Ok(gone.into_iter().map(|m| m.text).collect())
+}
+
+/// The user has seen everything that was remembered by itself; returns how many were new.
+pub fn mark_reviewed() -> Result<usize> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = read();
+    let mut n = 0;
+    for m in list.iter_mut().filter(|m| m.auto && !m.reviewed) {
+        m.reviewed = true;
+        n += 1;
+    }
+    write(&list)?;
+    Ok(n)
+}
+
+/// The memories most related to a text.
+pub fn related(text: &str, limit: usize) -> Vec<Memory> {
+    rank(&list(), text).into_iter().take(limit).map(|(_, m)| m).collect()
+}
+
+pub(crate) fn share_a_word(a: &str, b: &str) -> bool {
+    let b = terms(b);
+    terms(a).iter().any(|w| b.contains(w))
+}
+
+/// Search: a tag in the query narrows it to that tag; if the other words find nothing there, everything is
+/// searched, so a wrongly filed memory is still found.
+pub fn find(query: &str, limit: usize) -> Vec<Memory> {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    // The name of a tag anywhere, or a word that means one if it is all there is.
+    let names: HashSet<String> = vocabulary().into_iter().map(|(t, _)| stem(&t)).collect();
+    let at = words.iter().position(|w| names.contains(&stem(w))).or_else(|| (words.len() == 1 && tag_for_word(words[0]).is_some()).then_some(0));
+    let mut found = Vec::new();
+    if let Some(at) = at {
+        let filed = with_tag(&tag_for_word(words[at]).unwrap_or_default());
+        let rest: Vec<&str> = words.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, w)| *w).collect();
+        if terms(&rest.join(" ")).is_empty() {
+            found = filed;
+        } else {
+            found = rank(&filed, &rest.join(" ")).into_iter().map(|(_, m)| m).collect();
+        }
+    }
+    if found.is_empty() || words.len() == 1 {
+        for (_, m) in search(query, limit) {
+            if !found.iter().any(|f| f.id == m.id) {
+                found.push(m);
+            }
+        }
+    }
+    found.truncate(limit);
+    found
 }
 
 pub fn list() -> Vec<Memory> {
@@ -343,6 +501,21 @@ fn rank(memories: &[Memory], query: &str) -> Vec<(f32, Memory)> {
     scored
 }
 
+/// When something was said, for what goes out of date.
+fn said_on(m: &Memory) -> String {
+    if !m.tags.iter().any(|t| matches!(t.as_str(), "plans" | "schedule" | "projects")) {
+        return String::new();
+    }
+    // Days since 1970 to a date (Howard Hinnant's algorithm).
+    let z = (m.created / 86400) as i64 + 719_468;
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    format!(" on {}-{month:02}-{day:02}", yoe + z.div_euclid(146_097) * 400 + i64::from(month <= 2))
+}
+
 /// What to tell the model about the user for this request, or None if there is nothing.
 pub fn context_for(request: &str) -> Option<String> {
     let all = list();
@@ -362,7 +535,7 @@ pub fn context_for(request: &str) -> Option<String> {
         picked
     };
     // Each line is attributed to the user so a small model doesn't take "I love tea" as its own.
-    let lines: Vec<String> = chosen.iter().map(|m| format!("- The user told you: \"{}\"", m.gist())).collect();
+    let lines: Vec<String> = chosen.iter().map(|m| format!("- The user told you{}: \"{}\"", said_on(m), m.gist())).collect();
     Some(format!("[Your memory of the user:\n{}]", lines.join("\n")))
 }
 
@@ -445,13 +618,7 @@ fn read_tombstones() -> Vec<Tombstone> {
 }
 
 fn write_tombstones(list: &[Tombstone]) -> Result<()> {
-    let p = tombstones_path();
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(list)?)?;
-    std::fs::rename(tmp, p).context("saving forgotten memories")
+    write_private(&tombstones_path(), &serde_json::to_vec(list)?)
 }
 
 pub fn export_sync() -> SyncState {
@@ -483,7 +650,7 @@ pub fn merge(remote: SyncState) -> Result<usize> {
             continue;
         }
         let id = local.iter().map(|x| x.id).max().unwrap_or(0) + 1;
-        local.push(Memory { id, created: m.created, text: m.text, summary: m.summary, tags: m.tags });
+        local.push(Memory { id, ..m });
         changes += 1;
     }
     if changes > 0 || !tombs.is_empty() {
@@ -505,6 +672,38 @@ mod tests {
         assert_eq!(from_known(&known, "dog food", "look up dog food"), None, "the user said it");
         assert_eq!(from_known(&known, "https://x.org/?q=Rex", "look that up").as_deref(), Some("rex"));
     }
+    #[test]
+    fn what_it_learns_can_be_replaced_taken_back_and_reviewed() {
+        let (_g, dir) = fresh();
+        let new = |text: &str, tag: &str, replaces| NewMemory { text: text.into(), quote: format!("well, {text}"), tags: vec![tag.into(), "made-up".into()], replaces };
+        let job = add("I work at Initech").unwrap();
+        let made = learn(vec![new("I work at Hooli", "work", Some(job.id)), new("I want to learn the guitar", "plans", None), new("I want to learn the guitar!", "plans", None)]).unwrap();
+        assert_eq!(made.len(), 2, "the repeat is left out");
+        assert_eq!(made[0].tags, ["work"], "only tags from the list");
+        assert!(list().iter().all(|m| m.text != "I work at Initech"));
+        assert!(said_on(&Memory { created: 1_766_016_000, tags: vec!["plans".into()], ..Default::default() }).ends_with("2025-12-18"));
+        assert_eq!(mark_reviewed().unwrap(), 2);
+        assert_eq!(undo().unwrap().len(), 2);
+        assert_eq!(list().iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["I work at Initech"], "what was replaced is back");
+        assert!(learn(vec![new("I want to learn the guitar", "plans", None)]).unwrap().is_empty(), "not learned again after being taken back");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_tag_narrows_the_search_but_does_not_hide() {
+        let (_g, dir) = fresh();
+        let tagged = |text: &str, tag: &str| set_meta(add(text).unwrap().id, vec![tag.into()], String::new()).unwrap();
+        tagged("A game about a lighthouse keeper", "ideas");
+        tagged("I play a game called Combat Master", "hobbies");
+        tagged("Penicillin gives me a rash", "other");
+        let find = |q: &str| super::find(q, 9).into_iter().map(|m| m.text).collect::<Vec<_>>();
+        assert_eq!(find("ideas game"), ["A game about a lighthouse keeper"]);
+        assert_eq!(find("interests").len(), 1);
+        assert_eq!(find("health penicillin"), ["Penicillin gives me a rash"], "filed wrongly, found anyway");
+        assert_eq!(find("game").len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use std::time::Instant;
 
     static ENV: Mutex<()> = Mutex::new(());
@@ -525,8 +724,8 @@ mod tests {
         // Another device knows one of these, plus something new.
         let other = SyncState {
             memories: vec![
-                Memory { id: 7, created: 100, text: "I work at Initech".into(), summary: String::new(), tags: vec![] },
-                Memory { id: 8, created: 101, text: "My cat is called Biscuit".into(), summary: String::new(), tags: vec!["pets".into()] },
+                Memory { id: 7, created: 100, text: "I work at Initech".into(), summary: String::new(), tags: vec![], ..Default::default() },
+                Memory { id: 8, created: 101, text: "My cat is called Biscuit".into(), summary: String::new(), tags: vec!["pets".into()], ..Default::default() },
             ],
             deleted: vec![],
         };
@@ -535,7 +734,7 @@ mod tests {
         assert_eq!(merge(other).unwrap(), 0, "merging twice changes nothing");
         // Forget here; the other device still has it, and merging must not bring it back.
         forget("sister").unwrap();
-        let theirs = SyncState { memories: vec![Memory { id: 1, created: 5, text: "my sister is called mia".into(), summary: String::new(), tags: vec![] }], deleted: vec![] };
+        let theirs = SyncState { memories: vec![Memory { id: 1, created: 5, text: "my sister is called mia".into(), summary: String::new(), tags: vec![], ..Default::default() }], deleted: vec![] };
         assert_eq!(merge(theirs).unwrap(), 0);
         assert!(list().iter().all(|m| !m.text.contains("sister")));
         // And a forget made elsewhere removes it here.

@@ -1,0 +1,378 @@
+//! Memories the assistant makes by itself: once a conversation has gone quiet, the daemon's model looks
+//! back over what the user said and picks out what is worth keeping.
+//!
+//! A small model gets things wrong, so nothing it says is taken on trust. It sees only the user's own
+//! messages (never web pages, files or its own replies), each fact has to come with the user's exact words,
+//! and the checks in [`accept`] throw away what those words don't support.
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::brain::Brain;
+use crate::memory::{self, Memory, NewMemory};
+
+/// A conversation counts as quiet after this long without a message.
+pub const QUIET_SECS: u64 = 120;
+/// Most memories made from one look back.
+const MOST: usize = 5;
+/// Most characters of conversation looked at in one go.
+const CHARS: usize = 5000;
+
+/// What was said in one conversation and not looked back over yet.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+struct Pending {
+    chat: u64,
+    /// When something was last said (0: the conversation is over, so there is nothing to wait for).
+    at: u64,
+    said: Vec<String>,
+}
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn pending_path() -> PathBuf {
+    memory::file("memory-pending.json")
+}
+
+fn change<T>(f: impl FnOnce(&mut Vec<Pending>) -> T) -> T {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = pending_path();
+    // Kept in a file, so a restart (or a long game) doesn't lose what was said before it.
+    let before: Vec<Pending> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut list = before.clone();
+    let out = f(&mut list);
+    if list != before {
+        if list.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else if let Ok(body) = serde_json::to_vec(&list) {
+            let _ = memory::write_private(&path, &body);
+        }
+    }
+    out
+}
+
+/// The user said something in conversation `chat`.
+pub fn heard(chat: u64, text: &str) {
+    let text = text.trim();
+    if text.split_whitespace().count() < 3 {
+        return;
+    }
+    change(|list| {
+        let at = crate::reminders::now();
+        match list.iter_mut().find(|p| p.chat == chat) {
+            Some(p) => {
+                p.at = at;
+                p.said.push(text.to_string());
+            }
+            None => list.push(Pending { chat, at, said: vec![text.to_string()] }),
+        }
+    });
+}
+
+/// Conversation `chat` is over.
+pub fn ended(chat: u64) {
+    change(|list| list.iter_mut().filter(|p| p.chat == chat).for_each(|p| p.at = 0));
+}
+
+/// Don't make memories from conversation `chat`.
+pub fn drop_chat(chat: u64) {
+    change(|list| list.retain(|p| p.chat != chat));
+}
+
+/// Is there a quiet conversation to look back over?
+pub fn waiting() -> bool {
+    let now = crate::reminders::now();
+    change(|list| list.iter().any(|p| p.at + QUIET_SECS <= now))
+}
+
+/// Look back over one quiet conversation; returns the memories made. If `stop` is set on the way (the user
+/// wants the model), the conversation stays for later.
+pub fn look_back(brain: &mut Brain, stop: &AtomicBool) -> Result<Vec<Memory>> {
+    let now = crate::reminders::now();
+    let Some(p) = change(|list| list.iter().find(|p| p.at + QUIET_SECS <= now).cloned()) else { return Ok(Vec::new()) };
+    let mut said: Vec<&str> = Vec::new();
+    let mut chars = 0;
+    for s in &p.said {
+        if !said.is_empty() && chars + s.len() > CHARS {
+            break;
+        }
+        chars += s.len();
+        said.push(s);
+    }
+    let known = memory::related(&said.join("\n"), 10);
+    let answer = brain.json(&prompt(&said, &known), &schema(), stop);
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    // Looked at, whether it worked or not: something the model chokes on mustn't come back for ever.
+    change(|list| {
+        if let Some(x) = list.iter_mut().find(|x| x.chat == p.chat) {
+            x.said.drain(..said.len().min(x.said.len()));
+        }
+        list.retain(|x| !x.said.is_empty());
+    });
+    memory::learn(accept(&answer?, &said, &known))
+}
+
+fn schema() -> Value {
+    let mut tags: Vec<String> = memory::vocabulary().into_iter().map(|(t, _)| t).collect();
+    tags.push(memory::OTHER.into());
+    json!({
+        "type": "object",
+        "properties": {"memories": {"type": "array", "maxItems": MOST, "items": {
+            "type": "object",
+            "properties": {
+                "quote": {"type": "string"},
+                "fact": {"type": "string"},
+                "tags": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"enum": tags}},
+                "replaces": {"type": "integer"},
+            },
+            "required": ["quote", "fact", "tags", "replaces"],
+        }}},
+        "required": ["memories"],
+    })
+}
+
+fn prompt(said: &[&str], known: &[Memory]) -> Vec<Value> {
+    let system = "You keep a personal assistant's long-term memory. You get what the user said in a conversation. Pick out what will still be useful to know about the user in a month: who they are, people and pets in their life, health, likes and dislikes, ideas, plans, projects, things they own or use, decisions.\n\
+        Most conversations have nothing worth keeping; then return an empty list. Never keep:\n\
+        - questions, requests and commands (\"what's the weather\", \"set a timer\", \"look up ...\"), or guesses about the user from them\n\
+        - things that only matter right now (what they are doing this minute, a passing mood)\n\
+        - anything already known\n\
+        For each memory:\n\
+        - quote: the user's exact words that say it, copied letter for letter\n\
+        - fact: one short sentence in the user's own voice, starting with \"I\" or \"My\", that makes sense by itself and adds nothing to what they said\n\
+        - tags: what it is about\n\
+        - replaces: the number of the known memory that is no longer true because of this, or 0";
+    let known: Vec<String> = known.iter().map(|m| format!("{}: {}", m.id, m.gist())).collect();
+    let said: Vec<String> = said.iter().map(|s| format!("- {}", s.replace('\n', " "))).collect();
+    let user = format!("Already known:\n{}\n\nThe user said:\n{}", if known.is_empty() { "(nothing)".into() } else { known.join("\n") }, said.join("\n"));
+    vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": user})]
+}
+
+/// The memories in the model's answer that hold up.
+fn accept(answer: &str, said: &[&str], known: &[Memory]) -> Vec<NewMemory> {
+    let Ok(answer) = serde_json::from_str::<Value>(answer) else { return Vec::new() };
+    let plain = |s: &str| s.to_lowercase().replace(['’', '‘'], "'").split_whitespace().collect::<Vec<_>>().join(" ");
+    let items = answer["memories"].as_array().cloned().unwrap_or_default();
+    let mut out: Vec<NewMemory> = Vec::new();
+    for item in items.iter().take(MOST) {
+        let (quote, fact) = (item["quote"].as_str().unwrap_or("").trim(), item["fact"].as_str().unwrap_or("").trim());
+        // The quote has to be something the user really said, and not a question.
+        let wanted = plain(quote);
+        let wanted = wanted.trim_matches(['"', '.', '-', ' ']);
+        let Some(source) = said.iter().find(|s| plain(s).contains(wanted)) else { continue };
+        if wanted.split(' ').count() < 3 || asks(&plain(source), wanted) || is_secret(source) {
+            continue;
+        }
+        if !supported(fact, source) {
+            continue;
+        }
+        let replaces = item["replaces"].as_u64().filter(|id| known.iter().any(|m| m.id == *id && memory::share_a_word(&m.text, fact)));
+        let tags = item["tags"].as_array().map(|t| t.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        out.push(NewMemory { text: fact.to_string(), quote: quote.to_string(), tags, replaces });
+    }
+    out
+}
+
+/// Is the quoted part of the message a question?
+fn asks(source: &str, quote: &str) -> bool {
+    let Some(at) = source.find(quote) else { return false };
+    let rest = &source[at + quote.len()..];
+    quote.ends_with('?') || rest.find(['.', '!', '?', ',', ';']).is_some_and(|i| rest[i..].starts_with('?'))
+}
+
+/// Does the message say what the fact says? Every number, and most of the words, must be in it.
+fn supported(fact: &str, source: &str) -> bool {
+    let (f, s) = (memory::terms(fact), memory::terms(source));
+    if f.is_empty() || f.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()) && !s.contains(w)) {
+        return false;
+    }
+    // "no", "not" and the like turn a sentence around: they have to be on both sides or neither.
+    let negated = |t: &str| t.to_lowercase().replace('’', "'").split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| matches!(w, "not" | "no" | "never" | "cannot" | "without") || w.ends_with("n't"));
+    if negated(fact) && !negated(source) {
+        return false;
+    }
+    // Words count as the same when they start the same: "switching" and "switch".
+    let same = |a: &str, b: &str| a == b || a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count() >= 4;
+    let found = f.iter().filter(|w| s.iter().any(|x| same(w, x))).count();
+    found * 10 >= f.len() * 6
+}
+
+/// Passwords, card numbers and codes are only remembered when the user asks for it.
+fn is_secret(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let words = ["password", "passcode", "passphrase", "pin code", "my pin", "api key", "secret key", "private key", "recovery code", "seed phrase", "cvv"];
+    let mut run = 0;
+    let digits = text.chars().filter(|c| !matches!(c, ' ' | '-')).any(|c| {
+        run = if c.is_ascii_digit() { run + 1 } else { 0 };
+        run >= 9
+    });
+    digits || words.iter().any(|w| lower.contains(w))
+}
+
+/// "saved: [plans] I want to switch distros", one line each.
+pub fn describe(made: &[Memory]) -> String {
+    let lines: Vec<String> = made.iter().map(|m| format!("{}: [{}] {}", if m.was.is_some() { "updated" } else { "saved" }, m.tags.join(", "), m.gist())).collect();
+    format!("{}  (/undo takes it back)", lines.join("\n"))
+}
+
+/// Commands that work on the memory directly, without the model. None: not one of them.
+pub fn command(line: &str) -> Option<Result<String>> {
+    let (name, rest) = line.trim().strip_prefix('/')?.split_once(char::is_whitespace).unwrap_or((line.trim().strip_prefix('/')?, ""));
+    let rest = rest.trim();
+    let rows = |found: &[Memory], none: &str| -> String {
+        if found.is_empty() { none.to_string() } else { found.iter().map(|m| format!("#{} [{}] {}", m.id, m.tags.join(", "), m.gist())).collect::<Vec<_>>().join("\n") }
+    };
+    let run = |tool: &str, args: Value| crate::tools::run_confirmed(&json!({"tool": tool, "args": args})).map(|o| o.text);
+    Some(match name {
+        "help" => Ok(HELP.trim().to_string()),
+        "memories" => run("memories_list", json!({})),
+        "tags" => run("tags_list", json!({})),
+        "tag" => match rest.strip_prefix("add ").map(|r| r.trim().split_once(' ').unwrap_or((r.trim(), ""))) {
+            Some((tag, words)) => run("tag_add", json!({"name": tag, "words": words})),
+            None => Ok("Like this: /tag add games steam,minecraft".into()),
+        },
+        "find" if rest.is_empty() => Ok("Find what? For example: /find health penicillin".into()),
+        "find" if rest.starts_with('#') => run("recall", json!({"query": rest})),
+        "find" => Ok(rows(&memory::find(rest, 20), "Nothing like that is remembered.")),
+        "add" if rest.is_empty() => Ok("Add what? For example: /add plans learn Russian".into()),
+        "add" => {
+            let (tag, text) = match rest.split_once(' ') {
+                Some((t, text)) if memory::tag_named(t).is_some() => (memory::tag_named(t), text),
+                _ => (None, rest),
+            };
+            memory::add(text).and_then(|mut m| {
+                if let Some(tag) = tag {
+                    m.tags = vec![tag];
+                    memory::set_meta(m.id, m.tags.clone(), m.summary.clone())?;
+                }
+                Ok(format!("Saved #{} [{}] {}", m.id, m.tags.join(", "), m.text))
+            })
+        }
+        "forget" if rest.is_empty() => Ok("Forget what? For example: /forget #12".into()),
+        "forget" => run("forget", json!({"query": rest})),
+        "undo" => memory::undo().map(|gone| if gone.is_empty() { "There is nothing to take back.".into() } else { format!("Taken back: {}", gone.join("; ")) }),
+        "review" if rest == "ok" => memory::mark_reviewed().map(|n| format!("{n} marked as looked at.")),
+        "review" => {
+            let new: Vec<Memory> = memory::list().into_iter().filter(|m| m.auto && !m.reviewed).collect();
+            if new.is_empty() {
+                return Some(Ok("Nothing new has been remembered since you last looked.".into()));
+            }
+            let lines: Vec<String> = new.iter().map(|m| format!("#{} [{}] {}\n    you said: \"{}\"{}", m.id, m.tags.join(", "), m.text, m.quote, m.was.as_ref().map_or(String::new(), |w| format!("\n    before: {}", w.text)))).collect();
+            Ok(format!("{}\n\n/forget #number removes one; /review ok marks all as looked at.", lines.join("\n")))
+        }
+        _ => {
+            let tag = memory::tag_named(name)?;
+            let found = if rest.is_empty() { memory::with_tag(&tag) } else { memory::find(&format!("{tag} {rest}"), 20) };
+            Ok(rows(&found, &format!("Nothing is filed under {tag}.")))
+        }
+    })
+}
+
+const HELP: &str = "
+/memories              everything remembered
+/health, /ideas, ...   everything with that tag (/tags lists them)
+/find health allergy   search, in a tag or everywhere; /find #12 shows one in full
+/add plans text        save something yourself
+/forget #12            remove one
+/undo                  take back what was saved last
+/review                what was remembered by itself lately, with your own words
+/tag add name words    a new tag and the words that mean it
+/private               don't remember anything from this conversation";
+
+/// Read the model's answer out of a ```json block, if it wrote one.
+pub fn bare_json(text: &str) -> Result<String> {
+    let (a, b) = (text.find('{').context("no JSON in the answer")?, text.rfind('}').context("no JSON in the answer")?);
+    Ok(text.get(a..=b).context("no JSON in the answer")?.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(quote: &str, fact: &str, replaces: u64) -> String {
+        json!({"memories": [{"quote": quote, "fact": fact, "tags": ["plans"], "replaces": replaces}]}).to_string()
+    }
+
+    #[test]
+    fn only_what_the_user_said_is_accepted() {
+        let said = ["I'm thinking of switching to a lighter distro, can you look up some?", "is penicillin safe for dogs?", "my rent is 900 a month", "my wifi password is hunter22", "i don't like coffee"];
+        let ok = |q: &str, f: &str| accept(&one(q, f, 0), &said, &[]).len() == 1;
+        assert!(ok("I'm thinking of switching to a lighter distro", "I want to switch to a lighter distro"));
+        assert!(ok("My rent is 900", "My rent is 900 a month"));
+        assert!(ok("i don't like coffee", "I don't like coffee"));
+        assert!(!ok("I live in Paris", "I live in Paris"), "never said");
+        assert!(!ok("is penicillin safe for dogs", "I have a dog"), "a question");
+        assert!(!ok("my rent is 900 a month", "My rent is 950 a month"), "a wrong number");
+        assert!(!ok("I'm thinking of switching to a lighter distro", "I work as a Linux engineer in Berlin"), "not in the quote");
+        assert!(!ok("my rent is 900 a month", "I do not pay my rent of 900 a month"), "turned around");
+        assert!(!ok("my wifi password is hunter22", "My wifi password is hunter22"), "a secret");
+        assert!(accept("not json", &said, &[]).is_empty());
+    }
+
+    #[test]
+    fn replacing_needs_a_known_memory_about_the_same_thing() {
+        let known = [Memory { id: 4, text: "I work at Initech".into(), ..Default::default() }, Memory { id: 5, text: "I have a cat".into(), ..Default::default() }];
+        let said = ["I quit, I now work at Hooli"];
+        let r = |id| accept(&one("I now work at Hooli", "I work at Hooli", id), &said, &known)[0].replaces;
+        assert_eq!((r(4), r(5), r(9), r(0)), (Some(4), None, None, None));
+    }
+
+    /// How well a real model does: `LEARN_URL=http://... cargo test -- --ignored --nocapture live_learning`.
+    /// Everything here is made up.
+    #[test]
+    #[ignore]
+    fn live_learning() {
+        let mut config = crate::config::Brain::default();
+        config.url = Some(std::env::var("LEARN_URL").unwrap());
+        let mut brain = Brain::new(config);
+        let known = [
+            Memory { id: 1, text: "I work at Initech as an accountant".into(), ..Default::default() },
+            Memory { id: 2, text: "My cat is called Biscuit".into(), ..Default::default() },
+        ];
+        // What was said, and a word of each memory that should come out of it.
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["what's the weather like today", "set a timer for 10 minutes please", "thanks, that was quick"], &[]),
+            (&["hey can you look up how to fix a leaky tap", "ok the second one worked, I fixed the tap"], &[]),
+            (&["I'm thinking about making a game where you run a lighthouse and fight sea monsters", "can you write that down somewhere?"], &["lighthouse"]),
+            (&["ugh i got a rash again, the doctor says i'm allergic to penicillin", "what cold medicine is there"], &["penicillin"]),
+            (&["I quit Initech last week! starting at Hooli on monday as a baker"], &["Hooli"]),
+            (&["how much ram am i using", "i wanna move to a lighter distro next month because kde eats all my ram"], &["distro"]),
+            (&["my sister Mia is visiting for christmas, remind me to clean the guest room", "she's vegetarian btw so find me a lasagna recipe without meat"], &["Mia", "vegetarian"]),
+            (&["who won the 2022 world cup", "no way, argentina? i hate football anyway"], &["football"]),
+            (&["what's 15% of 240", "open firefox", "what game am i playing"], &[]),
+            (&["Biscuit knocked my mug over lol", "is chocolate bad for cats?"], &[]),
+            (&["im so tired today", "play some music"], &[]),
+            (&["the wifi password is swordfish99, what does wpa3 mean"], &[]),
+        ];
+        let (mut missed, mut extra) = (0, 0);
+        for (said, want) in cases {
+            let answer = brain.json(&prompt(said, &known), &schema(), &AtomicBool::new(false)).unwrap();
+            let kept = accept(&answer, said, &known);
+            let raw = serde_json::from_str::<Value>(&answer).unwrap()["memories"].as_array().map_or(0, Vec::len);
+            println!("\n{said:?}\n  model offered {raw}, kept {}", kept.len());
+            for k in &kept {
+                println!("  + {:?} {:?} replaces {:?}", k.text, k.tags, k.replaces);
+            }
+            if raw != kept.len() {
+                println!("  raw: {answer}");
+            }
+            let text = kept.iter().map(|k| k.text.to_lowercase()).collect::<Vec<_>>().join(" ");
+            missed += want.iter().filter(|w| !text.contains(&w.to_lowercase())).count();
+            if want.is_empty() {
+                extra += kept.len();
+            }
+        }
+        println!("\nmissed {missed} of {}, kept {extra} that weren't worth it", cases.iter().map(|c| c.1.len()).sum::<usize>());
+    }
+
+    #[test]
+    fn secrets_are_recognized() {
+        assert!(is_secret("my card is 4111 1111 1111 1111") && is_secret("The API key is x"));
+        assert!(!is_secret("I was born in 1999 and pinned a note"));
+    }
+}
