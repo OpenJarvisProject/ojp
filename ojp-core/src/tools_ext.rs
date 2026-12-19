@@ -94,10 +94,33 @@ fn is_secret(path: &Path, root: &Path) -> bool {
 
 /// Resolve a user-supplied path ("~/Documents/a.txt", "Documents/a.txt") to a
 /// real path inside the home folder that is not a secret.
+/// Folders written slightly wrong ("~/documents", "~/.Documents"): the one that is really there, if only one
+/// fits. File names are left alone.
+fn near_miss(path: PathBuf) -> PathBuf {
+    let parts: Vec<_> = path.components().collect();
+    let mut found = PathBuf::new();
+    for part in parts {
+        let next = found.join(part);
+        if next.exists() || !found.is_dir() {
+            found = next;
+            continue;
+        }
+        let plain = |n: &std::ffi::OsStr| n.to_string_lossy().trim_start_matches('.').to_lowercase();
+        let wanted = plain(part.as_os_str());
+        let mut fits = std::fs::read_dir(&found).into_iter().flatten().flatten().filter(|e| plain(&e.file_name()) == wanted && e.path().is_dir());
+        found = match (fits.next(), fits.next()) {
+            (Some(one), None) => one.path(),
+            _ => next,
+        };
+    }
+    found
+}
+
 pub fn resolve(input: &str) -> Result<PathBuf> {
     let home = home()?.canonicalize().context("home folder")?;
     let input = input.trim();
-    let raw = if let Some(rest) = input.strip_prefix("~/") {
+    // "~Documents" is a slip for "~/Documents".
+    let raw = if let Some(rest) = input.strip_prefix("~/").or_else(|| input.strip_prefix('~').filter(|r| !r.is_empty())) {
         home.join(rest)
     } else if input == "~" {
         home.clone()
@@ -106,6 +129,7 @@ pub fn resolve(input: &str) -> Result<PathBuf> {
     } else {
         home.join(input)
     };
+    let raw = near_miss(raw);
     // Resolve symlinks and ".." on the part that exists, so a link can't lead out.
     let mut existing = raw.clone();
     let mut tail = Vec::new();
@@ -149,7 +173,7 @@ fn clip(text: &str, max: usize) -> String {
 
 pub fn read_file(path: &str) -> Result<String> {
     let path = resolve(path)?;
-    let meta = std::fs::metadata(&path).with_context(|| format!("{} doesn't exist", shorten(&path)))?;
+    let Ok(meta) = std::fs::metadata(&path) else { bail!("{} doesn't exist.{}", shorten(&path), perhaps(&path.to_string_lossy())) };
     if meta.is_dir() {
         bail!("{} is a folder; list it instead", shorten(&path));
     }
@@ -309,6 +333,79 @@ fn find_projects(root: &Path, limit: Duration) -> (Vec<(std::time::SystemTime, S
 }
 
 /// Describe what writing would do (shown to the user before they agree).
+/// For a file that isn't there: the ones whose names share a word with it.
+fn perhaps(path: &str) -> String {
+    let name = Path::new(path).file_stem().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let mut found: Vec<String> = Vec::new();
+    for word in name.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 3) {
+        let Ok(list) = crate::tools::find_files(word) else { continue };
+        for line in list.lines().map(str::trim).filter(|l| l.starts_with("~/") || l.starts_with('/')) {
+            if found.len() < 5 && !found.iter().any(|f| f == line) {
+                found.push(line.to_string());
+            }
+        }
+    }
+    if found.is_empty() { String::new() } else { format!(" Files with a similar name: {}. Use one of these if it's clearly the one meant (read it if unsure).", found.join(", ")) }
+}
+
+/// The file or folder that is to go to the trash. Not a folder the user lives in.
+fn trashable(path: &str) -> Result<PathBuf> {
+    let file = resolve(path)?;
+    if !file.exists() {
+        bail!("{path:?} doesn't exist.{}", perhaps(path));
+    }
+    if file.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+        bail!("{path:?} is a hidden file or folder (settings), so I won't delete it.");
+    }
+    let home = home()?.canonicalize()?;
+    let top = file.parent() == Some(home.as_path()) && file.is_dir();
+    if top || home.starts_with(&file) || roots()?.iter().any(|r| r.starts_with(&file)) {
+        bail!("{} is one of your main folders, so I won't delete it", shorten(&file));
+    }
+    Ok(file)
+}
+
+pub fn trash_plan(path: &str) -> Result<String> {
+    let file = trashable(path)?;
+    let what = if file.is_dir() { format!("the folder {} and the {} item(s) in it", shorten(&file), std::fs::read_dir(&file)?.count()) } else { shorten(&file) };
+    Ok(format!("move {what} to the trash"))
+}
+
+/// Move a file to the desktop's trash (freedesktop.org trash specification), so file managers can restore it.
+pub fn trash_file(path: &str) -> Result<String> {
+    let file = trashable(path)?;
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|d| d.is_absolute()).map_or_else(|| home().map(|h| h.join(".local/share")), Ok)?;
+    let when = std::process::Command::new("date").arg("+%Y-%m-%dT%H:%M:%S").output().context("reading the clock")?;
+    trash_into(&data.join("Trash"), &file, String::from_utf8_lossy(&when.stdout).trim())?;
+    Ok(format!("Moved {} to the trash.", shorten(&file)))
+}
+
+fn trash_into(trash: &Path, file: &Path, when: &str) -> Result<()> {
+    let (files, info) = (trash.join("files"), trash.join("info"));
+    std::fs::create_dir_all(&files)?;
+    std::fs::create_dir_all(&info)?;
+    let name = file.file_name().context("no file name")?.to_string_lossy().into_owned();
+    let encoded: String = file.to_string_lossy().bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    for n in 1..1000 {
+        let as_name = if n == 1 { name.clone() } else { format!("{name}.{n}") };
+        // Creating the note is what claims the name.
+        let note = info.join(format!("{as_name}.trashinfo"));
+        let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&note) else { continue };
+        let target = files.join(&as_name);
+        let moved = if target.exists() {
+            Err(anyhow::anyhow!("the trash already has a {as_name}"))
+        } else {
+            use std::io::Write;
+            write!(f, "[Trash Info]\nPath={encoded}\nDeletionDate={when}\n").map_err(Into::into).and_then(|()| std::fs::rename(file, &target).context("it can't be moved to the trash (is it on another disk?)"))
+        };
+        if moved.is_err() {
+            let _ = std::fs::remove_file(&note);
+        }
+        return moved;
+    }
+    bail!("the trash is full of files called {name}")
+}
+
 pub fn write_plan(path: &str, text: &str) -> Result<String> {
     let resolved = resolve(path)?;
     let root = roots()?.into_iter().find(|r| resolved.starts_with(r)).context("not a folder I may use")?;
@@ -703,6 +800,24 @@ pub fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trashed_files_can_be_restored() {
+        let dir = std::env::temp_dir().join(format!("ojp-trash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for text in ["one", "two"] {
+            let file = dir.join("my notes.txt");
+            std::fs::write(&file, text).unwrap();
+            trash_into(&dir.join("Trash"), &file, "2026-12-19T15:00:00").unwrap();
+            assert!(!file.exists());
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("Trash/files/my notes.txt")).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(dir.join("Trash/files/my notes.txt.2")).unwrap(), "two");
+        let note = std::fs::read_to_string(dir.join("Trash/info/my notes.txt.trashinfo")).unwrap();
+        assert!(note.starts_with("[Trash Info]\nPath=/") && note.contains("my%20notes.txt\nDeletionDate=2026-12-19T15:00:00"), "{note}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(trashable("~").is_err() && trashable("/").is_err());
+    }
 
     #[test]
     fn redirects_are_resolved_and_checked() {

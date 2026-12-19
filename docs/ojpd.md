@@ -184,6 +184,15 @@ for pairing (Noise XX: each device proves its own key; nothing else gets in).
 `ojpd --devices` lists the devices that may use it; `ojpd --unpair <name>` takes that away. The
 permission (`daemon` in `peers.json`) is only given by `ojpd --pair`, not by pairing the apps.
 
+## Checking how good it is
+
+`scripts/brain-eval.py --bin DIR --server LLAMA_SERVER --model FILE.gguf [--internet]` puts about 40 everyday
+requests to a separate ojpd in a throwaway home folder and checks its tool calls and answers. Run it after
+changing a model, a tool or the prompt, and read the failures: a check can be stricter than sense.
+
+What models get wrong in their heads is done in code: times ("tomorrow at 9am", `when.rs`), days until a date,
+units (`units.rs`), arithmetic. `trash_file` moves files to the desktop's trash, after asking.
+
 ## Starting quickly
 
 Every request starts with the same instructions and tool list, about 4,300 tokens, which a 4B beside a

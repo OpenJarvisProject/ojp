@@ -101,10 +101,15 @@ const REGISTRY: &[Tool] = &[
 /// Tools only the daemon's larger model is offered (see [`schemas`]). They stay out of the small models'
 /// prompt, which is close to filling their context, and whose tool probe is fitted to the list above.
 const BRAIN_ONLY: &[Tool] = &[
+    Tool { name: "reminder_add", doc: "remind the user of something at a time. Give the time in the user's own words (\"tomorrow at 9am\", \"in 2 hours\", \"friday 18:30\"); it is worked out for you", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }, Arg { name: "when", kind: ArgKind::Text { max: 60 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| reminder_add(text(a, "text")?, text(a, "when")?) },
+    Tool { name: "reminder_cancel", doc: "cancel a pending reminder or timer; item is words from it, or \"timer\"", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::reminders::remove(text(a, "item")?).map(|r| format!("Cancelled: {}", r.text)) },
+    Tool { name: "days_until", doc: "how many days it is until a date, and its weekday; date like \"december 25\", \"friday\" or \"2027-03-01\"", args: &[Arg { name: "date", kind: ArgKind::Text { max: 60 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::when::days_until(text(a, "date")?, crate::when::now()) },
+    Tool { name: "convert", doc: "convert between units: temperature, length, weight, volume, speed, area, data, time, energy", args: &[Arg { name: "value", kind: ArgKind::Text { max: 30 } }, Arg { name: "from", kind: ArgKind::Text { max: 30 } }, Arg { name: "to", kind: ArgKind::Text { max: 30 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::units::convert(text(a, "value")?, text(a, "from")?, text(a, "to")?) },
     Tool { name: "todo_add", doc: "add a task to the user's todo list", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::todo::add(text(a, "text")?) },
     Tool { name: "todo_list", doc: "show the user's todo list (tasks), with each item's number", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |_| crate::todo::show() },
     Tool { name: "todo_done", doc: "check off a todo item the user has finished", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::todo::done(text(a, "item")?) },
     Tool { name: "todo_remove", doc: "delete an item from the todo list without it being done; item is its number or words from it", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::todo::remove(text(a, "item")?) },
+    Tool { name: "trash_file", doc: "delete a file or folder: moves it to the trash, where the user can get it back (asks the user first). Look up its path with find_files if you only know what it's about", args: &[Arg { name: "path", kind: ArgKind::Text { max: 150 } }], kind: Kind::Act, risk: Risk::Confirm, explore: false, run: |a| ext::trash_file(text(a, "path")?) },
     Tool { name: "git_projects", doc: "list the git projects (repositories, code projects) on this computer, most recently used first", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |_| ext::git_projects() },
 ];
 
@@ -160,7 +165,8 @@ fn active() -> Vec<&'static Tool> {
 /// (and llama-server) understand natively: `[{"type": "function", "function": {...}}]`.
 /// The small models' tools plus the daemon's own ([`BRAIN_ONLY`]).
 pub fn schemas() -> Vec<Value> {
-    schemas_of(brain_tools())
+    // reminder_add takes the place of the small models' remind, which only counts minutes.
+    schemas_of(brain_tools().into_iter().filter(|t| t.name != "remind").collect())
 }
 
 /// What a phone offers to the assistant daemon it talks to (see `daemon::ClientMsg::Tools`): the tools that
@@ -706,6 +712,7 @@ pub fn needs_confirmation(call: &Value) -> Option<Result<String>> {
     let args = &call["args"];
     Some(match tool.name {
         "write_file" => ext::write_plan(args["path"].as_str().unwrap_or(""), args["text"].as_str().unwrap_or("")),
+        "trash_file" => ext::trash_plan(args["path"].as_str().unwrap_or("")),
         "run_command" => Ok(format!("run this command in your home folder: {}", args["command"].as_str().unwrap_or(""))),
         "adb_shell" => Ok(format!("run this on the phone with adb permissions: {}", args["command"].as_str().unwrap_or(""))),
         "click_window" => Ok(format!("click at ({}, {}) in the window {:?} with my own mouse (yours doesn't move)", args["x"], args["y"], args["window"].as_str().unwrap_or(""))),
@@ -1053,6 +1060,22 @@ fn remind(minutes: u64, what: &str) -> Result<String> {
     Ok(format!("I'll remind you to {what} in {minutes} minute{}.", if minutes == 1 { "" } else { "s" }))
 }
 
+fn reminder_add(what: &str, when: &str) -> Result<String> {
+    let what = what.trim();
+    if what.is_empty() {
+        bail!("remind you about what?");
+    }
+    let now = crate::when::now();
+    let at = crate::when::parse(when, now)?;
+    if dry_run() {
+        eprintln!("[dry run: reminder {}: {what}]", crate::when::say(at, now));
+    } else {
+        crate::reminders::add_at(crate::when::epoch(at), what)?;
+        crate::reminders::start_watcher();
+    }
+    Ok(format!("Reminder set for {}: {what}", crate::when::say(at, now)))
+}
+
 /// Store a timer or reminder (kept even if the app is closed) and make sure
 /// the thread that announces them is running.
 fn schedule(minutes: u64, text: &str) -> Result<()> {
@@ -1079,7 +1102,10 @@ fn reminders_list() -> Result<String> {
         return Ok("There are no pending timers or reminders.".into());
     }
     let now = crate::reminders::now();
-    let lines: Vec<String> = list.iter().map(|r| format!("{}: {}", crate::reminders::describe(r.due, now), r.text)).collect();
+    let lines: Vec<String> = list
+        .iter()
+        .map(|r| format!("{}, {}: {}", crate::when::say(crate::when::local(r.due), crate::when::local(now)), crate::reminders::describe(r.due, now), r.text))
+        .collect();
     Ok(format!("{} pending:\n{}", list.len(), lines.join("\n")))
 }
 
@@ -1357,7 +1383,7 @@ fn clipboard() -> Result<String> {
     Ok(if text.chars().count() > 500 { format!("{shown}… (cut off)") } else { shown })
 }
 
-fn find_files(query: &str) -> Result<String> {
+pub(crate) fn find_files(query: &str) -> Result<String> {
     let query = query.trim();
     if query.is_empty() || !query.chars().all(|c| c.is_alphanumeric() || " ._-".contains(c)) {
         bail!("{query:?} isn't a simple file name to search for");
@@ -1826,7 +1852,7 @@ mod tests {
     #[test]
     fn schemas_describe_every_tool_with_typed_arguments() {
         let schemas = schemas();
-        assert_eq!(schemas.len(), brain_tools().len());
+        assert_eq!(schemas.len(), brain_tools().len() - 1);
         assert!(!system_prompt().contains("todo_add"), "the small models' prompt must not grow");
         let timer = schemas.iter().find(|s| s["function"]["name"] == "set_timer").unwrap();
         assert_eq!(timer["function"]["parameters"]["properties"]["minutes"]["type"], "integer");

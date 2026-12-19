@@ -47,11 +47,50 @@ fn write(list: &[Reminder]) -> Result<()> {
 
 /// Add a reminder due in `minutes`.
 pub fn add(minutes: u64, text: &str) -> Result<()> {
+    add_at(now() + minutes * 60, text)
+}
+
+/// Add a reminder for a moment (seconds since 1970).
+pub fn add_at(due: u64, text: &str) -> Result<()> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = read();
-    list.push(Reminder { due: now() + minutes * 60, text: text.to_string() });
+    list.push(Reminder { due, text: text.to_string() });
     list.sort_by_key(|r| r.due);
     write(&list)
+}
+
+/// Take away the pending reminder that `wanted` means: by words in its text, or the only one there is.
+pub fn remove(wanted: &str) -> Result<Reminder> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = read();
+    let i = pick(&list, wanted)?;
+    let gone = list.remove(i);
+    write(&list)?;
+    Ok(gone)
+}
+
+fn pick(list: &[Reminder], wanted: &str) -> Result<usize> {
+    if list.is_empty() {
+        anyhow::bail!("there are no pending timers or reminders");
+    }
+    let words = |t: &str| -> Vec<String> {
+        let skip = ["the", "a", "an", "my", "to", "about", "reminder", "reminders", "timer", "minute", "minutes", "at", "for", "cancel"];
+        t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !skip.contains(w)).map(str::to_string).collect()
+    };
+    let wanted_words = words(wanted);
+    let score = |r: &Reminder| {
+        let text = words(&r.text);
+        wanted_words.iter().filter(|w| text.contains(w)).count()
+    };
+    let best = list.iter().map(score).max().unwrap_or(0);
+    let mut fits: Vec<usize> = (0..list.len()).filter(|i| score(&list[*i]) == best).collect();
+    if best == 0 && wanted.to_lowercase().contains("timer") {
+        fits.retain(|i| list[*i].text.to_lowercase().contains("timer"));
+    }
+    match fits[..] {
+        [one] if best > 0 || wanted_words.is_empty() => Ok(one),
+        _ => anyhow::bail!("which one? Pending: {}", list.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join("; ")),
+    }
 }
 
 /// All pending reminders, soonest first.
@@ -122,6 +161,19 @@ pub fn start_watcher() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_right_one_is_cancelled() {
+        let r = |t: &str| Reminder { due: 1, text: t.into() };
+        let list = [r("check the oven"), r("call mum"), r("Your 10 minute timer is up")];
+        assert_eq!(pick(&list, "call mum").unwrap(), 1);
+        assert_eq!(pick(&list, "the oven reminder").unwrap(), 0);
+        assert_eq!(pick(&list, "timer").unwrap(), 2);
+        assert!(pick(&list, "my reminder").is_err(), "more than one fits");
+        assert!(pick(&list, "dentist").is_err());
+        assert_eq!(pick(&list[..1], "my reminder").unwrap(), 0);
+        assert!(pick(&[], "timer").is_err());
+    }
 
     #[test]
     fn describe_in_words() {

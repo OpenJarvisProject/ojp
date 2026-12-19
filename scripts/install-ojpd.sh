@@ -117,6 +117,9 @@ if systemctl --user is-active -q graphical-session.target; then target=graphical
     echo "ExecStart=%h/.local/bin/ojpd"
     echo "Restart=on-failure"
     echo "RestartSec=5"
+    # Only ojpd is asked to stop; the model server is ended with it (it can hang when asked).
+    echo "KillMode=mixed"
+    echo "TimeoutStopSec=10"
     echo
     echo "[Install]"
     echo "WantedBy=$target"

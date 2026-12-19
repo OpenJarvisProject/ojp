@@ -545,7 +545,9 @@ fn spawn_tied(cmd: Command) -> std::io::Result<Child> {
                         use std::os::unix::process::CommandExt;
                         unsafe {
                             cmd.pre_exec(|| {
-                                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                                // Not SIGTERM: llama-server can lock up while it tidies up after that, and keeps
+                                // the graphics memory. It has nothing to save.
+                                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                                 Ok(())
                             });
                         }

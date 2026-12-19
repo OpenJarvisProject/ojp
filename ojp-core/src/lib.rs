@@ -36,6 +36,8 @@ pub mod tools;
 pub mod tools_android;
 pub mod tools_ext;
 pub mod tts;
+pub mod units;
+pub mod when;
 
 pub use config::Config;
 pub use engine::{Engine, Event};

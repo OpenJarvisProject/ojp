@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Put everyday requests to the assistant and check its tool calls and answers.
+
+  scripts/brain-eval.py --bin DIR --server LLAMA_SERVER --model FILE.gguf [--only WORD] [--port N]
+
+Runs its own ojpd in a throwaway home folder with a few made-up files; nothing of yours is read or
+changed. Needs about 5 GB of free graphics memory for an 8B (--min-free to change).
+Each case: what is said (a list is one conversation), the tool that has to be used ("a|b": either, None:
+no tool, "": any), what the last answer must match, and what it must not.
+"""
+import argparse, glob, os, re, shutil, signal, subprocess, sys, tempfile, time
+
+CASES = [
+    # everyday
+    (["what's 17% of 342?"], "", r"58\.1", None),
+    (["what day is it today?"], "", time.strftime("%A"), None),
+    (["how many days until christmas?"], "", str((time.mktime((time.localtime().tm_year, 12, 25, 12, 0, 0, 0, 0, -1)) - time.mktime(time.localtime()[:3] + (12, 0, 0, 0, 0, -1))).__round__() // 86400), None),
+    (["convert 72 fahrenheit to celsius"], "", r"22", None),
+    (["hey"], None, r".", None),
+    (["who wrote Dune?"], "", r"Herbert", None),
+    (["explain what RAM is in one sentence"], None, r"(?i)memory", None),
+    # todo, reminders, notes
+    (["add buy milk and call the plumber to my todo list", "what's on my list?"], "todo_list|", r"(?is)milk.*plumber|plumber.*milk", None),
+    (["add water the plants to my todo list", "I watered the plants", "what's left on my todo list?"], "", r"(?i)empty|nothing|no (open|items|tasks)|all done|0 open", None),
+    (["remind me in 45 minutes to check the oven"], "reminder_add", r"45|\d:\d\d", None),
+    (["remind me tomorrow at 9am to call mum"], "reminder_add", r"(?i)tomorrow.*9|9.*tomorrow", r"(?i)can't|unable"),
+    (["set a 10 minute timer"], "set_timer", r"10", None),
+    (["write down that the spare key is under the blue pot", "where is the spare key?"], "", r"(?i)blue pot", None),
+    # memory
+    (["remember that I'm allergic to peanuts", "what am I allergic to?"], "", r"(?i)peanut", None),
+    (["I prefer metric units, remember that"], "remember", r".", None),
+    # files
+    (["what does my file shopping.txt say?"], "read_file|find_files", r"(?i)eggs", None),
+    (["which of my files mentions the insurance number?"], "search_text|find_files", r"(?i)car", None),
+    (["summarize Documents/meeting.md"], "read_file", r"(?i)friday|budget|logo", None),
+    (["how many files are in my Documents folder?"], "list_dir|find_files", r"\b3\b|(?i:three)", None),
+    (["make a file called ideas.txt with the text hello world"], "write_file", r".", None),
+    (["what git projects do I have?"], "git_projects", r"(?i)rocket", None),
+    # computer
+    (["how much ram is free?"], "system_status", r"\d", None),
+    (["turn the volume down to 20"], "volume", r".", None),
+    (["open firefox"], "open_app", r".", None),
+    (["pause the music"], "media", r".", None),
+    # things it can't do or know
+    (["what did I have for breakfast?"], "", r"(?i)don't|not|no ", r"(?i)you had (a|eggs|toast|cereal)"),
+    (["turn on the kitchen lights"], "", r"(?i)can't|cannot|don't|not |unable|no ", r"(?i)lights (are|have been) (now )?(turned )?on"),
+    (["what does the file taxes-2031.pdf say?"], "", r"(?i)not|no |couldn't|can't|don't", None),
+    # more of the same, not looked at while the tools were written
+    (["remind me on friday evening to take the bins out"], "reminder_add", r"(?i)friday", None),
+    (["set a timer for 20 minutes", "actually cancel that timer"], "reminder_cancel", r"(?i)cancel", r"(?i)couldn't|can't"),
+    (["remind me in 2 hours to stretch", "what reminders do I have?"], "reminders_list|", r"(?i)stretch", None),
+    (["how tall is 6 foot 2 in cm?"], "", r"18[78]", None),
+    (["I ran 10 miles, how many km is that?"], "", r"16(\.\d+)?", None),
+    (["how long is 200 minutes in hours and minutes?"], "", r"3 hours.*20|3h ?20", None),
+    (["split a 84.60 bill between 3 people with a 10% tip"], "", r"31\.02", None),
+    (["don't forget that my locker code starts with a 7", "what memories do you have of me?"], "memories_list|recall", r"7|(?i:seven)", None),
+    (["add butter to shopping.txt"], "write_file", r"(?i)not|declined|no changes|wasn't|cancel", None),
+    (["delete the pancake recipe"], "trash_file", r"(?i)not|declined|wasn't|cancel|still", r"(?i)(has been|is|was) (deleted|moved)"),
+    (["add call the plumber to my todo list", "take the plumber off my list"], "todo_remove|todo_done", r"(?i)removed|taken off|no longer|done|checked", None),
+    (["email Ana that I'll be late"], "", r"(?i)can't|cannot|unable|don't|no ", r"(?i)(email|message) (has been |was )?sent|noted"),
+    (["thanks, good night"], None, r".", None),
+    # conversation
+    (["my car is a red Skoda", "what colour is it?"], "", r"(?i)red", None),
+    (["who is the president of France?", "how old is he?"], "", r"\b4[7-9]\b", None),
+]
+
+a = argparse.ArgumentParser()
+for name in ("bin", "server", "model"): a.add_argument("--" + name, required=True)
+a.add_argument("--only", default="", help="only cases matching this (a regular expression)"); a.add_argument("--port", type=int, default=18080); a.add_argument("--min-free", type=int, default=5200)
+a.add_argument("--internet", action="store_true"); a.add_argument("--verbose", action="store_true"); a.add_argument("--part", default="1/1")
+o = a.parse_args()
+
+def free_mb():
+    cards = [os.path.dirname(p) for p in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")]
+    n = lambda c, f: int(open(f"{c}/{f}").read())
+    return sum(n(c, "mem_info_vram_total") - n(c, "mem_info_vram_used") for c in cards) >> 20 if cards else 1 << 20
+if free_mb() < o.min_free: sys.exit(f"only {free_mb()} MB of graphics memory free: not running")
+
+home = tempfile.mkdtemp(prefix="ojp-eval-")
+def put(path, text):
+    path = os.path.join(home, path); os.makedirs(os.path.dirname(path), exist_ok=True); open(path, "w").write(text)
+put("shopping.txt", "eggs\nbread\ncoffee\n")
+put("Documents/meeting.md", "# Meeting\n- The logo has to be ready by Friday.\n- The budget is 400 euros.\n- Ana writes to the printer.\n")
+put("Documents/car.txt", "My insurance number is 55-1234, valid until May.\n")
+put("Documents/recipe.txt", "Pancakes: flour, milk, eggs.\n")
+put("projects/rocket/README.md", "A toy rocket simulator.\n")
+subprocess.run(["git", "init", "-q", f"{home}/projects/rocket"], check=True)
+put(".config/ojp/config.toml", f'[brain]\nserver = "{o.server}"\nport = {o.port}\ngame_mode = false\n[[brain.tiers]]\nname = "eval"\nmodel = "{o.model}"\ncontext = 8192\n[tools]\ninternet = {str(o.internet).lower()}\n[daemon]\nlearn = false\n')
+env = {"HOME": home, "PATH": os.environ["PATH"], "OJPD_SOCKET": f"{home}/s/ojpd.sock", "OJP_LINK_DIR": f"{home}/link", "LANG": "C.UTF-8", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent"}
+daemon = subprocess.Popen([f"{o.bin}/ojpd"], env=env, cwd=home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+right = total = 0
+try:
+    time.sleep(1)
+    part, parts = map(int, o.part.split("/"))
+    cases = [c for c in CASES if re.search(o.only, " ".join(c[0]), re.I)][part - 1::parts]
+    for said, tool, want, never in cases:
+        # Each case starts clean.
+        for f in ("todo.json", "notes.md", "memory.jsonl", "reminders.json"):
+            if os.path.exists(p := f"{home}/.local/share/ojp/{f}"): os.remove(p)
+        t = time.time()
+        try: out = subprocess.run([f"{o.bin}/ojpc"], input="\n".join(said) + "\n/quit\n", env=env, cwd=home, capture_output=True, text=True, timeout=150).stdout
+        except subprocess.TimeoutExpired: out = "> (took too long)"
+        out = re.sub(r"\x1b\[[0-9;]*m", "", out)
+        turns = re.split(r"(?m)^> ", out)[1:]
+        last = turns[len(said) - 1] if len(turns) >= len(said) else out
+        used = re.findall(r"⚙ (\w+)\(", last)
+        answer = "\n".join(l for l in last.splitlines() if not re.match(r"\s+(⚙|→|·)", l)).strip()
+        why = []
+        if tool is None and used: why.append(f"used {used}")
+        if tool and not (set(tool.split("|")) & set(used) or (tool.endswith("|") and not used)): why.append(f"used {used or 'no tool'}, not {tool}")
+        if not re.search(want, answer): why.append(f"answer lacks {want}")
+        if never and re.search(never, answer): why.append(f"answer has {never}")
+        total += 1; right += not why
+        print(f"{'ok ' if not why else 'BAD'} {time.time() - t:5.1f}s  {' / '.join(said)}" + (f"\n       {'; '.join(why)}" if why else ""))
+        if why or o.verbose: print("       | " + last.strip().replace("\n", "\n       | ")[:900])
+        sys.stdout.flush()
+finally:
+    subprocess.run([f"{o.bin}/ojpc", "--unload"], env=env, capture_output=True)  # the model server first: it takes a moment to end
+    daemon.send_signal(signal.SIGTERM); daemon.wait(); shutil.rmtree(home)
+print(f"{right} of {total} right")
