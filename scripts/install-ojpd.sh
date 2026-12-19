@@ -16,6 +16,15 @@
 set -euo pipefail
 
 bin=target/release server="" tiers="" models="" internet=0 start=1 folders=()
+# Put together in one folder with the programs (tiers.toml, models/ and a file `server` holding the path of
+# llama-server are optional), it uses what lies beside it.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [[ -x $here/ojpd && -x $here/ojpc ]]; then
+    bin=$here
+    [[ ! -f $here/tiers.toml ]] || tiers=$here/tiers.toml
+    [[ ! -d $here/models ]] || models=$here/models
+    [[ ! -f $here/server ]] || server=$(<"$here/server")
+fi
 while (($#)); do
     case $1 in
         --bin) bin=$2; shift 2 ;;
