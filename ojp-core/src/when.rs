@@ -70,7 +70,21 @@ pub fn parse(text: &str, now: Local) -> Result<Local> {
         .filter(|w| !w.is_empty() && !matches!(w.as_str(), "at" | "on" | "the" | "of" | "by" | "around" | "about" | "this" | "coming" | "and" | "from" | "now" | "time"))
         .collect();
     if words.iter().any(|w| matches!(w.as_str(), "every" | "daily" | "weekly" | "monthly" | "each")) {
-        bail!("repeating reminders aren't possible yet, only a single time");
+        bail!("{text:?} is more than one time");
+    }
+    // "A week before May 8", "2 days before friday at 9am", "an hour before 18:00".
+    if let Some(i) = words.iter().position(|w| w == "before") {
+        let at = parse(&words[i + 1..].join(" "), now)?;
+        let start = Local { day: 0, minute: 0 };
+        // "The day before": one of them.
+        let one = if i == 1 && unit_minutes(&words[0]).is_some() { "1 " } else { "" };
+        let amount = parse(&format!("{one}{}", words[..i].join(" ")), start)?;
+        let days = words[..i].iter().any(|w| unit_minutes(w.trim_start_matches(|c: char| c.is_ascii_digit())).is_some_and(|m| m >= 1440));
+        let total = at.day * 1440 + at.minute - if days { amount.day * 1440 } else { amount.day * 1440 + amount.minute };
+        if total <= now.day * 1440 + now.minute {
+            bail!("{text:?} has already passed");
+        }
+        return Ok(Local { day: total.div_euclid(1440), minute: total.rem_euclid(1440) });
     }
     let mut day: Option<i64> = None;
     let mut minute: Option<i64> = None;
@@ -223,6 +237,158 @@ pub fn parse(text: &str, now: Local) -> Result<Local> {
     Ok(at)
 }
 
+/// How a reminder repeats.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Every {
+    Minutes(i64),
+    /// On these weekdays (Monday is 0), at this minute of the day.
+    Days(Vec<i64>, i64),
+    /// On this day of the month (the last one in shorter months), at this minute of the day.
+    Month(i64, i64),
+}
+
+impl Every {
+    /// "every day at 8", "weekdays at 7:30", "every monday and thursday", "every 2 hours", "monthly on the 1st".
+    /// None when the text doesn't speak of repeating.
+    pub fn parse(text: &str) -> Result<Option<Every>> {
+        let lower = text.to_lowercase().replace([',', '&'], " ");
+        let words: Vec<&str> = lower.split_whitespace().filter(|w| !matches!(*w, "and" | "on" | "the" | "of")).collect();
+        let plural_day = |w: &str| w.strip_suffix('s').is_some_and(|w| WEEKDAYS.contains(&w) || w == "weekday" || w == "weekend");
+        if !words.iter().any(|w| matches!(*w, "every" | "each" | "daily" | "weekly" | "monthly" | "everyday" | "hourly") || plural_day(w)) {
+            return Ok(None);
+        }
+        let mut days: Vec<i64> = Vec::new();
+        let mut month_day: Option<i64> = None;
+        let mut monthly = false;
+        let mut amount: Option<i64> = None;
+        let mut rest: Vec<&str> = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            let one = w.strip_suffix('s').unwrap_or(w);
+            match *w {
+                "every" | "each" => {}
+                "other" | "second" => bail!("\"every other\" isn't possible; give the weekdays or a number of hours"),
+                "year" | "yearly" | "annually" => bail!("yearly reminders aren't possible; set one for the next date"),
+                "daily" | "everyday" | "day" => days.extend(0..7),
+                "hourly" => amount = Some(60),
+                "weekly" | "week" => {}
+                "monthly" | "month" => monthly = true,
+                // "Every morning" is every day, in the morning.
+                "morning" | "afternoon" | "evening" | "night" => {
+                    if words.get(i.wrapping_sub(1)).is_some_and(|w| matches!(*w, "every" | "each")) {
+                        days.extend(0..7);
+                    }
+                    rest.push(w);
+                }
+                _ if one == "weekday" => days.extend(0..5),
+                _ if one == "weekend" => days.extend(5..7),
+                _ if WEEKDAYS.contains(&one) => days.extend(WEEKDAYS.iter().position(|d| *d == one).map(|d| d as i64)),
+                _ => {
+                    let size = unit_minutes(w);
+                    if let Some(size) = size {
+                        // "Every 2 hours", "every hour", "every half hour".
+                        let n = match rest.last().copied() {
+                            Some("half") => Some(0.5),
+                            Some(n) => n.parse::<f64>().ok().or_else(|| number_word(n)),
+                            None => None,
+                        };
+                        if n.is_some() {
+                            rest.pop();
+                        }
+                        amount = Some((n.unwrap_or(1.0) * size as f64) as i64);
+                    } else if monthly && month_day.is_none() && ["st", "nd", "rd", "th"].iter().any(|e| w.ends_with(e)) {
+                        month_day = day_number(w);
+                    } else {
+                        rest.push(w);
+                    }
+                }
+            }
+        }
+        // "The 1st of every month" names the day first.
+        if monthly && month_day.is_none() && let Some(i) = rest.iter().position(|w| ["st", "nd", "rd", "th"].iter().any(|e| w.ends_with(e)) && day_number(w).is_some()) {
+            month_day = day_number(rest.remove(i));
+        }
+        if let Some(minutes) = amount {
+            if minutes % 1440 == 0 && minutes > 1440 {
+                bail!("every {} days isn't possible; give the weekdays", minutes / 1440);
+            }
+            if minutes < 5 || !rest.is_empty() || !days.is_empty() {
+                bail!("I don't understand {text:?}; repeating by minutes or hours goes like \"every 2 hours\", at least 5 minutes apart");
+            }
+            return Ok(Some(Every::Minutes(minutes)));
+        }
+        // The time of day, read as for tomorrow.
+        let minute = parse(&format!("tomorrow {}", rest.join(" ")), Local { day: 0, minute: 0 })?.minute;
+        if monthly {
+            return Ok(Some(Every::Month(month_day.unwrap_or(1), minute)));
+        }
+        if days.is_empty() {
+            bail!("on which day? Say it like \"every monday at 9am\"");
+        }
+        days.sort();
+        days.dedup();
+        Ok(Some(Every::Days(days, minute)))
+    }
+
+    /// The first time after `now`; `last` is when it was due before.
+    pub fn next(&self, last: Local, now: Local) -> Local {
+        match self {
+            Every::Minutes(n) => {
+                let (last, now) = (last.day * 1440 + last.minute, now.day * 1440 + now.minute);
+                let t = last + ((now - last).max(0) / n + 1) * n;
+                Local { day: t.div_euclid(1440), minute: t.rem_euclid(1440) }
+            }
+            Every::Days(days, minute) => {
+                let day = (now.day..).find(|d| days.contains(&weekday(*d)) && (*d, *minute) > (now.day, now.minute)).unwrap_or(now.day + 1);
+                Local { day, minute: *minute }
+            }
+            Every::Month(wanted, minute) => {
+                let day = (now.day..).find(|d| {
+                    let (_, _, today) = date(*d);
+                    let last_one = date(*d + 1).2 == 1;
+                    (today == *wanted || last_one && today < *wanted) && (*d, *minute) > (now.day, now.minute)
+                });
+                Local { day: day.unwrap_or(now.day + 1), minute: *minute }
+            }
+        }
+    }
+
+    pub fn say(&self) -> String {
+        let at = |m: &i64| say(Local { day: 0, minute: *m }, Local { day: 0, minute: 0 }).replace("today ", "");
+        match self {
+            Every::Minutes(60) => "every hour".into(),
+            Every::Minutes(n) if n % 60 == 0 => format!("every {} hours", n / 60),
+            Every::Minutes(n) => format!("every {n} minutes"),
+            Every::Days(d, m) if d.len() == 7 => format!("every day {}", at(m)),
+            Every::Days(d, m) if *d == [0, 1, 2, 3, 4] => format!("every weekday {}", at(m)),
+            Every::Days(d, m) => {
+                let names: Vec<String> = d.iter().map(|d| WEEKDAYS[*d as usize]).map(|n| n[..1].to_uppercase() + &n[1..]).collect();
+                format!("every {} {}", names.join(" and "), at(m))
+            }
+            Every::Month(d, m) => format!("every month on day {d} {}", at(m)),
+        }
+    }
+
+    /// For the reminders file: "days 0,3 540".
+    pub fn store(&self) -> String {
+        match self {
+            Every::Minutes(n) => format!("minutes {n}"),
+            Every::Days(d, m) => format!("days {} {m}", d.iter().map(i64::to_string).collect::<Vec<_>>().join(",")),
+            Every::Month(d, m) => format!("month {d} {m}"),
+        }
+    }
+
+    pub fn load(text: &str) -> Option<Every> {
+        let p: Vec<&str> = text.split(' ').collect();
+        let minute = |t: &str| t.parse::<i64>().ok().filter(|m| (0..1440).contains(m));
+        Some(match p[..] {
+            ["minutes", n] => Every::Minutes(n.parse().ok().filter(|n| *n > 0)?),
+            ["days", d, m] => Every::Days(d.split(',').map(|d| d.parse().ok().filter(|d| (0..7).contains(d))).collect::<Option<_>>()?, minute(m)?),
+            ["month", d, m] => Every::Month(d.parse().ok().filter(|d| (1..=31).contains(d))?, minute(m)?),
+            _ => return None,
+        })
+    }
+}
+
 /// How far away a date is, in words.
 pub fn days_until(text: &str, now: Local) -> Result<String> {
     // Only the day counts; by the end of it, so that today isn't over.
@@ -362,10 +528,48 @@ mod tests {
             ("midnight", "2026-12-20 00:00"), ("12pm tomorrow", "2026-12-20 12:00"), ("12am tomorrow", "2026-12-20 00:00"),
             ("friday at 18:00", "2026-12-25 18:00"), ("on monday", "2026-12-21 09:00"), ("next tuesday at 10am", "2026-12-22 10:00"), ("saturday at 10am", "2026-12-26 10:00"), ("saturday at 5pm", "2026-12-19 17:00"),
             ("december 24 at 6pm", "2026-12-24 18:00"), ("24 december 18:00", "2026-12-24 18:00"), ("dec 24th", "2026-12-24 09:00"), ("the 24th of december at noon", "2026-12-24 12:00"), ("january 3", "2027-01-03 09:00"), ("march 3rd 2027 at 8:15am", "2027-03-03 08:15"),
-            ("2026-12-24T09:00", "2026-12-24 09:00"), ("2026-12-24 09:00:00", "2026-12-24 09:00"), ("in 3 days at 9am", "2026-12-22 09:00"), ("in a week", "2026-12-26 09:00"), ("the day after tomorrow at 7pm", "2026-12-21 19:00"),
+            ("2026-12-24T09:00", "2026-12-24 09:00"), ("2026-12-24 09:00:00", "2026-12-24 09:00"), ("in 3 days at 9am", "2026-12-22 09:00"), ("in a week", "2026-12-26 09:00"), ("a week before may 8", "2027-05-01 09:00"), ("one week before May 1", "2027-04-24 09:00"), ("2 days before friday at 18:00", "2026-12-23 18:00"), ("an hour before 18:00", "2026-12-19 17:00"), ("the day before december 24", "2026-12-23 09:00"), ("the day after tomorrow at 7pm", "2026-12-21 19:00"),
         ] {
             assert_eq!(at(text), want, "{text}");
         }
+    }
+
+    #[test]
+    fn repeating() {
+        // Saturday, December 19, 2026, 15:20.
+        let now = Local { day: days(2026, 12, 19), minute: 920 };
+        let show = |t: Local| format!("{:?} {}:{:02}", date(t.day), t.minute / 60, t.minute % 60);
+        for (text, says, next) in [
+            ("every day at 8", "every day at 8:00 AM", "(2026, 12, 20) 8:00"),
+            ("daily at 6pm", "every day at 6:00 PM", "(2026, 12, 19) 18:00"),
+            ("every morning", "every day at 9:00 AM", "(2026, 12, 20) 9:00"),
+            ("every evening at 8", "every day at 8:00 PM", "(2026, 12, 19) 20:00"),
+            ("every weekday at 7:30am", "every weekday at 7:30 AM", "(2026, 12, 21) 7:30"),
+            ("weekdays at 7:30", "every weekday at 7:30 AM", "(2026, 12, 21) 7:30"),
+            ("every monday and thursday at 18:00", "every Monday and Thursday at 6:00 PM", "(2026, 12, 21) 18:00"),
+            ("saturdays at 10am", "every Saturday at 10:00 AM", "(2026, 12, 26) 10:00"),
+            ("every friday evening", "every Friday at 7:00 PM", "(2026, 12, 25) 19:00"),
+            ("every 2 hours", "every 2 hours", "(2026, 12, 19) 17:20"),
+            ("every hour", "every hour", "(2026, 12, 19) 16:20"),
+            ("every 30 minutes", "every 30 minutes", "(2026, 12, 19) 15:50"),
+            ("every half hour", "every 30 minutes", "(2026, 12, 19) 15:50"),
+            ("every month on the 31st at noon", "every month on day 31 at 12:00 PM", "(2026, 12, 31) 12:00"),
+            ("the 1st of every month", "every month on day 1 at 9:00 AM", "(2027, 1, 1) 9:00"),
+        ] {
+            let e = Every::parse(text).unwrap_or_else(|e| panic!("{text}: {e}")).unwrap_or_else(|| panic!("{text}: not repeating"));
+            assert_eq!((e.say().as_str(), show(e.next(now, now)).as_str()), (says, next), "{text}");
+            assert_eq!(Every::load(&e.store()), Some(e));
+        }
+        assert_eq!(Every::parse("tomorrow at 9am").unwrap(), None);
+        assert_eq!(Every::parse("monday at 9am").unwrap(), None);
+        for text in ["every other day", "every minute", "every year", "every 3 days", "every blue moon"] {
+            assert!(Every::parse(text).is_err(), "{text}");
+        }
+        // February has no 31st; after days switched off only the next one counts.
+        let e = Every::Month(31, 540);
+        assert_eq!(show(e.next(now, Local { day: days(2027, 2, 1), minute: 0 })), "(2027, 2, 28) 9:00");
+        assert_eq!(show(Every::Minutes(120).next(now, Local { day: now.day + 2, minute: 930 })), "(2026, 12, 21) 17:20");
+        assert_eq!(Every::load("days 9 540"), None);
     }
 
     #[test]
@@ -383,7 +587,7 @@ mod tests {
 
     #[test]
     fn what_makes_no_sense_is_refused() {
-        for text in ["", "soon", "today at 9am", "every day at 8", "february 31", "25:00", "2020-01-01 10:00", "in 0 minutes", "in 2 hours at 5pm", "december"] {
+        for text in ["", "soon", "today at 9am", "every day at 8", "february 31", "25:00", "2020-01-01 10:00", "in 0 minutes", "in 2 hours at 5pm", "december", "a week before friday", "before", "one week before May"] {
             assert!(at(text).starts_with("error"), "{text}: {}", at(text));
         }
     }

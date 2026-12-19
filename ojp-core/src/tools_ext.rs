@@ -171,6 +171,12 @@ fn clip(text: &str, max: usize) -> String {
     format!("{}… (cut off, {} characters in all)", text.chars().take(max).collect::<String>(), text.chars().count())
 }
 
+/// "~/list.txt" becomes "~/list.txt (3 lines)", for small text files.
+pub fn with_line_count(shown: &str) -> String {
+    let lines = resolve(shown).ok().filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 100_000)).and_then(|p| std::fs::read_to_string(p).ok());
+    lines.map_or_else(|| shown.to_string(), |t| format!("{shown} ({} lines)", t.trim().lines().count()))
+}
+
 pub fn read_file(path: &str) -> Result<String> {
     let path = resolve(path)?;
     let Ok(meta) = std::fs::metadata(&path) else { bail!("{} doesn't exist.{}", shorten(&path), perhaps(&path.to_string_lossy())) };
@@ -185,7 +191,7 @@ pub fn read_file(path: &str) -> Result<String> {
         bail!("{} isn't a text file", shorten(&path));
     }
     let text = String::from_utf8_lossy(&bytes);
-    Ok(format!("{}:\n{}", shorten(&path), clip(text.trim(), 3000)))
+    Ok(format!("{} ({} lines):\n{}", shorten(&path), text.trim().lines().count(), clip(text.trim(), 3000)))
 }
 
 pub fn list_dir(path: &str) -> Result<String> {
@@ -204,6 +210,31 @@ pub fn list_dir(path: &str) -> Result<String> {
     let total = entries.len();
     let shown: Vec<String> = entries.iter().take(40).map(|(dir, n)| if *dir { format!("{n}/") } else { n.clone() }).collect();
     Ok(format!("{} ({total} items{}):\n{}", shorten(&path), if total > 40 { ", first 40" } else { "" }, shown.join("\n")))
+}
+
+/// How many of the words a file has, and the lines (with their numbers) that show them: up to three, each
+/// with a word the ones before don't have. A file named after one of the words also shows how it begins.
+fn best_lines(name: &str, text: &str, words: &[&str]) -> Option<(usize, Vec<(usize, String)>)> {
+    let lines: Vec<(usize, String, String)> = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()).map(|(n, l)| (n + 1, l.trim().to_string(), l.to_lowercase())).collect();
+    let stem = name.to_lowercase();
+    let named: Vec<&str> = words.iter().filter(|w| stem.contains(**w)).copied().collect();
+    let mut left: Vec<&str> = words.to_vec();
+    let mut shown: Vec<(usize, String)> = Vec::new();
+    while shown.len() < 3 {
+        let count = |l: &str| left.iter().filter(|w| l.contains(**w)).count();
+        // A heading says less than a line under it.
+        let best = lines.iter().map(|l| (count(&l.2), !l.1.starts_with('#'), l)).filter(|(c, _, _)| *c > 0).max_by_key(|(c, body, l)| (*c, *body, std::cmp::Reverse(l.0)));
+        let Some((_, _, line)) = best else { break };
+        shown.push((line.0, line.1.clone()));
+        left.retain(|w| !line.2.contains(*w));
+    }
+    let score = words.iter().filter(|w| named.contains(w) || !left.contains(w)).count();
+    if shown.is_empty() && !named.is_empty() && !lines.is_empty() {
+        let start: Vec<&str> = lines.iter().take(12).map(|l| l.1.as_str()).collect();
+        shown.push((1, start.join(" / ")));
+    }
+    shown.sort();
+    (!shown.is_empty()).then_some((score, shown))
 }
 
 /// Search inside text files in the home folder for `query` (case-insensitive);
@@ -250,18 +281,9 @@ pub fn search_text(query: &str) -> Result<String> {
                     continue;
                 }
                 let text = String::from_utf8_lossy(&bytes);
-                // The best-matching line of each file.
-                let best = text
-                    .lines()
-                    .enumerate()
-                    .map(|(n, line)| {
-                        let l = line.to_lowercase();
-                        (words.iter().filter(|w| l.contains(**w)).count(), n, line)
-                    })
-                    .filter(|(score, _, _)| *score > 0)
-                    .max_by_key(|(score, n, _)| (*score, std::cmp::Reverse(*n)));
-                if let Some((score, n, line)) = best {
-                    hits.push((score, format!("{}:{}: {}", shorten(&path), n + 1, clip(line.trim(), 160))));
+                if let Some((score, found)) = best_lines(&name, &text, &words) {
+                    let found: Vec<String> = found.iter().map(|(n, line)| format!("{}:{n}: {}", shorten(&path), clip(line, 160))).collect();
+                    hits.push((score, found.join("\n")));
                     if hits.len() >= 40 {
                         break 'walk;
                     }
@@ -406,7 +428,16 @@ fn trash_into(trash: &Path, file: &Path, when: &str) -> Result<()> {
     bail!("the trash is full of files called {name}")
 }
 
+/// "[Insert summary here]": the model writes before it has read what it should write about.
+fn has_placeholder(text: &str) -> bool {
+    let text = text.to_lowercase();
+    ["[insert", "[your ", "[add ", "[summary", "[content", "<insert", "{insert", "lorem ipsum"].iter().any(|p| text.contains(p))
+}
+
 pub fn write_plan(path: &str, text: &str) -> Result<String> {
+    if has_placeholder(text) {
+        bail!("that text has a placeholder in it. First get what belongs there (search_text, read_file), then write the real text");
+    }
     let resolved = resolve(path)?;
     let root = roots()?.into_iter().find(|r| resolved.starts_with(r)).context("not a folder I may use")?;
     let hidden = resolved.strip_prefix(root).ok().is_some_and(|r| {
@@ -802,7 +833,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_shows_the_lines_that_matter() {
+        let meeting = "# Meeting\n- The logo has to be ready.\n- The budget is 400 euros.\n";
+        let (score, lines) = best_lines("meeting.md", meeting, &["meeting", "budget"]).unwrap();
+        assert_eq!(score, 2);
+        assert!(lines.iter().any(|(n, l)| *n == 3 && l.contains("400 euros")), "{lines:?}");
+        let (_, lines) = best_lines("shopping.txt", "eggs\nbread\n", &["pancakes", "shopping"]).unwrap();
+        assert_eq!(lines, [(1, "eggs / bread".to_string())]);
+        assert!(best_lines("a.txt", "nothing here", &["budget"]).is_none());
+    }
+
+    #[test]
     fn trashed_files_can_be_restored() {
+        let _home = fake_home();
         let dir = std::env::temp_dir().join(format!("ojp-trash-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for text in ["one", "two"] {
@@ -876,6 +919,7 @@ mod tests {
 
     #[test]
     fn configured_folders_are_opened_but_their_secrets_are_not() {
+        let _home = fake_home();
         let dir = std::env::temp_dir().join(format!("ojp-folders-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("code/app/.git")).unwrap();
         std::fs::create_dir_all(dir.join("code/app/vendored/.git")).unwrap();

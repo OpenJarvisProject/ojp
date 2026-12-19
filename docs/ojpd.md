@@ -186,12 +186,17 @@ permission (`daemon` in `peers.json`) is only given by `ojpd --pair`, not by pai
 
 ## Checking how good it is
 
-`scripts/brain-eval.py --bin DIR --server LLAMA_SERVER --model FILE.gguf [--internet]` puts about 40 everyday
+`scripts/brain-eval.py --bin DIR --server LLAMA_SERVER --model FILE.gguf [--internet]` puts about 50 everyday
 requests to a separate ojpd in a throwaway home folder and checks its tool calls and answers. Run it after
 changing a model, a tool or the prompt, and read the failures: a check can be stricter than sense.
 
 What models get wrong in their heads is done in code: times ("tomorrow at 9am", `when.rs`), days until a date,
 units (`units.rs`), arithmetic. `trash_file` moves files to the desktop's trash, after asking.
+Reminders can repeat ("every weekday at 7:30", "every 2 hours", "the 1st of every month"); after the computer was
+off, a missed one comes once.
+
+Before it asks the user for a fact, it searches their files for it. Once it has seen anything of the user's (files
+and their names, lists, notes, window titles), it asks before a web search that has words the user didn't just say.
 
 ## Starting quickly
 

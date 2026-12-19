@@ -75,7 +75,7 @@ const REGISTRY: &[Tool] = &[
     Tool { name: "system_status", doc: "battery, memory, disk space, load and uptime", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |_| system_status() },
     Tool { name: "now_playing", doc: "which song or video is playing (not the time)", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |_| now_playing() },
     Tool { name: "clipboard", doc: "read the text on the clipboard", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |_| clipboard() },
-    Tool { name: "find_files", doc: "find files by part of their NAME (not what is inside them)", args: &[Arg { name: "query", kind: ArgKind::Text { max: 60 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| find_files(text(a, "query")?) },
+    Tool { name: "find_files", doc: "find files by part of their NAME (not what is inside them)", args: &[Arg { name: "query", kind: ArgKind::Text { max: 60 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| find_files_or_inside(text(a, "query")?) },
     Tool { name: "reminders_list", doc: "show the pending timers and reminders", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |_| reminders_list() },
     Tool { name: "list_dir", doc: "list the files in a folder (~ is the home folder)", args: &[Arg { name: "path", kind: ArgKind::Text { max: 150 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| ext::list_dir(text(a, "path")?) },
     Tool { name: "search_text", doc: "search INSIDE the user's files for words, when they mention their files, notes or documents (money, plans, passwords, dates); for what the user told you, use recall", args: &[Arg { name: "query", kind: ArgKind::Text { max: 80 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| ext::search_text(text(a, "query")?) },
@@ -101,8 +101,8 @@ const REGISTRY: &[Tool] = &[
 /// Tools only the daemon's larger model is offered (see [`schemas`]). They stay out of the small models'
 /// prompt, which is close to filling their context, and whose tool probe is fitted to the list above.
 const BRAIN_ONLY: &[Tool] = &[
-    Tool { name: "reminder_add", doc: "remind the user of something at a time. Give the time in the user's own words (\"tomorrow at 9am\", \"in 2 hours\", \"friday 18:30\"); it is worked out for you", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }, Arg { name: "when", kind: ArgKind::Text { max: 60 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| reminder_add(text(a, "text")?, text(a, "when")?) },
-    Tool { name: "reminder_cancel", doc: "cancel a pending reminder or timer; item is words from it, or \"timer\"", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::reminders::remove(text(a, "item")?).map(|r| format!("Cancelled: {}", r.text)) },
+    Tool { name: "reminder_add", doc: "remind the user of something at a time. Give the time in the user's own words (\"tomorrow at 9am\", \"in 2 hours\", \"friday 18:30\", \"every weekday at 7:30\"); it is worked out for you", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }, Arg { name: "when", kind: ArgKind::Text { max: 60 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| reminder_add(text(a, "text")?, text(a, "when")?) },
+    Tool { name: "reminder_cancel", doc: "cancel a pending reminder or timer; item is words from it, or \"timer\"", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::reminders::remove(text(a, "item")?).map(|r| format!("Cancelled: {}{}", r.text, r.repeats().map_or_else(String::new, |e| format!(" ({e})")))) },
     Tool { name: "days_until", doc: "how many days it is until a date, and its weekday; date like \"december 25\", \"friday\" or \"2027-03-01\"", args: &[Arg { name: "date", kind: ArgKind::Text { max: 60 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::when::days_until(text(a, "date")?, crate::when::now()) },
     Tool { name: "convert", doc: "convert between units: temperature, length, weight, volume, speed, area, data, time, energy", args: &[Arg { name: "value", kind: ArgKind::Text { max: 30 } }, Arg { name: "from", kind: ArgKind::Text { max: 30 } }, Arg { name: "to", kind: ArgKind::Text { max: 30 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::units::convert(text(a, "value")?, text(a, "from")?, text(a, "to")?) },
     Tool { name: "todo_add", doc: "add a task to the user's todo list", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::todo::add(text(a, "text")?) },
@@ -663,9 +663,11 @@ pub fn reads_untrusted(call: &Value) -> bool {
     matches!(call["tool"].as_str(), Some("web_search" | "web_fetch" | "read_file" | "search_text" | "clipboard" | "run_command" | "adb_shell" | "find_files"))
 }
 
-/// Does this call bring the user's private content (files, clipboard, command output) into the conversation?
+/// Does this call bring the user's private content (files and their names, lists, clipboard, command output)
+/// into the conversation?
 pub fn reads_private(call: &Value) -> bool {
-    matches!(call["tool"].as_str(), Some("read_file" | "search_text" | "clipboard" | "run_command" | "adb_shell" | "recall" | "memories_list" | "notes_list"))
+    matches!(call["tool"].as_str(), Some("read_file" | "search_text" | "clipboard" | "run_command" | "adb_shell" | "recall" | "memories_list" | "notes_list"
+        | "find_files" | "list_dir" | "git_projects" | "trash_file" | "todo_list" | "todo_done" | "todo_remove" | "reminders_list" | "reminder_cancel" | "tags_list" | "list_windows"))
 }
 
 /// What a call would send out to the internet, if it does.
@@ -1066,14 +1068,21 @@ fn reminder_add(what: &str, when: &str) -> Result<String> {
         bail!("remind you about what?");
     }
     let now = crate::when::now();
-    let at = crate::when::parse(when, now)?;
+    let every = crate::when::Every::parse(when)?;
+    let at = match &every {
+        Some(e) => e.next(now, now),
+        None => crate::when::parse(when, now)?,
+    };
     if dry_run() {
         eprintln!("[dry run: reminder {}: {what}]", crate::when::say(at, now));
     } else {
-        crate::reminders::add_at(crate::when::epoch(at), what)?;
+        crate::reminders::add_at(crate::when::epoch(at), what, &every.as_ref().map(|e| e.store()).unwrap_or_default())?;
         crate::reminders::start_watcher();
     }
-    Ok(format!("Reminder set for {}: {what}", crate::when::say(at, now)))
+    Ok(match every {
+        Some(e) => format!("Reminder set for {}, starting {}: {what}", e.say(), crate::when::say(at, now)),
+        None => format!("Reminder set for {}: {what}", crate::when::say(at, now)),
+    })
 }
 
 /// Store a timer or reminder (kept even if the app is closed) and make sure
@@ -1104,7 +1113,10 @@ fn reminders_list() -> Result<String> {
     let now = crate::reminders::now();
     let lines: Vec<String> = list
         .iter()
-        .map(|r| format!("{}, {}: {}", crate::when::say(crate::when::local(r.due), crate::when::local(now)), crate::reminders::describe(r.due, now), r.text))
+        .map(|r| {
+            let repeats = r.repeats().map_or_else(String::new, |e| format!(" ({e})"));
+            format!("{}, {}: {}{repeats}", crate::when::say(crate::when::local(r.due), crate::when::local(now)), crate::reminders::describe(r.due, now), r.text)
+        })
         .collect();
     Ok(format!("{} pending:\n{}", list.len(), lines.join("\n")))
 }
@@ -1381,6 +1393,18 @@ fn clipboard() -> Result<String> {
     }
     let shown: String = text.chars().take(500).collect();
     Ok(if text.chars().count() > 500 { format!("{shown}… (cut off)") } else { shown })
+}
+
+/// Models look for a file by what it is about: when no name fits, the files that speak of it.
+fn find_files_or_inside(query: &str) -> Result<String> {
+    let by_name = find_files(query)?;
+    if !by_name.starts_with("No files matching") {
+        return Ok(by_name);
+    }
+    Ok(match ext::search_text(query) {
+        Ok(inside) if inside.starts_with("Found") => format!("No file is called {query:?}, but inside files: {inside}"),
+        _ => by_name,
+    })
 }
 
 pub(crate) fn find_files(query: &str) -> Result<String> {

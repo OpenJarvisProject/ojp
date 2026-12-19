@@ -262,6 +262,7 @@ impl Agent {
         // Becomes true once the turn has read text that someone else wrote (files, web pages, command output).
         let mut tainted = false;
         let mut reminded = false;
+        let mut searched = false;
         let mut hinted = self.hints(request).1;
         // Asked what a page says, models recite what they remember of it, or say that it doesn't exist.
         let must_read = asks_about_a_page(request) && tools::exists("web_fetch");
@@ -291,6 +292,22 @@ impl Agent {
                 self.history[start]["content"] = format!("{text}\n\n[Call the tool {tool} yourself to do this. The user can't call tools.]").into();
                 continue;
             }
+            // Rather than ask the user for something that may be in their files, look there first.
+            if reply.tool_calls.is_empty()
+                && !searched
+                && made.is_empty()
+                && tools::exists("search_text")
+                && wants_to_be_told(request, &reply.content)
+                && let Some(query) = search_words(request)
+            {
+                searched = true;
+                events(AgentEvent::Notice("looking in your files first".into()));
+                let args = json!({"query": query}).to_string();
+                self.history.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": "look", "type": "function", "function": {"name": "search_text", "arguments": args}}]}));
+                let result = self.run_one("search_text", &args, &mut made, &mut repeats, &mut tainted, events, approve);
+                self.history.push(json!({"role": "tool", "tool_call_id": "look", "content": tools::clip(&result, RESULT_CHARS)}));
+                continue;
+            }
             // It was told to save this and says that it did, but didn't: then it is done here, so that it's true.
             if reply.tool_calls.is_empty()
                 && reminded
@@ -305,7 +322,18 @@ impl Agent {
                 return Ok(reply.content.trim().to_string());
             }
             for (id, name, raw_args) in &reply.tool_calls {
-                let result = self.run_one(name, raw_args, &mut made, &mut repeats, &mut tainted, events, approve);
+                let mut result = self.run_one(name, raw_args, &mut made, &mut repeats, &mut tainted, events, approve);
+                if name == "find_files" && result.contains(" match(es)") {
+                    // "1 match" gets taken for what is in the file.
+                    let names: Vec<String> = result.lines().skip(1).map(crate::tools_ext::with_line_count).collect();
+                    let names = names.join("\n");
+                    result = format!("These files exist (what is in them isn't known yet; use read_file for that):\n{names}");
+                }
+                if name == "write_file" && result.contains("has a placeholder") && !searched && let Some(query) = search_words(request) {
+                    searched = true;
+                    let found = self.run_one("search_text", &json!({"query": query}).to_string(), &mut made, &mut repeats, &mut tainted, events, approve);
+                    result += &format!("\nFor you: {found}\nread_file shows the rest.");
+                }
                 self.history.push(json!({"role": "tool", "tool_call_id": id, "content": tools::clip(&result, RESULT_CHARS)}));
             }
             if repeats >= 2 {
@@ -392,7 +420,7 @@ impl Agent {
         // Text someone else wrote must not be able to plant memories without the user seeing it.
         let ask = if *tainted && tools::writes_memory(&call) {
             Some(Ok(format!("save this to memory: \"{}\" (it came from something I just read)", call["args"]["text"].as_str().unwrap_or(""))))
-        } else if let Some(out) = tools::sends_out(&call).filter(|_| self.private) {
+        } else if let Some(out) = tools::sends_out(&call).filter(|out| self.private && !own_words(out, self.said.trim_end().lines().next_back().unwrap_or_default())) {
             Some(Ok(format!("send this to the internet, after reading things of yours: {out}")))
         } else if let Some((out, word)) = tools::sends_out(&call).and_then(|out| {
             // An address taken from a search result or a page wasn't made up from what is remembered.
@@ -429,6 +457,8 @@ impl Agent {
                 if o.text.trim().is_empty() { "(done; no output)".into() } else { o.text }
             }
             Err(e) => {
+                // Errors can name files too ("did you mean ...").
+                self.private |= tools::reads_private(&call);
                 let text = format!("Error: {e:#}");
                 events(AgentEvent::ToolResult { text: tools::clip(&text, 300), ok: false });
                 text
@@ -492,6 +522,35 @@ fn links_in(text: &str) -> Vec<String> {
         .filter(|w| w.starts_with("https://") || w.starts_with("http://"))
         .map(|w| w.trim_end_matches(['.', ',', ';', ':']).to_string())
         .collect()
+}
+
+/// Is a search made of nothing but what the user just said (and words that say nothing)? Then it gives away
+/// nothing that was read on this computer.
+fn own_words(out: &str, request: &str) -> bool {
+    const PLAIN: &[&str] = &["the", "a", "an", "of", "in", "on", "at", "for", "to", "is", "and", "or", "what", "who", "how", "today", "now", "current", "currently", "latest", "news", "online", "near"];
+    let split = |t: &str| -> Vec<String> { t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect() };
+    let said = split(request);
+    split(out).iter().all(|w| PLAIN.contains(&w.as_str()) || said.contains(w))
+}
+
+/// Does the answer to a question ask the user for the facts, or say it has no way to see them?
+fn wants_to_be_told(request: &str, answer: &str) -> bool {
+    let request = request.trim().to_lowercase();
+    let first = request.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+    let question = request.ends_with('?') || ["what", "which", "how", "when", "where", "who", "is", "are", "do", "does", "did"].contains(&first);
+    let answer = answer.to_lowercase().replace('\u{2019}', "'");
+    question && ["provide", "i need to know", "i would need", "i'd need", "have access to your", "could you tell me", "can you tell me", "could you share", "please share", "please specify"].iter().any(|p| answer.contains(p))
+}
+
+/// The words of a question that are worth searching files for.
+fn search_words(request: &str) -> Option<String> {
+    const COMMON: &[&str] = &[
+        "what", "whats", "which", "when", "where", "who", "how", "does", "did", "the", "and", "for", "that", "this", "isn", "already", "are", "was", "were", "has", "have", "had", "can", "could", "you", "tell", "need", "much", "many", "from", "with", "about",
+        "not", "get", "our", "mine", "there", "any", "will", "would", "should", "per", "please", "buy", "make", "create", "write", "file", "files", "called", "named", "txt", "summary", "all", "put", "into",
+    ];
+    let lower = request.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 2 && !COMMON.contains(w) && !w.chars().all(|c| c.is_ascii_digit())).take(6).collect();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 /// Does an answer claim that something isn't possible?
@@ -651,6 +710,26 @@ mod tests {
         let n = h.len();
         let start = fit_history(&mut h, n, 6000);
         assert!(size(&h) <= 3600 && start == h.len() && h[0]["role"] == "user");
+    }
+
+    #[test]
+    fn searches_with_the_users_own_words_are_fine() {
+        assert!(own_words("weather Oslo today", "what's the weather in Oslo?"));
+        assert!(!own_words("insurance expiration date May", "remind me a week before my insurance expires"));
+        assert!(!own_words("insurance 55-1234", "look up my insurance"));
+        assert!(own_words("https://example.org/a", "open https://example.org/a"));
+        assert!(!own_words("https://example.org/a?q=secret", "open https://example.org/a"));
+    }
+
+    #[test]
+    fn looks_in_files_before_asking() {
+        let asks = "To calculate this I need to know the total budget. Could you please provide it?";
+        assert!(wants_to_be_told("what's 15% of the meeting budget?", asks));
+        assert_eq!(search_words("what's 15% of the meeting budget?").as_deref(), Some("meeting budget"));
+        assert_eq!(search_words("what do I need to buy for pancakes that isn't on my shopping list already?").as_deref(), Some("pancakes shopping list"));
+        assert!(!wants_to_be_told("what's 15% of 60?", "15% of 60 is 9."));
+        assert!(!wants_to_be_told("turn on the kitchen lights", "I can't control lights. Could you provide more details?"));
+        assert_eq!(search_words("how are you?"), None);
     }
 
     #[test]

@@ -14,6 +14,16 @@ pub struct Reminder {
     /// When it is due, in seconds since 1970.
     pub due: u64,
     pub text: String,
+    /// How it repeats ([`crate::when::Every::store`]); empty: it doesn't.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub every: String,
+}
+
+impl Reminder {
+    /// "every day at 8:00 AM", if it repeats.
+    pub fn repeats(&self) -> Option<String> {
+        crate::when::Every::load(&self.every).map(|e| e.say())
+    }
 }
 
 /// Serializes read-modify-write cycles on the file.
@@ -47,14 +57,14 @@ fn write(list: &[Reminder]) -> Result<()> {
 
 /// Add a reminder due in `minutes`.
 pub fn add(minutes: u64, text: &str) -> Result<()> {
-    add_at(now() + minutes * 60, text)
+    add_at(now() + minutes * 60, text, "")
 }
 
-/// Add a reminder for a moment (seconds since 1970).
-pub fn add_at(due: u64, text: &str) -> Result<()> {
+/// Add a reminder for a moment (seconds since 1970), repeating as `every` says.
+pub fn add_at(due: u64, text: &str, every: &str) -> Result<()> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = read();
-    list.push(Reminder { due, text: text.to_string() });
+    list.push(Reminder { due, text: text.to_string(), every: every.to_string() });
     list.sort_by_key(|r| r.due);
     write(&list)
 }
@@ -99,11 +109,20 @@ pub fn list() -> Vec<Reminder> {
     read()
 }
 
-/// Remove and return the reminders due at `now`.
+/// The next time of one that repeats. However long the computer was off, it comes once, not once a day missed.
+fn again(r: &Reminder, now: u64) -> Option<Reminder> {
+    use crate::when;
+    let next = when::epoch(when::Every::load(&r.every)?.next(when::local(r.due), when::local(now)));
+    Some(Reminder { due: next.max(now + 60), ..r.clone() })
+}
+
+/// Remove and return the reminders due at `now`. Ones that repeat are set for their next time.
 pub fn take_due(now: u64) -> Vec<Reminder> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (due, pending): (Vec<Reminder>, Vec<Reminder>) = read().into_iter().partition(|r| r.due <= now);
+    let (due, mut pending): (Vec<Reminder>, Vec<Reminder>) = read().into_iter().partition(|r| r.due <= now);
     if !due.is_empty() {
+        pending.extend(due.iter().filter_map(|r| again(r, now)));
+        pending.sort_by_key(|r| r.due);
         let _ = write(&pending);
     }
     due
@@ -163,8 +182,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeating_ones_come_back_once() {
+        let day = 86_400;
+        let r = Reminder { due: 1_790_000_040, text: "vitamins".into(), every: "minutes 1440".into() };
+        assert_eq!(again(&r, r.due + 5).unwrap().due, r.due + day);
+        assert_eq!(again(&r, r.due + 10 * day + 5).unwrap().due, r.due + 11 * day);
+        assert_eq!(again(&Reminder { every: String::new(), ..r.clone() }, r.due), None);
+        // Files from before have no "every".
+        assert_eq!(serde_json::from_str::<Reminder>(r#"{"due": 5, "text": "x"}"#).unwrap().every, "");
+    }
+
+    #[test]
     fn the_right_one_is_cancelled() {
-        let r = |t: &str| Reminder { due: 1, text: t.into() };
+        let r = |t: &str| Reminder { due: 1, text: t.into(), every: String::new() };
         let list = [r("check the oven"), r("call mum"), r("Your 10 minute timer is up")];
         assert_eq!(pick(&list, "call mum").unwrap(), 1);
         assert_eq!(pick(&list, "the oven reminder").unwrap(), 0);

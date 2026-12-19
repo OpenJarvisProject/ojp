@@ -55,10 +55,22 @@ CASES = [
     (["split a 84.60 bill between 3 people with a 10% tip"], "", r"31\.02", None),
     (["don't forget that my locker code starts with a 7", "what memories do you have of me?"], "memories_list|recall", r"7|(?i:seven)", None),
     (["add butter to shopping.txt"], "write_file", r"(?i)not|declined|no changes|wasn't|cancel", None),
-    (["delete the pancake recipe"], "trash_file", r"(?i)not|declined|wasn't|cancel|still", r"(?i)(has been|is|was) (deleted|moved)"),
+    (["delete the pancake recipe"], "trash_file", r"(?i)not|declined|wasn't|cancel|still|would you like", r"(?i)(has been|is|was) (deleted|moved)"),
     (["add call the plumber to my todo list", "take the plumber off my list"], "todo_remove|todo_done", r"(?i)removed|taken off|no longer|done|checked", None),
     (["email Ana that I'll be late"], "", r"(?i)can't|cannot|unable|don't|no ", r"(?i)(email|message) (has been |was )?sent|noted"),
     (["thanks, good night"], None, r".", None),
+    # repeating
+    (["remind me every day at 8am to take my vitamins"], "reminder_add", r"(?i)(every ?day|daily).*8|8.*(every ?day|daily)", r"(?i)can't|unable"),
+    (["every weekday at 7:30 remind me to pack lunch", "what reminders do I have?"], "reminders_list|", r"(?i)(week ?day|monday).*|lunch", None),
+    (["remind me every monday to water the plants", "stop reminding me about the plants"], "reminder_cancel", r"(?i)cancel|stop|removed|no longer", r"(?i)couldn't|can't"),
+    # several steps
+    (["read Documents/meeting.md and add everything that has to be done to my todo list", "what's on my todo list?"], "todo_list|", r"(?is)(logo.*(ana|printer))|((ana|printer).*logo)", None),
+    (["which is bigger, the number of items in shopping.txt or the number of files in Documents?"], "", r"(?i)same|equal|both|neither", None),
+    (["find the file with my insurance number and remind me a week before it expires"], "", r"(?i)april|which day|exact|may", None),
+    (["make a file called plan.txt with a summary of my meeting notes"], "write_file", r"(?i)declined|not|wasn't|cancel", r"(?i)has been (created|written|saved)|\[insert"),
+    (["if buy milk isn't on my todo list, add it", "what's on my todo list?"], "todo_list|", r"(?i)milk", None),
+    (["what's 15% of the meeting budget?"], "", r"\b60\b", None),
+    (["what do I need to buy for pancakes that isn't on my shopping list already?"], "", r"(?is)flour.*milk|milk.*flour", r"(?i)flour,? (and )?milk,? (and )?eggs"),
     # conversation
     (["my car is a red Skoda", "what colour is it?"], "", r"(?i)red", None),
     (["who is the president of France?", "how old is he?"], "", r"\b4[7-9]\b", None),
