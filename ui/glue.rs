@@ -14,6 +14,9 @@ use ojp_core::storage::{self, Location};
 use ojp_core::{Config, Engine, Event};
 use slint::{ComponentHandle, Model, ModelRc, StyledText, VecModel};
 
+mod service;
+use service::Service;
+
 use crate::{AppWindow, Block, Chat, ChatSummary, Device, Message, Settings};
 
 enum Request {
@@ -42,6 +45,10 @@ enum Request {
     Settings { profile: i32, theme: i32, dynamic_colors: bool, main_enabled: bool, tts_enabled: bool, tts_mix: ojp_core::tts::MixSlots, tts_speed: i32, tts_engine: i32, tts_moss_voice: i32, tts_clarity: i32 },
     /// Play a sample in the current settings.
     Preview,
+    /// Something ojpd announced: a reminder is due, game mode unloaded the model.
+    ServiceEvent { kind: String, text: String },
+    /// The connection to ojpd with this number ended.
+    ServiceGone(u64),
 }
 
 /// Everything the platform-specific `main` provides.
@@ -293,7 +300,7 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
             // While an answer is being written, the new chat first cuts it off (the worker is busy with it); the
             // screen is cleared at once, the worker catches up when it has stopped.
             if weak.upgrade().is_some_and(|ui| ui.global::<Chat>().get_thinking()) {
-                ojp_core::model::request_stop();
+                stop_reply();
                 messages.set_vec(Vec::new());
             }
             send(Request::NewChat);
@@ -340,7 +347,16 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
         move |id, title| send(Request::RenameChat(id.into(), title.into()))
     });
     // Not through the worker: it is the one busy generating, so this only sets the flag it checks.
-    chat.on_stop(ojp_core::model::request_stop);
+    chat.on_stop(stop_reply);
+    chat.on_answer({
+        let weak = ui.as_weak();
+        move |yes| {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Chat>().set_question("".into());
+            }
+            service::answer(yes);
+        }
+    });
     settings.on_pair_host({
         let (weak, send) = (ui.as_weak(), send.clone());
         move || pair_in_background(weak.clone(), send.clone(), None)
@@ -436,6 +452,72 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
     }
     ui.run()?;
     Ok(())
+}
+
+/// Stop the reply being written, whoever writes it.
+fn stop_reply() {
+    ojp_core::model::request_stop();
+    service::stop();
+}
+
+/// Use ojpd from now on, if it is running (and the config doesn't say otherwise).
+fn connect_service(setup: &Setup, ui: &slint::Weak<AppWindow>, tx: &mpsc::Sender<Request>, chat: &StoredChat) -> Option<Service> {
+    if cfg!(target_os = "android") || !setup.config.daemon.app {
+        return None;
+    }
+    let mut service = Service::connect(tx)?;
+    service.set_history(&chat.messages);
+    set_download(ui, false, String::new(), -1.0);
+    drop_setup_messages(ui);
+    set_model_note(ui, "The assistant service (ojpd) is running, so the app uses its model. The choice here is only for when it isn't running.".into(), false);
+    let info = format!("Using the assistant service (ojpd)\nSettings file: {}", setup.config_path.display());
+    let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_info(info.into()));
+    let status = service.status();
+    set_state(ui, false, Some(status.unwrap_or_else(|| "ojpd".into())));
+    Some(service)
+}
+
+/// One reply from ojpd, shown as it is written: the answer, and the grey line's parts.
+fn ask_service(service: &mut Service, ui: &slint::Weak<AppWindow>, text: &str) -> (anyhow::Result<String>, Vec<String>) {
+    use ojp_core::daemon::DaemonMsg;
+    let mut meta = Vec::new();
+    // Text written before a tool is used isn't the answer; the next text starts over.
+    let mut fresh = true;
+    let result = service.ask(text, &mut |msg| match msg {
+        DaemonMsg::Text { text } => {
+            if fresh {
+                set_stage(ui, "Writing the answer".into());
+            }
+            let restart = std::mem::take(&mut fresh);
+            edit_last(ui, move |m| m.text = if restart { text.into() } else { format!("{}{text}", m.text).into() });
+        }
+        DaemonMsg::Notice { text } => {
+            set_stage(ui, text.clone());
+            meta.push(text);
+        }
+        DaemonMsg::Tool { call } => {
+            fresh = true;
+            set_stage(ui, format!("Using {call}"));
+            meta.push(call);
+        }
+        DaemonMsg::ToolResult { ok, .. } => {
+            set_stage(ui, "Thinking about what that says".into());
+            if !ok && let Some(last) = meta.last_mut() {
+                last.push_str(" (didn't work)");
+            }
+        }
+        DaemonMsg::Ask { question } => {
+            set_stage(ui, "Waiting for your yes or no".into());
+            let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Chat>().set_question(question.into()));
+        }
+        _ => {}
+    });
+    let shown = result.as_ref().ok().cloned();
+    let _ = ui.upgrade_in_event_loop(|ui| ui.global::<Chat>().set_question("".into()));
+    if let Some(text) = shown {
+        edit_last(ui, move |m| m.text = text.into());
+    }
+    (result, meta)
 }
 
 /// Markdown for display, with LaTeX math turned into Unicode first.
@@ -567,6 +649,18 @@ fn push_message(ui: &slint::Weak<AppWindow>, text: String, meta: &'static str) {
         let messages = ui.global::<Chat>().get_messages();
         let model = messages.as_any().downcast_ref::<VecModel<Message>>().expect("VecModel");
         model.push(reply(&text, meta));
+    });
+}
+
+/// Like `push_message`, for something that came by itself: a question just sent and the empty reply that
+/// waits for its answer stay last.
+fn push_aside(ui: &slint::Weak<AppWindow>, text: String, meta: &'static str) {
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        let chat = ui.global::<Chat>();
+        let messages = chat.get_messages();
+        let model = messages.as_any().downcast_ref::<VecModel<Message>>().expect("VecModel");
+        let n = model.row_count();
+        model.insert(if chat.get_thinking() && n >= 2 { n - 2 } else { n }, reply(&text, meta));
     });
 }
 
@@ -907,7 +1001,9 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
     let store = ChatStore::new(&setup.data_dir);
     let mut chat = StoredChat::new();
     show_chat(&ui, &store, &chat);
-    let mut engine = load_engine(&setup, &ui);
+    let mut service = connect_service(&setup, &ui, &tx, &chat);
+    let mut service_lost = false;
+    let mut engine = if service.is_some() { None } else { load_engine(&setup, &ui) };
     warm_up(&mut engine, &ui);
     // The device link: one server for the life of the app (engines come and go as models change).
     let caps: std::sync::Arc<ojp_core::link::net::Caps> = Default::default();
@@ -941,7 +1037,40 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
         if let Some(tts) = &tts {
             tts.stop();
         }
+        // ojpd was started, or came back, since the last look.
+        if service.is_none() && matches!(request, Request::Ask(_) | Request::Devices) {
+            service = connect_service(&setup, &ui, &tx, &chat);
+            if service.is_some() {
+                engine = None;
+                if matches!(request, Request::Ask(_)) {
+                    let _ = ui.upgrade_in_event_loop(|ui| {
+                        ui.global::<Chat>().set_busy(true);
+                        ui.global::<Chat>().set_thinking(true);
+                    });
+                }
+            } else if matches!(request, Request::Devices) && std::mem::take(&mut service_lost) && engine.is_none() && download::missing(&setup.config).is_empty() {
+                // It is gone for longer than a restart takes: the app's own models step in.
+                engine = load_engine(&setup, &ui);
+                if let Some(engine) = engine.as_mut() {
+                    engine.set_history(chat.messages.iter().map(|m| (m.from_user, m.text.clone())));
+                }
+            }
+        }
         match request {
+            Request::ServiceEvent { kind, text } => {
+                if kind == "reminder" {
+                    push_aside(&ui, text, "reminder");
+                } else if let Some(status) = service.as_mut().and_then(|s| s.status()) {
+                    set_state(&ui, false, Some(format!("{status} · {text}")));
+                }
+            }
+            Request::ServiceGone(id) => {
+                if service.as_ref().is_some_and(|s| s.id == id) {
+                    service = None;
+                    service_lost = true;
+                    set_state(&ui, false, Some("The assistant service (ojpd) stopped".into()));
+                }
+            }
             Request::Download(index, include_main) => {
                 if !include_main
                     && let Err(e) = storage::save_skip_main(&setup.config_path).and_then(|_| reload_config(&mut setup))
@@ -1060,6 +1189,9 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
             }
             Request::NewChat => {
                 chat = StoredChat::new();
+                if let Some(service) = service.as_mut() {
+                    service.set_history(&[]);
+                }
                 if let Some(engine) = engine.as_mut() {
                     engine.clear();
                 }
@@ -1068,6 +1200,9 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
             Request::OpenChat(id) => match store.load(&id) {
                 Ok(loaded) => {
                     chat = loaded;
+                    if let Some(service) = service.as_mut() {
+                        service.set_history(&chat.messages);
+                    }
                     if let Some(engine) = engine.as_mut() {
                         engine.set_history(chat.messages.iter().map(|m| (m.from_user, m.text.clone())));
                     }
@@ -1104,6 +1239,9 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 let _ = store.set_draft(&id, "");
                 if id == chat.id {
                     chat = StoredChat::new();
+                    if let Some(service) = service.as_mut() {
+                        service.set_history(&[]);
+                    }
                     if let Some(engine) = engine.as_mut() {
                         engine.clear();
                     }
@@ -1155,7 +1293,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                         let _ = reload_config(&mut setup);
                     }
                 }
-                if main_changed {
+                if main_changed && service.is_none() {
                     // Free the old models before loading the new set.
                     drop(engine.take());
                     engine = load_engine(&setup, &ui);
@@ -1179,9 +1317,9 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                     }
                 }
             }
-            Request::Ask(_) if engine.is_none() => {
+            Request::Ask(_) if engine.is_none() && service.is_none() => {
                 edit_last(&ui, |m| {
-                    m.text = "No model is loaded yet. Use the Download button below first.".into();
+                    m.text = "No model is loaded. Start the assistant service (`systemctl --user start ojpd`), or download a model in Settings.".into();
                     m.meta = "".into();
                 });
                 set_state(&ui, false, None);
@@ -1205,39 +1343,46 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 set_state(&ui, false, None);
             }
             Request::Ask(text) => {
-                let engine = engine.as_mut().expect("checked above");
                 let start = Instant::now();
                 let mut meta = Vec::new();
                 ojp_core::model::clear_stop();
                 ojp_core::model::reset_stats();
-                // Reading a long prompt (the first message of a chat, a tool list) can take a while on a phone: say so.
-                ojp_core::model::set_eval_hook(Some(Box::new({
-                    let ui = ui.clone();
-                    move |done, of| set_stage(&ui, format!("Reading the conversation… {}%", done * 100 / of.max(1)))
-                })));
-                let mut wrote = false;
-                // Keep the processor awake while the reply is written, even with the screen off (Android only).
-                let _ = ojp_core::platform::call("busy", "1");
-                let result = engine.ask(&text, &mut |event| match event {
-                    Event::Routed { route, ms } => {
-                        meta.push(format!("{} ({ms} ms)", route.label()));
-                        set_stage(&ui, match route.label() {
-                            "device_control" => "Working with your device (choosing and running tools)".into(),
-                            "coding" => "Writing code".into(),
-                            "reasoning" => "Thinking it through".into(),
-                            _ => "Writing the answer".into(),
-                        });
-                    }
-                    Event::Token(token) => {
-                        if !wrote {
-                            wrote = true;
-                            set_stage(&ui, "Writing the answer".into());
+                let result = if let Some(service) = service.as_mut() {
+                    let (result, parts) = ask_service(service, &ui, &text);
+                    meta = parts;
+                    result
+                } else {
+                    let engine = engine.as_mut().expect("checked above");
+                    // Reading a long prompt (the first message of a chat, a tool list) can take a while on a phone: say so.
+                    ojp_core::model::set_eval_hook(Some(Box::new({
+                        let ui = ui.clone();
+                        move |done, of| set_stage(&ui, format!("Reading the conversation… {}%", done * 100 / of.max(1)))
+                    })));
+                    let mut wrote = false;
+                    // Keep the processor awake while the reply is written, even with the screen off (Android only).
+                    let _ = ojp_core::platform::call("busy", "1");
+                    let result = engine.ask(&text, &mut |event| match event {
+                        Event::Routed { route, ms } => {
+                            meta.push(format!("{} ({ms} ms)", route.label()));
+                            set_stage(&ui, match route.label() {
+                                "device_control" => "Working with your device (choosing and running tools)".into(),
+                                "coding" => "Writing code".into(),
+                                "reasoning" => "Thinking it through".into(),
+                                _ => "Writing the answer".into(),
+                            });
                         }
-                        edit_last(&ui, move |m| m.text = format!("{}{token}", m.text).into())
-                    }
-                    Event::Notice(notice) => meta.push(notice),
-                });
-                ojp_core::model::set_eval_hook(None);
+                        Event::Token(token) => {
+                            if !wrote {
+                                wrote = true;
+                                set_stage(&ui, "Writing the answer".into());
+                            }
+                            edit_last(&ui, move |m| m.text = format!("{}{token}", m.text).into())
+                        }
+                        Event::Notice(notice) => meta.push(notice),
+                    });
+                    ojp_core::model::set_eval_hook(None);
+                    result
+                };
                 let stats = ojp_core::model::stats();
                 let stopped = ojp_core::model::stop_requested();
                 ojp_core::model::clear_stop();
@@ -1280,7 +1425,8 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                     meta_note(&ui, meta);
                 }
                 refresh_list(&ui, &store, &chat);
-                set_state(&ui, false, None);
+                let status = service.as_mut().and_then(|s| s.status());
+                set_state(&ui, false, status);
                 let _ = ojp_core::platform::call("busy", "0");
                 if let Some(reply) = chat.messages.last().filter(|m| !m.from_user && !m.text.is_empty()) {
                     // A notification if the app isn't in front (Android only).

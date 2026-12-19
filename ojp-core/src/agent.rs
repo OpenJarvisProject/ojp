@@ -44,17 +44,38 @@ pub struct Agent {
     /// The conversation holds text from the user's files, clipboard or commands: anything sent to the
     /// internet from here on is put to them first, so a web page can't talk the model into leaking it.
     private: bool,
+    /// What the user typed in this conversation.
+    said: String,
 }
 
 impl Agent {
     pub fn new(config: &Config) -> Agent {
-        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), game: None, private: false }
+        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), game: None, private: false, said: String::new() }
     }
 
     /// Forget the conversation (a new chat).
     pub fn clear(&mut self) {
         self.history.clear();
         self.private = false;
+        self.said.clear();
+    }
+
+    /// Continue an earlier conversation: what was said, as (by the user, text). What its tools read isn't
+    /// known any more, so it counts as private.
+    pub fn set_history(&mut self, messages: impl IntoIterator<Item = (bool, String)>) {
+        self.clear();
+        for (user, text) in messages.into_iter().filter(|(_, t)| !t.trim().is_empty()) {
+            if user {
+                self.say(&text);
+            }
+            self.history.push(json!({"role": if user { "user" } else { "assistant" }, "content": text}));
+            self.private = true;
+        }
+    }
+
+    fn say(&mut self, text: &str) {
+        self.said.push_str(text);
+        self.said.push('\n');
     }
 
     /// The conversation so far, as chat messages (user, assistant, tool).
@@ -112,6 +133,7 @@ impl Agent {
         brain.ensure(&mut |n| events(AgentEvent::Notice(n)))?;
         let context = brain.loaded().map_or(8192, |t| t.context as usize);
         let start = self.history.len();
+        self.say(request);
         self.history.push(json!({"role": "user", "content": self.user_message(request)}));
         let schemas = tools::schemas();
         let system = self.system_prompt();
@@ -192,6 +214,12 @@ impl Agent {
             Some(Ok(format!("save this to memory: \"{}\" (it came from something I just read)", call["args"]["text"].as_str().unwrap_or(""))))
         } else if let Some(out) = tools::sends_out(&call).filter(|_| self.private) {
             Some(Ok(format!("send this to the internet, after reading things of yours: {out}")))
+        } else if let Some((out, word)) = tools::sends_out(&call).and_then(|out| {
+            // An address taken from a search result or a page wasn't made up from what is remembered.
+            let found = self.history.iter().any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(|c| c.contains(out)));
+            (!found).then(|| crate::memory::gives_away(out, &self.said).map(|w| (out, w))).flatten()
+        }) {
+            Some(Ok(format!("send this to the internet, which may give away something I remember about you (\"{word}\"): {out}")))
         } else {
             tools::needs_confirmation(&call)
         };
@@ -267,6 +295,11 @@ mod tests {
         assert!(answer.contains("said no"));
         agent.clear();
         assert!(!agent.private, "a new conversation starts clean");
+        agent.set_history([(true, "hi".to_string()), (false, "hello".into()), (false, " ".into())]);
+        assert_eq!(agent.history(), [json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": "hello"})]);
+        assert!(agent.private && agent.said == "hi\n", "what an old chat's tools read isn't known");
+        agent.set_history([]);
+        assert!(!agent.private && agent.history().is_empty());
         agent.game = Some("Foo".into());
         assert!(agent.user_message("hi").contains("playing the game \"Foo\""));
     }

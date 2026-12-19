@@ -91,6 +91,18 @@ results and gives the model the useful parts of the best two. If you run your ow
 [SearXNG](https://docs.searxng.org) with `json` in its `search.formats`, set
 `[tools] search_url = "http://host:port"` and it is used instead.
 
+What it remembers, your notes, todo list and chats stay on this computer, in `~/.local/share/ojp`, which
+only your account can open. If a web search would contain a word it only knows from its memory of you, it
+asks first. Tool calls aren't written to the log unless `OJP_LOG_CALLS` is set.
+
+## The desktop app
+
+While ojpd runs, the app (`openjarvis`) uses it instead of loading its own small models, and shares its
+memory, todo list and tools. It switches over when ojpd starts, and back to its own models (if they are
+downloaded) when ojpd stops. Questions appear above the text box with Yes and No. Other devices paired
+with the app itself aren't served meanwhile; pair them with `ojpd --pair`. To keep them apart, set
+`[daemon] app = false`.
+
 ## Running it
 
 ```bash

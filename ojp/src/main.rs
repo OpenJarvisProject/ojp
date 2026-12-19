@@ -7,6 +7,7 @@ mod glue;
 
 fn main() -> anyhow::Result<()> {
     let (config_path, data_dir) = ojp_core::config::desktop_paths();
+    ojp_core::config::protect_data_dir();
     let (config, warning) = ojp_core::Config::load_or_default(&config_path, &data_dir);
     let hint = format!(
         "To get started, put a GGUF model at {}/models/main.gguf (and optionally a small one at \

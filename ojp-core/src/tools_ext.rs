@@ -593,12 +593,34 @@ fn excerpt(text: &str, words: &[String], max: usize) -> String {
             headings.push_str(&format!("{}{}", if headings.is_empty() { "" } else { " | " }, shortened(h, 90)));
         }
     }
-    // Paragraphs, best first (the sort is stable, so the page's own order decides between equals)...
-    let mut paragraphs: Vec<(usize, &str)> = lines.iter().enumerate().filter(|(_, l)| l.len() >= 80 && !l.starts_with("# ")).map(|(i, l)| (i, *l)).collect();
-    paragraphs.sort_by_key(|(_, l)| std::cmp::Reverse(count_words(l, words)));
+    // Paragraphs, and runs of short lines (tables, lists) under a heading that fits. Best first; the sort
+    // is stable, so the page's own order decides between equals...
+    let mut paragraphs: Vec<(usize, usize, String)> = Vec::new();
+    let (mut under, mut run): (usize, Vec<&str>) = (0, Vec::new());
+    let mut run_at = 0;
+    for (i, line) in lines.iter().copied().chain(["# "]).enumerate() {
+        let heading = line.strip_prefix("# ");
+        if heading.is_some() || line.len() >= 80 {
+            if run.len() >= 3 && under > 0 {
+                paragraphs.push((run_at, under + 1, run.join("; ")));
+            }
+            run.clear();
+        }
+        match heading {
+            Some(h) => under = count_words(h, words),
+            None if line.len() >= 80 => paragraphs.push((i, count_words(line, words), line.to_string())),
+            None => {
+                if run.is_empty() {
+                    run_at = i;
+                }
+                run.push(line.trim_end_matches([' ', '|']));
+            }
+        }
+    }
+    paragraphs.sort_by_key(|p| std::cmp::Reverse(p.1));
     let mut left = max.saturating_sub(headings.len());
     let mut chosen: Vec<(usize, String)> = Vec::new();
-    for (i, line) in paragraphs {
+    for (i, _, line) in paragraphs {
         if left < 80 {
             break;
         }
@@ -606,7 +628,7 @@ fn excerpt(text: &str, words: &[String], max: usize) -> String {
         if chosen.iter().any(|(_, c)| c.starts_with(&start)) {
             continue;
         }
-        let part = shortened(line, left.min(400));
+        let part = shortened(&line, left.min(500));
         left = left.saturating_sub(part.len());
         chosen.push((i, part));
     }
@@ -629,6 +651,7 @@ pub fn html_to_text(html: &str) -> String {
     // ASCII only: the positions have to stay the same as in `html`.
     let lower = html.to_ascii_lowercase();
     let (mut i, bytes) = (0, html.as_bytes());
+    let mut pre = false;
     while i < bytes.len() {
         if bytes[i] == b'<' {
             // Skip whole script/style blocks.
@@ -643,16 +666,23 @@ pub fn html_to_text(html: &str) -> String {
             }
             let end = html[i..].find('>').map_or(bytes.len(), |e| i + e + 1);
             let name = lower[i..end.min(lower.len())].trim_start_matches(['<', '/']).split([' ', '>', '/']).next().unwrap_or("");
-            if matches!(name, "p" | "br" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "section" | "article") {
+            if matches!(name, "p" | "br" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "section" | "article" | "table" | "ul" | "ol" | "dl" | "dt" | "dd" | "blockquote" | "option") {
                 out.push('\n');
                 if matches!(name, "h1" | "h2" | "h3") && bytes.get(i + 1) != Some(&b'/') {
                     out.push_str("# ");
                 }
             }
+            match name {
+                "pre" => pre = bytes.get(i + 1) != Some(&b'/'),
+                // The cells of a table row stay on one line.
+                "td" | "th" if bytes.get(i + 1) == Some(&b'/') => out.push_str(" | "),
+                _ => {}
+            }
             i = end;
         } else {
             let next = html[i..].find('<').map_or(bytes.len(), |n| i + n);
-            out.push_str(&html[i..next]);
+            // A line break in the source is only a space on the page, except in preformatted text.
+            if pre { out.push_str(&html[i..next]) } else { out.push_str(&html[i..next].replace(['\n', '\r'], " ")) }
             i = next;
         }
     }
@@ -697,12 +727,21 @@ mod tests {
         assert!(e.len() < 400);
     }
 
+    #[test]
+    fn a_table_under_a_fitting_heading_is_kept() {
+        let filler = "Some other text about the game that is long enough to count as a paragraph of its own, and then some.";
+        let html = format!("<h1>Combat Master</h1><p>{filler}</p><h2>System requirements</h2><table><tr><th>\nMinimum</th></tr><tr><td>Processor\n(CPU)</td><td>Intel Core 2 Duo</td></tr><tr><td>Memory</td><td>4 GB</td></tr></table><h2>Menu</h2><ul><li>One</li><li>Two</li><li>Three</li></ul>");
+        let e = excerpt(&html_to_text(&html), &key_words("combat master system requirements"), 900);
+        assert!(e.contains("Processor (CPU) | Intel Core 2 Duo; Memory | 4 GB"), "{e}");
+        assert!(!e.contains("Three"), "{e}");
+    }
+
     /// Uses the network and one of the month's free searches: `cargo test -- --ignored live_search`.
     #[test]
     #[ignore]
     fn live_search() {
         set_policy(Policy { internet: true });
-        let answer = web_search("slint rust gui").unwrap();
+        let answer = web_search("combat master system requirements").unwrap();
         println!("{answer}\n---\n{}\n---\n{}", web_search("budget mechanical keyboards").unwrap(), web_search("zqxv blorptang nonsense").unwrap());
         assert!(answer.contains("Mwmbl, a small") && answer.contains("http"));
     }

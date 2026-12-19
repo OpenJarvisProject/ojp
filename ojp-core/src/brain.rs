@@ -278,6 +278,31 @@ impl Brain {
     /// Ask the model for the next message of `messages`, offering `tools`. Text is streamed to `on_text`
     /// as it arrives. Setting `stop` ends the reply early (what arrived so far is returned).
     pub fn chat(&mut self, messages: &[Value], tools: &[Value], stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+        let mut wrote = false;
+        let first = self.chat_once(messages, tools, stop, &mut |t| {
+            wrote = true;
+            on_text(t);
+        });
+        let Err(e) = first else { return first };
+        if self.config.url.is_some() || !lost_the_card(&e) {
+            return Err(e);
+        }
+        // The graphics driver reset (another program can cause it). The server doesn't get over that by
+        // itself, so it is started again, on whatever fits by now.
+        eprintln!("ojpd: the model server lost the graphics card; starting it again");
+        self.unload();
+        if wrote || stop.load(Ordering::Relaxed) {
+            return Err(e);
+        }
+        self.ensure(&mut |_| {})?;
+        let second = self.chat_once(messages, tools, stop, on_text);
+        if second.as_ref().is_err_and(lost_the_card) {
+            self.unload();
+        }
+        second
+    }
+
+    fn chat_once(&mut self, messages: &[Value], tools: &[Value], stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
         self.last_used = Instant::now();
         let mut body = json!({
             "messages": messages,
@@ -310,6 +335,12 @@ impl Brain {
         self.last_used = Instant::now();
         Ok(reply)
     }
+}
+
+/// Errors after which llama-server answers nothing but errors.
+fn lost_the_card(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    ["DeviceLost", "decode() failed", "Invalid input batch"].iter().any(|t| text.contains(t))
 }
 
 impl Drop for Brain {

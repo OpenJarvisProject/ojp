@@ -55,6 +55,11 @@ fn main() {
     shot(&window, "chat-download-storage", &dir, 412, 900);
     chat.set_download_needed(false);
 
+    chat.set_status("ojpd · 8B loaded".into());
+    chat.set_question("I'd like to write 240 characters to ~/Documents/shopping.txt (create a new file). Shall I go ahead?".into());
+    shot(&window, "chat-question", &dir, 412, 900);
+    chat.set_question("".into());
+
     let settings = ui.global::<Settings>();
     settings.set_shizuku_supported(true);
     settings.set_shizuku_text("Shizuku isn't running (optional). Install it and start it to let the assistant change Wi-Fi, Bluetooth, brightness and run commands.".into());

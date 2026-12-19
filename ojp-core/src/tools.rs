@@ -625,7 +625,7 @@ pub fn reads_untrusted(call: &Value) -> bool {
 
 /// Does this call bring the user's private content (files, clipboard, command output) into the conversation?
 pub fn reads_private(call: &Value) -> bool {
-    matches!(call["tool"].as_str(), Some("read_file" | "search_text" | "clipboard" | "run_command" | "adb_shell"))
+    matches!(call["tool"].as_str(), Some("read_file" | "search_text" | "clipboard" | "run_command" | "adb_shell" | "recall" | "memories_list" | "notes_list"))
 }
 
 /// What a call would send out to the internet, if it does.
@@ -728,7 +728,10 @@ pub fn run_typed(calls: &[Value]) -> Run {
 }
 
 fn run_trusted(call: &Value) -> Result<Outcome> {
-    eprintln!("[tool call: {call}]");
+    // Off by default: calls carry what the user talks about, and ojpd's output is kept in the system log.
+    if std::env::var_os("OJP_LOG_CALLS").is_some() {
+        eprintln!("[tool call: {call}]");
+    }
     let name = call["tool"].as_str().context("no tool name")?;
     let tool = find(call).with_context(|| format!("unknown tool {name:?}"))?;
     let text = match (tool.run)(&call["args"]) {

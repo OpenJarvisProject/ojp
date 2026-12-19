@@ -151,6 +151,8 @@ keyboard_on_return = false
 # threads = 4
 
 [daemon]
+# The desktop app uses the assistant daemon (ojpd) when it is running, instead of loading its own small models.
+app = true
 # Let your other devices use this assistant daemon (ojpd) over the network. Only devices paired with
 # `ojpd --pair` get in (encrypted, each device proves its key); then `ojpc --to <name>` on them.
 remote = false
@@ -196,13 +198,14 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Daemon {
+    pub app: bool,
     pub remote: bool,
     pub port: u16,
 }
 
 impl Default for Daemon {
     fn default() -> Self {
-        Daemon { remote: false, port: 47610 }
+        Daemon { app: true, remote: false, port: 47610 }
     }
 }
 
@@ -508,6 +511,18 @@ impl Default for Models {
             threads: 0,
             chat_template: "chatml".into(),
             profile: "classic".into(),
+        }
+    }
+}
+
+/// Keep other accounts on this computer out of the folder with the chats, notes and memories.
+pub fn protect_data_dir() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = desktop_paths().1;
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
     }
 }

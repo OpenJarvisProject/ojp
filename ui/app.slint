@@ -61,6 +61,9 @@ export global Chat {
     in-out property <string> status;
     callback send(string);
     callback clear();
+    // "Shall I go ahead?": shown with Yes and No while not empty.
+    in-out property <string> question;
+    callback answer(bool);
     // Messages typed while the assistant is busy wait here and are sent one after another.
     in-out property <[string]> queued;
     callback send-queued();
@@ -633,6 +636,27 @@ component ChatPage inherits Rectangle {
             }
         }
 
+        if Chat.question != "": VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            vertical-stretch: 0;
+            Text {
+                text: Chat.question;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                AppButton {
+                    text: "Yes";
+                    clicked => { Chat.answer(true); }
+                }
+                AppButton {
+                    text: "No";
+                    clicked => { Chat.answer(false); }
+                }
+            }
+        }
         if Chat.queued.length > 0: VerticalLayout {
             padding-left: 16px;
             padding-right: 16px;

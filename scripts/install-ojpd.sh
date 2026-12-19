@@ -41,6 +41,13 @@ install -Dm755 "$bin/ojpd" "$HOME/.local/bin/ojpd.new"
 install -Dm755 "$bin/ojpc" "$HOME/.local/bin/ojpc.new"
 mv -f "$HOME/.local/bin/ojpd.new" "$HOME/.local/bin/ojpd"
 mv -f "$HOME/.local/bin/ojpc.new" "$HOME/.local/bin/ojpc"
+# The desktop app too, when it was put beside them (it uses ojpd while that runs).
+if [[ -x $bin/openjarvis && -f $bin/openjarvis.svg ]]; then
+    install -Dm755 "$bin/openjarvis" "$HOME/.local/bin/openjarvis.new"
+    mv -f "$HOME/.local/bin/openjarvis.new" "$HOME/.local/bin/openjarvis"
+    install -Dm644 "$bin/openjarvis.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/openjarvis.svg"
+    printf '[Desktop Entry]\nType=Application\nName=OpenJarvis\nComment=Local AI assistant\nExec=%s/.local/bin/openjarvis\nIcon=openjarvis\nTerminal=false\nCategories=Utility;\n' "$HOME" | install -Dm644 /dev/stdin "$HOME/.local/share/applications/openjarvis.desktop"
+fi
 
 if [[ -n $models ]]; then
     mkdir -p "$data/models"

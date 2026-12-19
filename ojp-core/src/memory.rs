@@ -245,6 +245,19 @@ fn terms(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// A word in `out` (something about to be sent to the internet) that is known from the user's memories or
+/// todo list and not from what they `said` in this conversation: the model may be passing on something private.
+pub fn gives_away(out: &str, said: &str) -> Option<String> {
+    let known: Vec<String> = list().into_iter().map(|m| m.text).chain(crate::todo::context()).collect();
+    from_known(&known, out, said)
+}
+
+fn from_known(known: &[String], out: &str, said: &str) -> Option<String> {
+    let said: HashSet<String> = terms(said).into_iter().collect();
+    let known: HashSet<String> = known.iter().flat_map(|t| terms(t)).collect();
+    terms(out).into_iter().find(|w| w.len() >= 3 && known.contains(w) && !said.contains(w))
+}
+
 /// A memory cleaned for saving: one line, not too long.
 pub fn clean(text: &str) -> Result<String> {
     let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -483,6 +496,15 @@ pub fn merge(remote: SyncState) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remembered_word_the_user_did_not_say_is_noticed() {
+        let known = ["I'm allergic to penicillin".to_string(), "My dog is called Rex".to_string()];
+        assert_eq!(from_known(&known, "cold medicine without penicillin", "search for cold medicine").as_deref(), Some("penicillin"));
+        assert_eq!(from_known(&known, "cold medicine", "search for cold medicine"), None);
+        assert_eq!(from_known(&known, "dog food", "look up dog food"), None, "the user said it");
+        assert_eq!(from_known(&known, "https://x.org/?q=Rex", "look that up").as_deref(), Some("rex"));
+    }
     use std::time::Instant;
 
     static ENV: Mutex<()> = Mutex::new(());

@@ -31,10 +31,19 @@ pub enum ClientMsg {
     Stop,
     /// Start a new conversation.
     New,
+    /// Continue an earlier conversation that the client kept (empty: a new one).
+    History { messages: Vec<Said> },
     /// What is loaded and how much graphics memory is free.
     Status,
     /// Free the graphics card now.
     Unload,
+}
+
+/// One message of an earlier conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Said {
+    pub user: bool,
+    pub text: String,
 }
 
 /// What the daemon sends.
@@ -122,6 +131,7 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
     crate::tools_ext::set_search_url(config.tools.search_url.as_deref());
     let clients = Clients::default();
     if reminders {
+        crate::config::protect_data_dir();
         let clients = clients.clone();
         crate::reminders::set_listener(move |text| {
             clients.broadcast(&DaemonMsg::Event { kind: "reminder".into(), text: text.to_string() });
@@ -324,6 +334,10 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
                 agent.clear();
                 send(&out, &DaemonMsg::Done { text: String::new() })?;
             }
+            ClientMsg::History { messages } => {
+                agent.set_history(messages.into_iter().map(|m| (m.user, m.text)));
+                send(&out, &DaemonMsg::Done { text: String::new() })?;
+            }
             ClientMsg::Status => {
                 let described = match brain.try_lock() {
                     Ok(b) => b.describe(),
@@ -437,10 +451,7 @@ impl Connection {
     }
 
     pub fn send(&mut self, msg: &ClientMsg) -> Result<()> {
-        let mut line = serde_json::to_string(msg)?;
-        line.push('\n');
-        self.writer.write_all(line.as_bytes())?;
-        Ok(())
+        write_msg(&mut self.writer, msg)
     }
 
     /// The next message from the daemon (None when it closed the connection).
@@ -459,6 +470,14 @@ impl Connection {
     pub fn sender(&self) -> Result<UnixStream> {
         Ok(self.writer.try_clone()?)
     }
+}
+
+/// Send a message on a connection's other handle (see [`Connection::sender`]).
+pub fn write_msg(out: &mut UnixStream, msg: &ClientMsg) -> Result<()> {
+    let mut line = serde_json::to_string(msg)?;
+    line.push('\n');
+    out.write_all(line.as_bytes())?;
+    Ok(())
 }
 
 /// The receiving half of a [`Connection`].
