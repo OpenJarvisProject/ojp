@@ -4,6 +4,7 @@
 #
 #   scripts/build-android.sh                     # -> ojp.apk
 #   OJP_APP_LABEL=Zelia scripts/build-android.sh # launcher label
+#   OJP_APP_ID=org.openjarvisproject.ojp.test scripts/... # installs beside the normal app
 #   OJP_ABIS="arm64-v8a x86_64" scripts/...       # + x86_64 for the emulator
 #
 # Needs: Android SDK (platform 35, build-tools 35), NDK, JDK 17+,
@@ -46,7 +47,10 @@ java -cp "$ANDROID_D8_JAR" com.android.tools.r8.D8 --release --min-api 26 --lib 
     --output "$OUT/dex" $(find "$OUT/classes" -name '*.class') "$SRC"/libs/*.jar
 
 "$BT/aapt2" compile --dir "$OUT/res" -o "$OUT/res.zip"
-"$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$ANDROID_JAR" --manifest "$SRC/AndroidManifest.xml" \
+# Another application id: the classes keep their names, only what Android knows the app by changes.
+APP_ID=${OJP_APP_ID:-org.openjarvisproject.ojp}
+sed "s|android:authorities=\"org.openjarvisproject.ojp\.|android:authorities=\"$APP_ID.|" "$SRC/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
+"$BT/aapt2" link --rename-manifest-package "$APP_ID" -o "$OUT/unsigned.apk" -I "$ANDROID_JAR" --manifest "$OUT/AndroidManifest.xml" \
     --min-sdk-version 26 --target-sdk-version 35 --version-code "$VERSION_CODE" --version-name "$VERSION" "$OUT/res.zip"
 
 cp -r "$OUT-jni" "$OUT/lib"

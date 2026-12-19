@@ -1,7 +1,7 @@
 # ojpd: the assistant daemon
 
 `ojpd` runs the assistant in the background; clients only send what you say and show what comes
-back. `ojpc` is the terminal client. The desktop and phone apps can become clients later (the
+back. `ojpc` is the terminal client; the desktop and phone apps are clients too (the
 protocol below is meant as the first version of OJP-2, the client-daemon API).
 
 Unlike the app's built-in engine (a small router, then at most a few grammar-forced tool calls),
@@ -184,6 +184,8 @@ Client to daemon:
 |---|---|---|
 | `say` | `text` | something the user said |
 | `approve` | `yes` | the answer to the last `ask` |
+| `tools` | `tools` | tools on the client's own device (OpenAI function schemas, names starting with `phone_`) that may be used in this conversation |
+| `result` | `id`, `text`, `ok` | what the `call` with this number gave |
 | `stop` | | stop the current reply now |
 | `new` | | start a new conversation (answered with `done`) |
 | `status` | | answered with `status` |
@@ -199,6 +201,7 @@ Daemon to client:
 | `tool` | `call` | a tool is running, e.g. `set_timer(minutes=5)` |
 | `tool_result` | `text`, `ok` | what it returned (shortened) |
 | `ask` | `question` | wants a yes or no: answer with `approve` |
+| `call` | `id`, `tool`, `args` | run this tool of yours: answer with `result` within 2 minutes |
 | `done` | `text` | the request is finished; `text` is the whole answer |
 | `error` | `text` | the request failed |
 | `status` | `brain`, `free_vram_mb`, `game` | `game` is the running game's name, if any |
