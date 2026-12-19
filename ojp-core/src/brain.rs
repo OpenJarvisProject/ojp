@@ -46,13 +46,30 @@ pub fn free_vram_mb() -> Option<u64> {
     total
 }
 
-/// The tier to load: the first whose memory need fits in `free` (None = unknown: only tiers that need
-/// no graphics memory fit), else the last one.
-pub fn pick_tier(tiers: &[BrainTier], free: Option<u64>) -> Option<usize> {
+/// Available system memory in MB.
+fn free_ram_mb() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+}
+
+/// What a model can have right now. Memory in MB, None when it can't be measured.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Room {
+    pub vram: Option<u64>,
+    pub ram: Option<u64>,
+    pub gaming: bool,
+}
+
+/// The tier to load: the first that there is room for, else the last one. When graphics memory can't be
+/// measured only tiers that need none fit.
+pub fn pick_tier(tiers: &[BrainTier], room: Room) -> Option<usize> {
     if tiers.is_empty() {
         return None;
     }
-    let fits = |t: &BrainTier| t.min_free_vram_mb == 0 || free.is_some_and(|f| f >= t.min_free_vram_mb);
+    let fits = |t: &BrainTier| {
+        (t.min_free_vram_mb == 0 || room.vram.is_some_and(|f| f >= t.min_free_vram_mb)) && room.ram.is_none_or(|f| f >= t.min_free_ram_mb) && (t.while_gaming || !room.gaming)
+    };
     Some(tiers.iter().position(fits).unwrap_or(tiers.len() - 1))
 }
 
@@ -96,6 +113,8 @@ pub struct Brain {
     config: BrainConfig,
     running: Option<Running>,
     last_used: Instant,
+    /// A game is running (as of the last [`Brain::game_check`]).
+    gaming: bool,
     http: ureq::Agent,
 }
 
@@ -108,7 +127,7 @@ impl Brain {
             .http_status_as_error(false)
             .build()
             .into();
-        Brain { config, running: None, last_used: Instant::now(), http }
+        Brain { config, running: None, last_used: Instant::now(), gaming: false, http }
     }
 
     /// Whether there is anything to run (a server URL or at least one tier).
@@ -158,15 +177,25 @@ impl Brain {
         }
         if let Some(r) = &mut self.running {
             match r.child.try_wait() {
-                Ok(None) => return Ok(()),
+                Ok(None) => {
+                    // On the processor because the card was busy: go back to the card once it isn't.
+                    let (now, best) = (r.tier, pick_tier(&self.config.tiers, self.room()));
+                    let better = best.filter(|b| *b < now && self.config.tiers[now].gpu_layers == 0 && self.config.tiers[*b].gpu_layers != 0);
+                    if better.is_none() {
+                        return Ok(());
+                    }
+                    notice("the graphics card is free again".into());
+                    self.unload();
+                }
                 _ => {
                     notice("the model server had stopped; starting it again".into());
                     self.running = None;
                 }
             }
         }
-        let free = free_vram_mb();
-        let Some(index) = pick_tier(&self.config.tiers, free) else {
+        let room = self.room();
+        let free = room.vram;
+        let Some(index) = pick_tier(&self.config.tiers, room) else {
             bail!("no brain is configured: add [brain] tiers (or a url) to config.toml");
         };
         let tier = self.config.tiers[index].clone();
@@ -204,6 +233,10 @@ impl Brain {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
+    }
+
+    fn room(&self) -> Room {
+        Room { vram: free_vram_mb(), ram: free_ram_mb(), gaming: self.gaming }
     }
 
     fn spawn(&self, tier: &BrainTier) -> Result<Child> {
@@ -265,11 +298,20 @@ impl Brain {
     /// started. Frees the graphics card when a game starts, and when a game is short of graphics memory
     /// with the model loaded beside it. Returns what it did, for the user to hear.
     pub fn game_check(&mut self, game: Option<&str>, just_started: bool) -> Option<String> {
-        if !self.config.game_mode || self.config.url.is_some() || !self.on_gpu() {
+        if !self.config.game_mode || self.config.url.is_some() {
             return None;
         }
+        self.gaming = game.is_some();
         let game = game?;
-        let name = self.loaded().map(|t| t.name.clone()).unwrap_or_default();
+        let tier = self.loaded()?;
+        let name = tier.name.clone();
+        if !tier.while_gaming {
+            self.unload();
+            return Some(format!("{game} started: unloaded the {name} model, which isn't used beside games"));
+        }
+        if !self.on_gpu() {
+            return None;
+        }
         if just_started {
             self.unload();
             return Some(format!("{game} started: unloaded the {name} model to free the graphics card (the next request loads one that fits beside it)"));
@@ -386,7 +428,7 @@ impl Brain {
         if self.config.url.is_some() {
             return true;
         }
-        let tier = self.loaded().or_else(|| pick_tier(&self.config.tiers, free_vram_mb()).map(|i| &self.config.tiers[i]));
+        let tier = self.loaded().or_else(|| pick_tier(&self.config.tiers, self.room()).map(|i| &self.config.tiers[i]));
         tier.is_some_and(|t| t.gpu_layers != 0)
     }
 
@@ -604,14 +646,23 @@ mod tests {
     #[test]
     fn picks_the_biggest_tier_that_fits() {
         let tiers = [tier("8B", 5200), tier("4B", 3300), tier("CPU", 0)];
-        assert_eq!(pick_tier(&tiers, Some(6000)), Some(0));
-        assert_eq!(pick_tier(&tiers, Some(4000)), Some(1));
-        assert_eq!(pick_tier(&tiers, Some(500)), Some(2));
+        let vram = |mb: u64| Room { vram: Some(mb), ..Default::default() };
+        assert_eq!(pick_tier(&tiers, vram(6000)), Some(0));
+        assert_eq!(pick_tier(&tiers, vram(4000)), Some(1));
+        assert_eq!(pick_tier(&tiers, vram(500)), Some(2));
         // No card it can measure: only a tier that needs no graphics memory.
-        assert_eq!(pick_tier(&tiers, None), Some(2));
+        assert_eq!(pick_tier(&tiers, Room::default()), Some(2));
         // Nothing fits and there is no CPU tier: the last (smallest) one is tried anyway.
-        assert_eq!(pick_tier(&tiers[..2], Some(100)), Some(1));
-        assert_eq!(pick_tier(&[], Some(9999)), None);
+        assert_eq!(pick_tier(&tiers[..2], vram(100)), Some(1));
+        assert_eq!(pick_tier(&[], vram(9999)), None);
+
+        // A bigger model on the processor: only with the memory for it, and not beside a game.
+        let on_cpu = BrainTier { min_free_ram_mb: 5000, while_gaming: false, gpu_layers: 0, ..tier("4B on the processor", 0) };
+        let tiers = [tier("8B", 5200), on_cpu, tier("CPU", 0)];
+        let room = Room { vram: Some(100), ram: Some(8000), gaming: false };
+        assert_eq!(pick_tier(&tiers, room), Some(1));
+        assert_eq!(pick_tier(&tiers, Room { ram: Some(3000), ..room }), Some(2));
+        assert_eq!(pick_tier(&tiers, Room { gaming: true, ..room }), Some(2));
     }
 
     #[test]

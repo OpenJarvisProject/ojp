@@ -145,6 +145,13 @@ keyboard_on_return = false
 # context = 8192
 #
 # [[brain.tiers]]
+# name = "4B on the processor"
+# model = "models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+# gpu_layers = 0
+# min_free_ram_mb = 5000     # available system memory needed
+# while_gaming = false       # leave the processor to a running game
+#
+# [[brain.tiers]]
 # name = "CPU"
 # model = "models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 # gpu_layers = 0
@@ -253,6 +260,10 @@ pub struct BrainTier {
     pub model: PathBuf,
     /// Free graphics memory (MB) needed to load it; 0 = always fits (a CPU tier).
     pub min_free_vram_mb: u64,
+    /// Available system memory (MB) needed to load it.
+    pub min_free_ram_mb: u64,
+    /// Whether it may be used while a game runs.
+    pub while_gaming: bool,
     pub gpu_layers: i32,
     pub context: u32,
     /// CPU threads (0 = llama-server's default).
@@ -265,7 +276,7 @@ pub struct BrainTier {
 
 impl Default for BrainTier {
     fn default() -> Self {
-        BrainTier { name: String::new(), model: PathBuf::new(), min_free_vram_mb: 0, gpu_layers: 99, context: 8192, threads: 0, thinking: false, extra_args: Vec::new() }
+        BrainTier { name: String::new(), model: PathBuf::new(), min_free_vram_mb: 0, min_free_ram_mb: 0, while_gaming: true, gpu_layers: 99, context: 8192, threads: 0, thinking: false, extra_args: Vec::new() }
     }
 }
 

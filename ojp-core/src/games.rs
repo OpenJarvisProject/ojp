@@ -2,11 +2,11 @@
 //!
 //! Looks at every process's command line (readable for other users' processes too, so this works when
 //! the daemon runs as its own user): Steam starts every game through `reaper SteamLaunch AppId=...`, and
-//! `[brain] game_processes` adds names for games started some other way (Heroic, Lutris, itch, native).
+//! `[brain] game_processes` adds names (in the program's path) for games started some other way (Heroic, Lutris, itch, native).
 use std::path::Path;
 
-/// The name of a running game, if any. `extra` are process names (or parts of a command line) that count
-/// as games too.
+/// The name of a running game, if any. `extra` are parts of a program's path (or of what Java, Wine
+/// and the like were told to run) that count as games too.
 pub fn running(extra: &[String]) -> Option<String> {
     running_in(Path::new("/proc"), extra)
 }
@@ -39,8 +39,11 @@ fn game_from_args(args: &[String], extra: &[String]) -> Option<String> {
         }
         return Some(steam_name(args, app).unwrap_or_else(|| format!("Steam game {app}")));
     }
-    let line = args.join(" ");
-    extra.iter().filter(|e| !e.trim().is_empty()).find(|e| program == e.as_str() || line.contains(e.as_str())).map(|e| e.to_string())
+    // The program itself. What it was given only counts for programs that run others: an editor with
+    // "Minecraft notes.txt" open is not a game.
+    let runs_others = ["java", "wine", "python", "mono", "dotnet", "proton", "gamescope", "umu-run", "flatpak", "bwrap"].iter().any(|p| program.starts_with(p));
+    let line = if runs_others { args.join(" ") } else { first.clone() };
+    extra.iter().filter(|e| !e.trim().is_empty()).find(|e| line.contains(e.as_str())).map(|e| e.to_string())
 }
 
 /// A Steam game's name: from Steam's own record of it, else from its folder (steamapps/common/<Name>/...).
@@ -87,6 +90,10 @@ mod tests {
         let extra = vec!["Minecraft".to_string(), "".to_string()];
         assert_eq!(game_from_args(&args("/usr/bin/java|-jar|/opt/Minecraft/launcher.jar"), &extra), Some("Minecraft".into()));
         assert_eq!(game_from_args(&args("/usr/bin/bash"), &extra), None);
+        assert_eq!(game_from_args(&args("Z:\\games\\Minecraft\\game.exe"), &extra), Some("Minecraft".into()));
+        // Only mentioning one isn't playing it.
+        assert_eq!(game_from_args(&args("/usr/bin/kate|/home/u/Minecraft notes.txt"), &extra), None);
+        assert_eq!(game_from_args(&args("bash|-c|grep Minecraft config.toml"), &extra), None);
     }
 
     #[test]

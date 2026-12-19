@@ -39,13 +39,25 @@ model = "/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 min_free_vram_mb = 3300
 context = 8192
 
-[[brain.tiers]]                      # the card is busy: small model on the processor
+[[brain.tiers]]                      # the card is busy with something else than a game
+name = "4B on the processor"
+model = "/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+gpu_layers = 0
+min_free_ram_mb = 5000               # available system memory needed
+while_gaming = false                 # leave the processor to a running game
+context = 8192
+threads = 6
+
+[[brain.tiers]]                      # last resort: small model on the processor
 name = "CPU"
 model = "/models/small.gguf"
 gpu_layers = 0
 context = 8192
 threads = 4
 ```
+
+A model on the processor makes way for one on the card as soon as that has room again. On a Ryzen 5 4500
+the 4B writes 6 tokens/s there: 4 to 9 s per step, longer for web pages.
 
 Models need a chat template with tool calls (llama-server runs with `--jinja`); Qwen3 and
 Qwen3-Instruct-2507 work well. Tiers from one model family share the tool-call format and behave
@@ -59,9 +71,8 @@ an 8-bit KV cache (ojpd adds these for GPU tiers):
 | Qwen3-8B IQ4_XS | 31 tok/s (16 at 4K context) | 9/9 | 3-16 s |
 | Qwen3-4B-Instruct-2507 Q4_K_M | 51 tok/s (42 at 4K) | 9/9 | 3-10 s |
 
-The first request after loading reads the system prompt and tool list (about 2,500 tokens; a few
-seconds on a GPU, minutes on an old CPU). After that the server keeps it cached and replies take a
-few seconds.
+The very first request reads the system prompt and tool list; later loads restore that from disk (see
+"Starting quickly").
 
 ## Installing it
 

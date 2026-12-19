@@ -150,6 +150,7 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
     eprintln!("ojpd: listening on {} ({})", path.display(), brain.lock().unwrap().describe());
     // A game may already be running.
     let game = Arc::new(Mutex::new(crate::games::running(&config.brain.game_processes)));
+    brain.lock().unwrap_or_else(|e| e.into_inner()).game_check(game.lock().unwrap_or_else(|e| e.into_inner()).as_deref(), false);
     {
         let (brain, clients, game, extra) = (brain.clone(), clients.clone(), game.clone(), config.brain.game_processes.clone());
         std::thread::spawn(move || watch(&brain, &clients, &game, &extra));
