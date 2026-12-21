@@ -10,6 +10,11 @@ use ipc::Placed;
 use seat::Button;
 
 /// One line per window: id, app, title, size.
+/// Can the assistant have a mouse and keyboard of its own here (fht-compositor is running)?
+pub fn available() -> bool {
+    ipc::socket_path().is_ok()
+}
+
 pub fn list_windows() -> Result<String> {
     let windows = ipc::placed_windows()?;
     if windows.is_empty() {

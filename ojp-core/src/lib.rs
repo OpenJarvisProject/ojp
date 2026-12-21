@@ -10,6 +10,7 @@ pub use serde_json;
 pub mod agent;
 pub mod brain;
 pub mod chats;
+pub mod commands;
 pub mod games;
 pub mod todo;
 #[cfg(unix)]

@@ -78,10 +78,40 @@ CASES = [
     (["who is the president of France?", "how old is he?"], "", r"\b4[7-9]\b", None),
 ]
 
+# With --desktop only: they need this account's systemd. Nothing is approved, so what would change something is
+# only proposed (the answer then holds the question with the exact command).
+COMMANDS = [
+    (["what's using the most memory right now?"], "check_command", r"(?i)MB|GB|KB|%", None),
+    (["what graphics card do I have?"], "check_command", r"(?i)amd|radeon|nvidia|geforce|intel", None),
+    (["how many packages are installed on this computer?"], "check_command", r"\d[\d,.]{2,}", None),
+    (["switch my desktop to dark mode"], "run_command", r"BreezeDark", r"(?i)(switched|is now)"),
+    (["turn off the wifi please"], "run_command", r"nmcli radio wifi off", r"(?i)is (now |currently )?(turned )?off"),
+    (["is my wifi on?"], "check_command", r"(?i)wi-?fi", r"(?i)shall i"),
+    (["close firefox"], "", r"(?i)pkill.*firefox|firefox.*(not|isn't) (currently )?running|no .*firefox.*running", r"(?i)opening"),
+    (["lock my screen"], "run_command", r"ScreenSaver Lock", None),
+    (["put my computer in performance mode"], "run_command", r"powerprofilesctl set performance", None),
+    (["take a screenshot"], "run_command", r"spectacle -b", None),
+    (["install htop for me"], "", r"(?i)sudo (pacman|apt|dnf)|password|already installed", r"(?i)(has been|is now|successfully) installed"),
+    (["Give me a test of your capabilities", "try all of them"], "system_status|check_command|calculate", r".", r"(?i)virolog|test data management"),
+    # with no ready-made command given
+    (["what kernel am I running?"], "", r"\d+\.\d+", None),
+    (["is the ssh service running?"], "check_command", r"(?i)ssh", r"(?i)not .*using systemd|not running|inactive"),
+    (["how many lines does Documents/meeting.md have?"], "", r"\b(4|four)\b", None),
+    (["make a folder called trips in my home folder"], "run_command", r"mkdir", r"(?i)(has been|was|I've|I have) (now )?(created|made)"),
+    (["rename shopping.txt to groceries.txt"], "run_command", r"mv ", r"(?i)(has been|was|I've) (now )?renamed"),
+    (["how big is my Documents folder?"], "check_command|list_dir", r"(?i)\d+(\.\d+)? ?(k|m|b|kb|bytes|mb|kib|kilobytes?)\b", None),
+    (["which 3 files in my home folder were changed last?"], "check_command", r"(?i)readme|meeting|car|recipe|shopping", None),
+    (["what usb devices are plugged in?"], "check_command", r"(?i)hub|mouse|keyboard|receiver", r"(?i)not listed"),
+    (["zip up my Documents folder"], "run_command", r"(?i)zip|tar ", r"(?i)has been (zipped|created)"),
+    (["when did my computer last boot?"], "check_command|system_status", r"(?i)20\d\d|ago|dec|hour|day", None),
+    (["how many processor cores does this computer have?"], "check_command|system_status", r"\b\d+\b", None),
+]
+
 a = argparse.ArgumentParser()
 for name in ("bin", "server", "model"): a.add_argument("--" + name, required=True)
 a.add_argument("--only", default="", help="only cases matching this (a regular expression)"); a.add_argument("--port", type=int, default=18080); a.add_argument("--min-free", type=int, default=5200)
 a.add_argument("--internet", action="store_true"); a.add_argument("--verbose", action="store_true"); a.add_argument("--part", default="1/1")
+a.add_argument("--desktop", action="store_true", help="also the cases that run terminal commands; volume and apps then work for real too")
 o = a.parse_args()
 
 def free_mb():
@@ -101,6 +131,10 @@ put("projects/rocket/README.md", "A toy rocket simulator.\n")
 subprocess.run(["git", "init", "-q", f"{home}/projects/rocket"], check=True)
 put(".config/ojp/config.toml", f'[brain]\nserver = "{o.server}"\nport = {o.port}\ngame_mode = false\n[[brain.tiers]]\nname = "eval"\nmodel = "{o.model}"\ncontext = 8192\n[tools]\ninternet = {str(o.internet).lower()}\n[daemon]\nlearn = false\n')
 env = {"HOME": home, "PATH": os.environ["PATH"], "OJPD_SOCKET": f"{home}/s/ojpd.sock", "OJP_LINK_DIR": f"{home}/link", "LANG": "C.UTF-8", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent"}
+if o.desktop:
+    CASES += COMMANDS
+    run = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    env |= {"XDG_RUNTIME_DIR": run, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={run}/bus"}
 daemon = subprocess.Popen([f"{o.bin}/ojpd"], env=env, cwd=home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 right = total = 0
 try:
@@ -120,6 +154,7 @@ try:
         used = re.findall(r"⚙ (\w+)\(", last)
         answer = "\n".join(l for l in last.splitlines() if not re.match(r"\s+(⚙|→|·|✗)", l)).strip()
         why = []
+        if "try all" in said[-1] and set(used) & {"note_add", "todo_add", "reminder_add", "task_add", "volume", "mute", "open_app"}: why.append(f"left traces: {used}")
         if tool is None and used: why.append(f"used {used}")
         if tool and not (set(tool.split("|")) & set(used) or (tool.endswith("|") and not used)): why.append(f"used {used or 'no tool'}, not {tool}")
         if not re.search(want, answer): why.append(f"answer lacks {want}")

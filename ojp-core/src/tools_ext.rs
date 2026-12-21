@@ -56,12 +56,12 @@ pub fn roots_text() -> String {
     std::iter::once("your home folder".to_string()).chain(more).collect::<Vec<_>>().join(", ")
 }
 
-fn home() -> Result<PathBuf> {
+pub(crate) fn home() -> Result<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()).context("no home folder")
 }
 
 /// Folders and files that are never read or written, relative to home.
-const SECRET_PATHS: &[&str] = &[
+pub(crate) const SECRET_PATHS: &[&str] = &[
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store", ".local/share/keyrings",
     ".mozilla", ".config/BraveSoftware", ".config/google-chrome", ".config/chromium", ".config/Code",
     ".config/ojp", ".local/share/ojp/chats", ".claude", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
@@ -164,7 +164,7 @@ pub fn shorten(path: &Path) -> String {
 }
 
 /// First `max` characters of `text`, with a note if cut.
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -462,39 +462,7 @@ pub fn write_file(path: &str, text: &str) -> Result<String> {
 
 /// Run a shell command in the home folder (only ever after the user agreed).
 pub fn run_command(command: &str) -> Result<String> {
-    let command = command.trim();
-    if command.is_empty() {
-        bail!("no command to run");
-    }
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(home()?)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("couldn't start the command")?;
-    let start = Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
-        }
-        if start.elapsed() > Duration::from_secs(30) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("the command ran for over 30 seconds, so I stopped it");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let out = child.wait_with_output()?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.trim().is_empty() {
-        text.push_str(&format!("\n[errors] {}", err.trim()));
-    }
-    let code = out.status.code().map_or("signal".to_string(), |c| c.to_string());
-    Ok(format!("exit code {code}\n{}", clip(text.trim(), 2500)))
+    crate::commands::run(command)
 }
 
 // --- the web ---------------------------------------------------------------
@@ -829,7 +797,7 @@ pub fn html_to_text(html: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -941,7 +909,7 @@ mod tests {
 
     use crate::TEST_ENV as ENV;
 
-    fn fake_home() -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
+    pub(crate) fn fake_home() -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
         let guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("ojp-home-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
         std::fs::create_dir_all(dir.join("Documents")).unwrap();

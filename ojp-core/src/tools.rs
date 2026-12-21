@@ -101,6 +101,7 @@ const REGISTRY: &[Tool] = &[
 /// Tools only the daemon's larger model is offered (see [`schemas`]). They stay out of the small models'
 /// prompt, which is close to filling their context, and whose tool probe is fitted to the list above.
 const BRAIN_ONLY: &[Tool] = &[
+    Tool { name: "check_command", doc: "look something up on this computer with a terminal command (programs running, disk use, hardware, installed packages, logs, counting or searching files). It runs at once and can't change anything or use the internet; to change something use run_command", args: &[Arg { name: "command", kind: ArgKind::Text { max: 400 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| crate::commands::check(text(a, "command")?) },
     Tool { name: "reminder_add", doc: "remind the user of something at a time. Give the time in the user's own words (\"tomorrow at 9am\", \"in 2 hours\", \"friday 18:30\", \"every weekday at 7:30\"); it is worked out for you", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }, Arg { name: "when", kind: ArgKind::Text { max: 60 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| reminder_add(text(a, "text")?, text(a, "when")?) },
     Tool { name: "reminder_cancel", doc: "cancel a pending reminder or timer; item is words from it, or \"timer\"", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::reminders::remove(text(a, "item")?).map(|r| format!("Cancelled: {}{}", r.text, r.repeats().map_or_else(String::new, |e| format!(" ({e})")))) },
     Tool { name: "days_until", doc: "how many days it is until a date, and its weekday; date like \"december 25\", \"friday\" or \"2027-03-01\"", args: &[Arg { name: "date", kind: ArgKind::Text { max: 60 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::when::days_until(text(a, "date")?, crate::when::now()) },
@@ -117,8 +118,33 @@ const BRAIN_ONLY: &[Tool] = &[
 
 /// Every tool the daemon's model has.
 fn brain_tools() -> Vec<&'static Tool> {
-    let more = BRAIN_ONLY.iter().filter(|t| !phone_mode() || t.name != "git_projects");
+    let more = BRAIN_ONLY.iter().filter(|t| !phone_mode() || !matches!(t.name, "git_projects" | "check_command"));
     active().into_iter().chain(more).collect()
+}
+
+/// Works on windows, with the assistant's own mouse and keyboard.
+fn needs_hands(tool: &Tool) -> bool {
+    matches!(tool.name, "list_windows" | "click_window" | "type_text" | "press_keys" | "scroll_window")
+}
+
+#[cfg(target_os = "linux")]
+fn has_hands() -> bool {
+    crate::desktop::available()
+}
+#[cfg(not(target_os = "linux"))]
+fn has_hands() -> bool {
+    false
+}
+
+/// Does this tool change something (rather than only look)?
+pub fn changes(name: &str) -> bool {
+    brain_tools().iter().any(|t| t.name == name && t.kind == Kind::Act)
+}
+
+/// Would the user notice this at once: sound, or something opening on their screen? Not to be done on its
+/// own while they're away or busy.
+pub fn disturbs(call: &Value) -> bool {
+    matches!(call["tool"].as_str(), Some("volume" | "mute" | "media" | "open_app" | "open_url"))
 }
 
 /// Tools only a phone has (see `tools_android`). Wi-Fi, Bluetooth and airplane mode are flipped with Shizuku and
@@ -168,7 +194,10 @@ fn active() -> Vec<&'static Tool> {
 /// The small models' tools plus the daemon's own ([`BRAIN_ONLY`]).
 pub fn schemas() -> Vec<Value> {
     // reminder_add takes the place of the small models' remind, which only counts minutes.
-    schemas_of(brain_tools().into_iter().filter(|t| t.name != "remind").collect())
+    // Those for windows only where the assistant can have a mouse and keyboard of its own (fht-compositor's
+    // transient seats); elsewhere it uses commands.
+    let hands = has_hands();
+    schemas_of(brain_tools().into_iter().filter(|t| t.name != "remind" && (hands || !needs_hands(t))).collect())
 }
 
 /// What a phone offers to the assistant daemon it talks to (see `daemon::ClientMsg::Tools`): the tools that
@@ -662,13 +691,13 @@ fn find(call: &Value) -> Option<&'static Tool> {
 /// Does this call bring in text that someone else wrote (a web page, a file, the
 /// clipboard, command output)? Such text can contain instructions meant to trick the assistant.
 pub fn reads_untrusted(call: &Value) -> bool {
-    matches!(call["tool"].as_str(), Some("web_search" | "web_fetch" | "read_file" | "search_text" | "clipboard" | "run_command" | "adb_shell" | "find_files"))
+    matches!(call["tool"].as_str(), Some("web_search" | "web_fetch" | "read_file" | "search_text" | "clipboard" | "run_command" | "check_command" | "adb_shell" | "find_files"))
 }
 
 /// Does this call bring the user's private content (files and their names, lists, clipboard, command output)
 /// into the conversation?
 pub fn reads_private(call: &Value) -> bool {
-    matches!(call["tool"].as_str(), Some("read_file" | "search_text" | "clipboard" | "run_command" | "adb_shell" | "recall" | "memories_list" | "notes_list"
+    matches!(call["tool"].as_str(), Some("read_file" | "search_text" | "clipboard" | "run_command" | "check_command" | "adb_shell" | "recall" | "memories_list" | "notes_list"
         | "find_files" | "list_dir" | "git_projects" | "trash_file" | "todo_list" | "todo_done" | "todo_remove" | "reminders_list" | "reminder_cancel" | "tags_list" | "list_windows" | "tasks_list"))
 }
 
@@ -699,6 +728,12 @@ pub fn normalize(call: &Value) -> Value {
         c["tool"] = Value::String("adb_shell".into());
         return c;
     }
+    // A command that only looks needs no yes: it runs where it can't do anything else.
+    if call["tool"] == "run_command" && !phone_mode() && crate::commands::is_lookup(call["args"]["command"].as_str().unwrap_or("")) {
+        let mut c = call.clone();
+        c["tool"] = Value::String("check_command".into());
+        return c;
+    }
     call.clone()
 }
 
@@ -717,7 +752,13 @@ pub fn needs_confirmation(call: &Value) -> Option<Result<String>> {
     Some(match tool.name {
         "write_file" => ext::write_plan(args["path"].as_str().unwrap_or(""), args["text"].as_str().unwrap_or("")),
         "trash_file" => ext::trash_plan(args["path"].as_str().unwrap_or("")),
-        "run_command" => Ok(format!("run this command in your home folder: {}", args["command"].as_str().unwrap_or(""))),
+        "run_command" => {
+            let command = args["command"].as_str().unwrap_or("");
+            match crate::commands::refusal(command) {
+                Some(why) => Err(anyhow::anyhow!(why)),
+                None => Ok(format!("run this command: {command}")),
+            }
+        }
         "adb_shell" => Ok(format!("run this on the phone with adb permissions: {}", args["command"].as_str().unwrap_or(""))),
         "click_window" => Ok(format!("click at ({}, {}) in the window {:?} with my own mouse (yours doesn't move)", args["x"], args["y"], args["window"].as_str().unwrap_or(""))),
         "type_text" => Ok(format!("type {:?} with my own keyboard (yours isn't used)", args["text"].as_str().unwrap_or(""))),
@@ -1040,6 +1081,19 @@ fn media(action: &str) -> Result<String> {
         "previous" => ("previous", "Back to the previous track."),
         other => bail!("unknown media action {other:?}"),
     };
+    #[cfg(target_os = "linux")]
+    if let Some(player) = players()?.into_iter().next() {
+        let method = match action {
+            "next" => "Next",
+            "previous" => "Previous",
+            _ => "PlayPause",
+        };
+        run("busctl", &["--user", "--quiet", "call", &player.0, MPRIS_PATH, MPRIS_PLAYER, method])?;
+        return Ok(said.into());
+    }
+    if cfg!(target_os = "linux") {
+        bail!("no music or video player is open");
+    }
     run("playerctl", &[command])?;
     Ok(said.into())
 }
@@ -1393,6 +1447,43 @@ fn system_status() -> Result<String> {
     Ok(parts.join("; "))
 }
 
+#[cfg(target_os = "linux")]
+const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
+#[cfg(target_os = "linux")]
+const MPRIS_PLAYER: &str = "org.mpris.MediaPlayer2.Player";
+
+/// The open media players (a browser with a video counts) and what each is doing, the playing one first.
+/// Asked over D-Bus, which every desktop has.
+#[cfg(target_os = "linux")]
+fn players() -> Result<Vec<(String, String)>> {
+    let names = capture("busctl", &["--user", "--json=short", "call", "org.freedesktop.DBus", "/", "org.freedesktop.DBus", "ListNames"]).context("couldn't ask the desktop for its media players")?;
+    let names: Value = serde_json::from_str(&names)?;
+    let names = names["data"][0].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|n| n.starts_with("org.mpris.MediaPlayer2."));
+    let mut found: Vec<(String, String)> = names.filter_map(|n| Some((n.to_string(), player_property(n, "PlaybackStatus")?.as_str()?.to_string()))).collect();
+    found.sort_by_key(|(_, status)| match status.as_str() {
+        "Playing" => 0,
+        "Paused" => 1,
+        _ => 2,
+    });
+    Ok(found)
+}
+
+#[cfg(target_os = "linux")]
+fn player_property(player: &str, property: &str) -> Option<Value> {
+    let out = capture("busctl", &["--user", "--json=short", "get-property", player, MPRIS_PATH, MPRIS_PLAYER, property]).ok()?;
+    Some(serde_json::from_str::<Value>(&out).ok()?["data"].take())
+}
+
+#[cfg(target_os = "linux")]
+fn now_playing() -> Result<String> {
+    let (player, status) = players()?.into_iter().next().context("no media player is open")?;
+    let about = player_property(&player, "Metadata").unwrap_or_default();
+    let title = about["xesam:title"]["data"].as_str().unwrap_or("(no title)");
+    let artists: Vec<&str> = about["xesam:artist"]["data"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|a| !a.is_empty()).collect();
+    Ok(if artists.is_empty() { format!("{status}: {title}") } else { format!("{status}: {} - {title}", artists.join(", ")) })
+}
+
+#[cfg(not(target_os = "linux"))]
 fn now_playing() -> Result<String> {
     let status = capture("playerctl", &["status"]).context("no media player is running")?;
     let what = capture("playerctl", &["metadata", "--format", "{{artist}} - {{title}}"]).unwrap_or_default();
@@ -1891,7 +1982,8 @@ mod tests {
     #[test]
     fn schemas_describe_every_tool_with_typed_arguments() {
         // Other tests switch web access on and off meanwhile: count both at one moment.
-        let (schemas, all) = (0..50).map(|_| (schemas(), brain_tools().len())).find(|(s, n)| s.len() + 1 == *n).expect("remind is the one tool left out");
+        let left_out = 1 + if has_hands() { 0 } else { 5 };
+        let (schemas, all) = (0..50).map(|_| (schemas(), brain_tools().len())).find(|(s, n)| s.len() + left_out == *n).expect("remind is left out, and the window tools without a compositor for them");
         assert!(all > 30);
         assert!(!system_prompt().contains("todo_add"), "the small models' prompt must not grow");
         let timer = schemas.iter().find(|s| s["function"]["name"] == "set_timer").unwrap();
@@ -1925,6 +2017,19 @@ mod tests {
     fn every_tool_has_a_typed_command() {
         for name in names() {
             assert!(COMMANDS.iter().any(|c| c.1 == name), "{name} has no /command");
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod player_test {
+    /// Needs a player on the session bus: `player.py` stand-ins, or a real one. Run by hand.
+    #[test]
+    #[ignore]
+    fn the_playing_player_is_controlled() {
+        println!("{}", super::now_playing().unwrap());
+        for action in ["play_pause", "next", "previous"] {
+            println!("{}", super::media(action).unwrap());
         }
     }
 }

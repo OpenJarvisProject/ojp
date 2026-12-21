@@ -89,6 +89,28 @@ copies models in, `--internet` turns on web access, `--folder DIR` opens a folde
 
 Logs: `journalctl --user -u ojpd`. Remove it with `systemctl --user disable --now ojpd`.
 
+## Doing things on the computer
+
+ojpd works through terminal commands it runs itself, in the background: it never moves your mouse or types
+with your keyboard, so it can act while you play. (Clicking and typing in windows comes with fht-compositor's
+transient seats; on other desktops those tools aren't offered.)
+
+- **Looking things up** (`check_command`: what uses the memory, the graphics card, packages, disk use, logs)
+  runs at once, without asking. It runs as a systemd service of its own in which the kernel refuses to write
+  files, use the network, signal or read other programs, or reach the desktop and other services; the
+  secret folders listed below are hidden from it. A few lookups have to ask a running service and are let
+  through exactly as written (`wpctl status`, `nmcli device status`, `systemctl status NAME`, ...); what
+  their output is piped through runs locked again.
+- **Changing things** (`run_command`: dark mode, Wi-Fi, locking the screen, a screenshot, renaming files)
+  shows you the exact command first and runs only after your yes, as a service of its own that may take two
+  minutes; whatever it started ends with it. Nothing runs as administrator: for `sudo` it gives you the
+  command to run yourself.
+- For everyday requests it is given the right command for this computer (KDE's colour schemes, NetworkManager,
+  power profiles, PipeWire outputs, ...), only for programs that are installed.
+- Music and video players are paused and skipped through D-Bus (MPRIS), which every desktop has; a browser
+  playing a video counts.
+- In a task left for later, sound and opening apps or pages wait for your OK like the other changes.
+
 ## What it can look at
 
 Files in your home folder, and in `[tools] folders = ["/mnt/data"]`. Keys, password stores and browser
