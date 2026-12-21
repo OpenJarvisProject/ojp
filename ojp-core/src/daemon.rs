@@ -73,7 +73,8 @@ pub enum DaemonMsg {
     Error { text: String },
     Status { brain: String, free_vram_mb: Option<u64>, game: Option<String> },
     /// Something that happened by itself, sent to every connected client: `kind` is "reminder" (a timer
-    /// or reminder is due), "brain" (game mode loaded or unloaded the model) or "memory" (something was remembered).
+    /// or reminder is due), "brain" (game mode loaded or unloaded the model), "memory" (something was
+    /// remembered) or "task" (a task left for later finished, or there is news about tasks).
     Event { kind: String, text: String },
 }
 
@@ -154,6 +155,11 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
     {
         let (brain, clients, game, extra) = (brain.clone(), clients.clone(), game.clone(), config.brain.game_processes.clone());
         std::thread::spawn(move || watch(&brain, &clients, &game, &extra));
+    }
+    if config.daemon.tasks && reminders {
+        crate::tasks::recover();
+        let (brain, clients, game, config) = (brain.clone(), clients.clone(), game.clone(), config.clone());
+        std::thread::spawn(move || work_on_tasks(&config, &brain, &clients, &game));
     }
     if config.daemon.learn && reminders {
         let (brain, clients, game) = (brain.clone(), clients.clone(), game.clone());
@@ -324,6 +330,80 @@ fn learn(brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>) 
     }
 }
 
+/// When a client last asked for something (seconds since 1970): tasks wait until it has been quiet a while.
+static LAST_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Work on the tasks left for later, one at a time, while no game runs and nobody has asked anything for a few
+/// minutes. A game or a request stops the task; it starts again later.
+fn work_on_tasks(config: &Config, brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>) {
+    let quiet = config.daemon.tasks_after_minutes * 60;
+    loop {
+        std::thread::sleep(Duration::from_secs(15));
+        let gaming = || game.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if gaming() || crate::reminders::now() < LAST_REQUEST.load(Ordering::Relaxed) + quiet || !crate::tasks::any_waiting() {
+            continue;
+        }
+        let Ok(mut b) = brain.try_lock() else { continue };
+        let Some(task) = crate::tasks::start_next() else { continue };
+        eprintln!("ojpd: working on task #{}", task.id);
+        HURRY.store(false, Ordering::Relaxed);
+        let stop = AtomicBool::new(false);
+        let finished = AtomicBool::new(false);
+        let (outcome, done, asks, interrupted) = std::thread::scope(|s| {
+            // Out of the way as soon as a game starts or someone wants the model; and not for ever.
+            s.spawn(|| {
+                let started = std::time::Instant::now();
+                while !finished.load(Ordering::Relaxed) {
+                    if HURRY.load(Ordering::Relaxed) || gaming() || started.elapsed() > Duration::from_secs(15 * 60) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            });
+            let r = run_task(config, &mut b, &task, &stop);
+            let interrupted = stop.load(Ordering::Relaxed) && (HURRY.load(Ordering::Relaxed) || gaming());
+            finished.store(true, Ordering::Relaxed);
+            (r.0, r.1, r.2, interrupted)
+        });
+        drop(b);
+        let saved = if interrupted { crate::tasks::interrupted(task.id, done, asks) } else { crate::tasks::finish(task.id, outcome, done, asks) };
+        match saved {
+            Ok(t) if t.state == crate::tasks::State::Waiting => eprintln!("ojpd: task #{} interrupted; it goes on later", t.id),
+            Ok(t) => {
+                let waits = match t.open_asks() {
+                    0 => String::new(),
+                    n => format!(" ({n} thing(s) wait for your OK)"),
+                };
+                let text = format!("Task #{} {}{waits}: /task {} shows the result", t.id, if t.state == crate::tasks::State::Done { "is done" } else { "failed" }, t.id);
+                eprintln!("ojpd: {text}");
+                if clients.broadcast(&DaemonMsg::Event { kind: "task".into(), text: text.clone() }) == 0 {
+                    crate::tasks::notify(&text);
+                }
+            }
+            Err(e) => eprintln!("ojpd: couldn't save task #{}: {e:#}", task.id),
+        }
+    }
+}
+
+/// One go at a task: the answer, the tool calls made, and what waits for the user's OK.
+fn run_task(config: &Config, brain: &mut Brain, task: &crate::tasks::Task, stop: &AtomicBool) -> (Result<String>, Vec<String>, Vec<crate::tasks::Ask>) {
+    let mut agent = Agent::new(config);
+    agent.deferred = Some(Vec::new());
+    agent.game = None;
+    let mut done = Vec::new();
+    let mut events = |e: AgentEvent| {
+        if let AgentEvent::Tool(call) = e {
+            done.push(call);
+        }
+    };
+    crate::tools::IN_TASK.with(|t| t.set(true));
+    // Nobody is there to answer: whatever still asks counts as "no".
+    let answer = agent.turn(brain, &crate::tasks::prompt(task), stop, &mut events, &mut |_: &str| false);
+    crate::tools::IN_TASK.with(|t| t.set(false));
+    let asks = agent.deferred.take().unwrap_or_default().into_iter().map(|(plan, call)| crate::tasks::Ask { plan, call, yes: None, result: String::new() }).collect();
+    (answer, done, asks)
+}
+
 /// Numbers for conversations, different from those a previous run left waiting.
 fn next_chat() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -371,6 +451,9 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
         });
     }
     send(&out, &DaemonMsg::Hello { name: config.persona.name.clone(), version: env!("CARGO_PKG_VERSION").into() })?;
+    if config.daemon.tasks && let Some(news) = crate::tasks::news() {
+        send(&out, &DaemonMsg::Event { kind: "task".into(), text: news })?;
+    }
     let mut agent = Agent::new(config);
     // For making memories: this conversation's number, or None when the user doesn't want any from it.
     let mut chat = Some(next_chat());
@@ -382,6 +465,14 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
                 }
                 send(&out, &DaemonMsg::Done { text: "I won't remember anything from this conversation by myself. A new conversation is normal again.".into() })?;
             }
+            ClientMsg::Say { text } if let Some(answer) = crate::tasks::command(&text) => match answer {
+                Ok(text) => send(&out, &DaemonMsg::Done { text })?,
+                Err(e) => send(&out, &DaemonMsg::Error { text: format!("{e:#}") })?,
+            },
+            ClientMsg::Say { text } if config.daemon.tasks && let Some(job) = crate::tasks::for_later(&text) => match crate::tasks::add(&job) {
+                Ok(t) => send(&out, &DaemonMsg::Done { text: format!("Saved as task #{}: {}\nI'll do it when the computer is free (no game, nobody asking me anything); /tasks shows how it's going.", t.id, t.text) })?,
+                Err(e) => send(&out, &DaemonMsg::Error { text: format!("{e:#}") })?,
+            },
             ClientMsg::Say { text } if let Some(answer) = crate::learn::command(&text) => match answer {
                 Ok(text) => send(&out, &DaemonMsg::Done { text })?,
                 Err(e) => send(&out, &DaemonMsg::Error { text: format!("{e:#}") })?,
@@ -434,6 +525,13 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
 }
 
 fn run_turn(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBool, out: &Mutex<UnixStream>, rx: &Receiver<ClientMsg>) -> Result<String> {
+    LAST_REQUEST.store(crate::reminders::now(), Ordering::Relaxed);
+    let reply = run_turn_locked(agent, brain, text, stop, out, rx);
+    LAST_REQUEST.store(crate::reminders::now(), Ordering::Relaxed);
+    reply
+}
+
+fn run_turn_locked(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBool, out: &Mutex<UnixStream>, rx: &Receiver<ClientMsg>) -> Result<String> {
     let mut guard = match brain.try_lock() {
         Ok(g) => g,
         Err(_) => {
@@ -721,6 +819,35 @@ mod tests {
         conn.send(&ClientMsg::Status).unwrap();
         assert!(matches!(conn.recv().unwrap(), Some(DaemonMsg::Status { brain, .. }) if brain.contains("127.0.0.1")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_background_task_leaves_what_needs_an_ok_for_later() {
+        let (port, requests) = fake_model(vec![
+            sse_tool("get_time", "{}"),
+            sse_tool("write_file", r#"{"path": "~/ojp-task-test-never-written.txt", "text": "x"}"#),
+            sse_tool("write_file", r#"{"path": "~/ojp-task-test-never-written.txt", "text": "x"}"#),
+            sse_tool("task_add", r#"{"text": "more"}"#),
+            sse_text("Checked the time. The file waits for your OK."),
+        ]);
+        let mut config = Config::default();
+        config.brain.url = Some(format!("http://127.0.0.1:{port}"));
+        config.brain.game_mode = false;
+        let mut brain = Brain::new(config.brain.clone());
+        let task = crate::tasks::Task { id: 1, text: "write x to a file".into(), added: 0, state: crate::tasks::State::Running, answer: String::new(), done: vec!["web_search(query=x)".into()], asks: Vec::new(), tries: 2, seen: false };
+        let (answer, done, asks) = run_task(&config, &mut brain, &task, &AtomicBool::new(false));
+        assert_eq!(answer.unwrap(), "Checked the time. The file waits for your OK.");
+        assert_eq!(done.len(), 3, "the same call again is caught as a repeat: {done:?}");
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert!(asks[0].plan.contains("ojp-task-test-never-written.txt") && asks[0].call["tool"] == "write_file");
+        assert!(!std::path::Path::new(&std::env::var("HOME").unwrap()).join("ojp-task-test-never-written.txt").exists());
+        let first = requests.recv().unwrap();
+        let said = first["messages"].as_array().unwrap().iter().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
+        assert!(said.contains("on your own") && said.contains("web_search(query=x)") && said.ends_with("write x to a file"), "{said}");
+        let last = (0..4).map(|_| requests.recv().unwrap()).last().unwrap();
+        let results: Vec<&str> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").filter_map(|m| m["content"].as_str()).collect();
+        assert!(results[1].contains("on their list") && results[3].contains("already a background task"), "{results:?}");
+        assert!(!crate::tools::IN_TASK.with(std::cell::Cell::get));
     }
 
     #[test]

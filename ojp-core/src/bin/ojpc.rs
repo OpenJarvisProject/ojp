@@ -209,6 +209,8 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
         }
     });
     let mut mid_line = false;
+    // Answers that come whole (commands like /tasks) aren't streamed first.
+    let mut streamed = false;
     let mut out = std::io::stdout();
     let grey = |out: &mut std::io::Stdout, mid: &mut bool, s: String| {
         if *mid {
@@ -224,6 +226,7 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
         };
         match msg {
             DaemonMsg::Text { text } => {
+                streamed = true;
                 print!("{text}");
                 out.flush()?;
                 mid_line = !text.ends_with('\n');
@@ -246,7 +249,12 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
                 let yes = matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "ok" | "sure" | "go" | "do it");
                 client.conn.send(&ClientMsg::Approve { yes })?;
             }
-            DaemonMsg::Done { .. } => break Ok(()),
+            DaemonMsg::Done { text } => {
+                if !streamed && !text.is_empty() {
+                    println!("{text}");
+                }
+                break Ok(());
+            }
             DaemonMsg::Error { text } => {
                 if mid_line {
                     println!();

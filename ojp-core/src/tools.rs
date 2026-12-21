@@ -104,6 +104,8 @@ const BRAIN_ONLY: &[Tool] = &[
     Tool { name: "reminder_add", doc: "remind the user of something at a time. Give the time in the user's own words (\"tomorrow at 9am\", \"in 2 hours\", \"friday 18:30\", \"every weekday at 7:30\"); it is worked out for you", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }, Arg { name: "when", kind: ArgKind::Text { max: 60 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| reminder_add(text(a, "text")?, text(a, "when")?) },
     Tool { name: "reminder_cancel", doc: "cancel a pending reminder or timer; item is words from it, or \"timer\"", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::reminders::remove(text(a, "item")?).map(|r| format!("Cancelled: {}{}", r.text, r.repeats().map_or_else(String::new, |e| format!(" ({e})")))) },
     Tool { name: "days_until", doc: "how many days it is until a date, and its weekday; date like \"december 25\", \"friday\" or \"2027-03-01\"", args: &[Arg { name: "date", kind: ArgKind::Text { max: 60 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::when::days_until(text(a, "date")?, crate::when::now()) },
+    Tool { name: "task_add", doc: "leave a longer job to do later on your own, when the computer is free (the user says later, in the background, overnight, while I'm away). Give the whole job in the user's words", args: &[Arg { name: "text", kind: ArgKind::Text { max: 1000 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| task_add(text(a, "text")?) },
+    Tool { name: "tasks_list", doc: "the jobs left for later, how they're going, and what waits for the user's OK", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |_| Ok(crate::tasks::list().iter().rev().take(10).map(|t| t.details()).collect::<Vec<_>>().join("\n\n")).map(|s| if s.is_empty() { "No tasks.".to_string() } else { s }) },
     Tool { name: "convert", doc: "convert between units: temperature, length, weight, volume, speed, area, data, time, energy", args: &[Arg { name: "value", kind: ArgKind::Text { max: 30 } }, Arg { name: "from", kind: ArgKind::Text { max: 30 } }, Arg { name: "to", kind: ArgKind::Text { max: 30 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::units::convert(text(a, "value")?, text(a, "from")?, text(a, "to")?) },
     Tool { name: "todo_add", doc: "add a task to the user's todo list", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::todo::add(text(a, "text")?) },
     Tool { name: "todo_list", doc: "show the user's todo list (tasks), with each item's number", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |_| crate::todo::show() },
@@ -667,7 +669,7 @@ pub fn reads_untrusted(call: &Value) -> bool {
 /// into the conversation?
 pub fn reads_private(call: &Value) -> bool {
     matches!(call["tool"].as_str(), Some("read_file" | "search_text" | "clipboard" | "run_command" | "adb_shell" | "recall" | "memories_list" | "notes_list"
-        | "find_files" | "list_dir" | "git_projects" | "trash_file" | "todo_list" | "todo_done" | "todo_remove" | "reminders_list" | "reminder_cancel" | "tags_list" | "list_windows"))
+        | "find_files" | "list_dir" | "git_projects" | "trash_file" | "todo_list" | "todo_done" | "todo_remove" | "reminders_list" | "reminder_cancel" | "tags_list" | "list_windows" | "tasks_list"))
 }
 
 /// What a call would send out to the internet, if it does.
@@ -1060,6 +1062,19 @@ fn remind(minutes: u64, what: &str) -> Result<String> {
     }
     schedule(minutes, what)?;
     Ok(format!("I'll remind you to {what} in {minutes} minute{}.", if minutes == 1 { "" } else { "s" }))
+}
+
+thread_local! {
+    /// Set while a background task runs on this thread: it may not leave more tasks.
+    pub static IN_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn task_add(text: &str) -> Result<String> {
+    if IN_TASK.with(std::cell::Cell::get) {
+        bail!("this is already a background task; do the work now instead");
+    }
+    let t = crate::tasks::add(text)?;
+    Ok(format!("Saved as task #{}. It is done when the computer is free (no game, nobody asking anything); the user sees how it's going with /tasks, and approves anything that needs their OK there.", t.id))
 }
 
 fn reminder_add(what: &str, when: &str) -> Result<String> {
@@ -1875,8 +1890,9 @@ mod tests {
 
     #[test]
     fn schemas_describe_every_tool_with_typed_arguments() {
-        let schemas = schemas();
-        assert_eq!(schemas.len(), brain_tools().len() - 1);
+        // Other tests switch web access on and off meanwhile: count both at one moment.
+        let (schemas, all) = (0..50).map(|_| (schemas(), brain_tools().len())).find(|(s, n)| s.len() + 1 == *n).expect("remind is the one tool left out");
+        assert!(all > 30);
         assert!(!system_prompt().contains("todo_add"), "the small models' prompt must not grow");
         let timer = schemas.iter().find(|s| s["function"]["name"] == "set_timer").unwrap();
         assert_eq!(timer["function"]["parameters"]["properties"]["minutes"]["type"], "integer");

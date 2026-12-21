@@ -266,7 +266,7 @@ pub fn command(line: &str) -> Option<Result<String>> {
     };
     let run = |tool: &str, args: Value| crate::tools::run_confirmed(&json!({"tool": tool, "args": args})).map(|o| o.text);
     Some(match name {
-        "help" => Ok(HELP.trim().to_string()),
+        "help" => Ok(format!("{}\n{}", HELP.trim(), crate::tasks::HELP.trim())),
         "memories" => run("memories_list", json!({})),
         "tags" => run("tags_list", json!({})),
         "tag" => match rest.strip_prefix("add ").map(|r| r.trim().split_once(' ').unwrap_or((r.trim(), ""))) {

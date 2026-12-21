@@ -168,6 +168,10 @@ app = true
 # `ojpd --pair` get in (encrypted, each device proves its key); then `ojpc --to <name>` on them.
 remote = false
 port = 47610
+# Work on tasks you leave for later (/task ...) when the computer is free: no game running and no request for
+# this many minutes. Anything that needs your OK waits on the task until you /approve it.
+tasks = true
+tasks_after_minutes = 3
 
 [download]
 # Where the app fetches a model whose file above is missing (first run:
@@ -213,11 +217,15 @@ pub struct Daemon {
     pub learn: bool,
     pub remote: bool,
     pub port: u16,
+    /// Work on tasks left for later (/task) when the computer is free.
+    pub tasks: bool,
+    /// Minutes without any request before the computer counts as free for tasks.
+    pub tasks_after_minutes: u64,
 }
 
 impl Default for Daemon {
     fn default() -> Self {
-        Daemon { app: true, learn: true, remote: false, port: 47610 }
+        Daemon { app: true, learn: true, remote: false, port: 47610, tasks: true, tasks_after_minutes: 3 }
     }
 }
 

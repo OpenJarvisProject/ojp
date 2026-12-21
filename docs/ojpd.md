@@ -184,6 +184,27 @@ for pairing (Noise XX: each device proves its own key; nothing else gets in).
 `ojpd --devices` lists the devices that may use it; `ojpd --unpair <name>` takes that away. The
 permission (`daemon` in `peers.json`) is only given by `ojpd --pair`, not by pairing the apps.
 
+## Tasks for later
+
+Give it a job to do on its own: `/task look through my Documents and put every deadline on my todo list`, or in
+plain words, "later, ..." / "... in the background" / "while I'm away, ...". ojpd works on tasks one at a time
+when the computer is free: no game running and no request for `tasks_after_minutes` (3). A game starting or a
+question stops the task at once; it starts again later and is told what the earlier try already did (after 4
+interruptions it gives up).
+
+Nothing that would normally ask "shall I go ahead?" is done in the background: writing files, moving them to the
+trash, commands, web searches after reading private things. It is kept on the task, exactly as it would run, and
+runs only when you type `/approve 3` (`/deny 3` drops it). The model can't approve anything itself.
+
+`/tasks` lists them, `/task 3` shows one in full (what it did, its report, what waits for you), `/cancel 3` stops
+one. When one finishes, connected clients hear about it, or there is a desktop notification; ojpc and the app
+also say so when they connect. Tasks are kept in `~/.local/share/ojp/tasks.json`.
+
+Small models claim things they didn't do. If an answer says something was added, written, noted or set as a
+reminder and no tool did it, the model is told once to do it or say it wasn't done; if it still claims it, the
+answer gets a note "Not done, although the answer says so". An answer that ends with "I will now ..." is told
+to go on.
+
 ## Checking how good it is
 
 `scripts/brain-eval.py --bin DIR --server LLAMA_SERVER --model FILE.gguf [--internet]` puts about 50 everyday
@@ -256,5 +277,4 @@ is waiting counts as no. Closing the connection stops whatever it asked for.
 ## Not done yet
 
 - Wake-on-LAN for a sleeping daemon computer.
-- Idle tasks that propose instead of act, with an approval inbox.
 - Speech in and out through the daemon.

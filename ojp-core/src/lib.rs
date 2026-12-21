@@ -35,6 +35,7 @@ pub mod template;
 pub mod tools;
 pub mod tools_android;
 pub mod tools_ext;
+pub mod tasks;
 pub mod tts;
 pub mod units;
 pub mod when;

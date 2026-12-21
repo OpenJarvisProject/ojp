@@ -55,6 +55,8 @@ pub struct Agent {
     name: String,
     history: Vec<Value>,
     max_steps: usize,
+    /// In a background task: what needs the user's OK is collected here (what it is, the call) instead of asked.
+    pub deferred: Option<Vec<(String, Value)>>,
     /// The game running on this computer, if any (the daemon keeps this current).
     pub game: Option<String>,
     /// The conversation holds text from the user's files, clipboard or commands: anything sent to the
@@ -72,7 +74,7 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(config: &Config) -> Agent {
-        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), game: None, private: false, said: String::new(), offered: Vec::new(), about_computer: false, links: Vec::new() }
+        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), deferred: None, game: None, private: false, said: String::new(), offered: Vec::new(), about_computer: false, links: Vec::new() }
     }
 
     /// Forget the conversation (a new chat).
@@ -263,6 +265,8 @@ impl Agent {
         let mut tainted = false;
         let mut reminded = false;
         let mut searched = false;
+        let mut checked = false;
+        let mut nudges = 0;
         let mut hinted = self.hints(request).1;
         // Asked what a page says, models recite what they remember of it, or say that it doesn't exist.
         let must_read = asks_about_a_page(request) && tools::exists("web_fetch");
@@ -291,6 +295,27 @@ impl Agent {
                 let text = self.history[start]["content"].as_str().unwrap_or_default().to_string();
                 self.history[start]["content"] = format!("{text}\n\n[Call the tool {tool} yourself to do this. The user can't call tools.]").into();
                 continue;
+            }
+            // "I will now write the overview." and then nothing: it goes on.
+            if reply.tool_calls.is_empty() && nudges < 2 && announces_more(&reply.content) {
+                nudges += 1;
+                self.history.push(reply.to_message());
+                self.history.push(json!({"role": "user", "content": "[Go on: do that now with the tools.]"}));
+                continue;
+            }
+            // "I've added these to your todo list", with no tool that did: once, it has to do it or say it didn't.
+            if reply.tool_calls.is_empty() && let Some(missing) = unbacked_claims(&reply.content, &made) {
+                if !checked {
+                    checked = true;
+                    events(AgentEvent::Notice("checking what was really done".into()));
+                    self.history.push(reply.to_message());
+                    self.history.push(json!({"role": "user", "content": format!("[Check: your answer says you did this, but no tool did it: {missing}. Call the tool now. If you can't, answer again and say plainly that it wasn't done.]")}));
+                    continue;
+                }
+                // Told once, and it still says so: the user gets to know.
+                let note = format!("\n\n(Not done, although the answer says so: {missing}.)");
+                events(AgentEvent::Text(note.clone()));
+                reply.content += &note;
             }
             // Rather than ask the user for something that may be in their files, look there first.
             if reply.tool_calls.is_empty()
@@ -433,6 +458,14 @@ impl Agent {
         };
         let outcome = match ask {
             Some(Err(e)) => Err(e),
+            Some(Ok(plan)) if let Some(later) = self.deferred.as_mut() => {
+                // Once for each thing, however often the model tries.
+                if !later.iter().any(|(_, c)| *c == call) {
+                    later.push((plan, call));
+                }
+                events(AgentEvent::ToolResult { text: "waiting for the user's OK".into(), ok: false });
+                return "Not done: this needs the user's OK, and they aren't here. It is on their list to approve later, exactly as you asked for it. Don't try to do it another way; go on with the rest, and say in your report that it waits for their OK.".into();
+            }
             Some(Ok(plan)) => {
                 if approve.approve(&format!("I'd like to {plan}. Shall I go ahead?")) {
                     tools::run_confirmed(&call)
@@ -522,6 +555,31 @@ fn links_in(text: &str) -> Vec<String> {
         .filter(|w| w.starts_with("https://") || w.starts_with("http://"))
         .map(|w| w.trim_end_matches(['.', ',', ';', ':']).to_string())
         .collect()
+}
+
+/// Does an answer end by saying what it does next, instead of doing it?
+fn announces_more(answer: &str) -> bool {
+    let text = answer.trim().to_lowercase().replace('\u{2019}', "'");
+    // The last sentence or two.
+    let tail: String = text.chars().rev().take(160).collect::<Vec<_>>().into_iter().rev().collect();
+    !tail.trim_end().ends_with('?') && ["i will now ", "i'll now ", "now i will ", "now i'll ", "next, i will ", "next, i'll ", "let me now ", "i'm going to ", "i am going to "].iter().any(|p| tail.contains(p))
+}
+
+/// What an answer says was done that no call in `made` did (tried calls count, also declined ones).
+fn unbacked_claims(answer: &str, made: &[(String, Value)]) -> Option<String> {
+    const CLAIMS: &[(&[&str], &[&str], &str)] = &[
+        (&["todo_add"], &["added to your todo", "added to your to-do", "added these to your", "added them to your", "added it to your todo", "added it to your to-do", "been added to your todo", "been added to your to-do", "put them on your todo", "put it on your todo"], "add to the todo list (todo_add)"),
+        (&["write_file"], &["i have written", "i've written", "i wrote", "and written", "and wrote", "have also written", "has been written", "have been written", "i've saved it to", "i have saved it to", "saved it to ~", "saved to ~", "i've created the file", "i have created the file", "file has been created"], "write the file (write_file)"),
+        (&["reminder_add", "remind", "set_timer"], &["i will remind", "i'll remind", "reminder is set", "reminder set", "reminder has been set", "i've set a reminder", "i have set a reminder", "set a reminder for"], "set the reminder (reminder_add)"),
+        (&["note_add"], &["saved a note", "note has been saved", "wrote it down", "written it down"], "save the note (note_add)"),
+    ];
+    let text = answer.to_lowercase().replace('\u{2019}', "'");
+    let missing: Vec<&str> = CLAIMS
+        .iter()
+        .filter(|(tools, phrases, _)| phrases.iter().any(|p| text.contains(p)) && !made.iter().any(|(n, _)| tools.contains(&n.as_str())))
+        .map(|c| c.2)
+        .collect();
+    (!missing.is_empty()).then(|| missing.join("; "))
 }
 
 /// Is a search made of nothing but what the user just said (and words that say nothing)? Then it gives away
@@ -712,6 +770,24 @@ mod tests {
         let n = h.len();
         let start = fit_history(&mut h, n, 6000);
         assert!(size(&h) <= 3600 && start == h.len() && h[0]["role"] == "user");
+    }
+
+    #[test]
+    fn announced_steps_are_taken() {
+        assert!(announces_more("I have added them to your todo list.\n\nI will now write a short overview to ~/deadlines.txt."));
+        assert!(!announces_more("Done. Shall I now write an overview? I'll now wait for you, okay?"));
+        assert!(!announces_more("I added them. The overview is in ~/deadlines.txt."));
+    }
+
+    #[test]
+    fn claims_without_a_tool_are_caught() {
+        let made = |names: &[&str]| names.iter().map(|n| (n.to_string(), json!({}))).collect::<Vec<_>>();
+        let answer = "I have added these to your todo list. I have also written a short overview to ~/deadlines.txt.";
+        assert_eq!(unbacked_claims(answer, &made(&["read_file"])).as_deref(), Some("add to the todo list (todo_add); write the file (write_file)"));
+        assert_eq!(unbacked_claims(answer, &made(&["todo_add", "write_file"])), None);
+        assert!(unbacked_claims("It expires on May 31. I will remind you a week before.", &[]).unwrap().contains("reminder_add"));
+        assert_eq!(unbacked_claims("It expires on May 31. Shall I set a reminder?", &[]), None);
+        assert_eq!(unbacked_claims("The file wasn't written: you said no.", &made(&["write_file"])), None);
     }
 
     #[test]
