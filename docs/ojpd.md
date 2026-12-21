@@ -131,9 +131,12 @@ It is all in `~/.local/share/ojp/memory.jsonl`, one JSON object per line. Switch
 
 ## The desktop app
 
-While ojpd runs, the app (`openjarvis`) uses it instead of loading its own small models, and shares its
-memory, todo list and tools. It switches over when ojpd starts, and back to its own models (if they are
-downloaded) when ojpd stops. Questions appear above the text box with Yes and No. Other devices paired
+The app (`openjarvis`) is a window onto ojpd: it uses ojpd's model, memory, todo list and tools instead of
+loading its own small models. If ojpd is installed but not running, the app starts it (`systemctl --user
+start ojpd`); only when that can't be done do its own small models answer. Settings then shows ojpd's
+model (what is loaded, the models it can use, a button to free the graphics card) and the tasks, with
+Approve, Deny and Cancel buttons; a bar above Settings says when a task waits for your OK. Questions
+appear above the text box with Yes and No. Other devices paired
 with the app itself aren't served meanwhile; pair them with `ojpd --pair`. To keep them apart, set
 `[daemon] app = false`.
 

@@ -351,10 +351,14 @@ fn work_on_tasks(config: &Config, brain: &Mutex<Brain>, clients: &Clients, game:
         let finished = AtomicBool::new(false);
         let (outcome, done, asks, interrupted) = std::thread::scope(|s| {
             // Out of the way as soon as a game starts or someone wants the model; and not for ever.
+            // Also when the user cancels it.
             s.spawn(|| {
                 let started = std::time::Instant::now();
+                let mut looks = 0u32;
                 while !finished.load(Ordering::Relaxed) {
-                    if HURRY.load(Ordering::Relaxed) || gaming() || started.elapsed() > Duration::from_secs(15 * 60) {
+                    looks += 1;
+                    let cancelled = looks % 5 == 0 && crate::tasks::cancelled(task.id);
+                    if HURRY.load(Ordering::Relaxed) || gaming() || cancelled || started.elapsed() > Duration::from_secs(15 * 60) {
                         stop.store(true, Ordering::Relaxed);
                     }
                     std::thread::sleep(Duration::from_millis(300));
@@ -369,6 +373,7 @@ fn work_on_tasks(config: &Config, brain: &Mutex<Brain>, clients: &Clients, game:
         let saved = if interrupted { crate::tasks::interrupted(task.id, done, asks) } else { crate::tasks::finish(task.id, outcome, done, asks) };
         match saved {
             Ok(t) if t.state == crate::tasks::State::Waiting => eprintln!("ojpd: task #{} interrupted; it goes on later", t.id),
+            Ok(t) if t.state == crate::tasks::State::Cancelled => eprintln!("ojpd: task #{} stopped: it was cancelled", t.id),
             Ok(t) => {
                 let waits = match t.open_asks() {
                     0 => String::new(),

@@ -60,19 +60,23 @@ impl Task {
     }
 
     fn line(&self) -> String {
-        let state = match self.state {
+        let asks = match self.open_asks() {
+            0 => String::new(),
+            n => format!(", {n} thing(s) waiting for your OK"),
+        };
+        format!("#{} {}: {}{asks}", self.id, short(&self.text, 70), self.state_text())
+    }
+
+    /// "done", "waiting for a free moment", "working on it now".
+    pub fn state_text(&self) -> String {
+        match self.state {
             State::Waiting if self.tries > 0 => "waiting (was interrupted)".to_string(),
             State::Waiting => "waiting for a free moment".to_string(),
             State::Running => "working on it now".to_string(),
             State::Done => "done".to_string(),
             State::Failed => "failed".to_string(),
             State::Cancelled => "cancelled".to_string(),
-        };
-        let asks = match self.open_asks() {
-            0 => String::new(),
-            n => format!(", {n} thing(s) waiting for your OK"),
-        };
-        format!("#{} {}: {}{asks}", self.id, short(&self.text, 70), state)
+        }
     }
 
     /// Everything about it: what was asked, done, answered, and waits for the user.
@@ -96,7 +100,7 @@ impl Task {
     }
 }
 
-fn short(text: &str, max: usize) -> String {
+pub fn short(text: &str, max: usize) -> String {
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() > max { format!("{}…", one_line.chars().take(max - 1).collect::<String>()) } else { one_line }
 }
@@ -204,7 +208,7 @@ pub fn interrupted(id: u64, done: Vec<String>, asks: Vec<Ask>) -> Result<Task> {
     change(|list| {
         let t = find(list, id)?;
         t.done.extend(done);
-        t.asks.extend(asks);
+        keep_asks(t, asks);
         if t.state == State::Running {
             t.state = if t.tries >= MAX_TRIES { State::Failed } else { State::Waiting };
             if t.state == State::Failed {
@@ -219,7 +223,7 @@ pub fn finish(id: u64, answer: Result<String>, done: Vec<String>, asks: Vec<Ask>
     change(|list| {
         let t = find(list, id)?;
         t.done.extend(done);
-        t.asks.extend(asks);
+        keep_asks(t, asks);
         if t.state == State::Running {
             (t.state, t.answer) = match answer {
                 Ok(a) => (State::Done, a),
@@ -229,6 +233,18 @@ pub fn finish(id: u64, answer: Result<String>, done: Vec<String>, asks: Vec<Ask>
         }
         Ok(t.clone())
     })
+}
+
+/// What a run wanted the user's OK for. A task cancelled meanwhile asks for nothing more.
+fn keep_asks(t: &mut Task, asks: Vec<Ask>) {
+    if t.state != State::Cancelled {
+        t.asks.extend(asks);
+    }
+}
+
+/// Was this task cancelled (while it runs, it then stops)?
+pub fn cancelled(id: u64) -> bool {
+    read().iter().any(|t| t.id == id && t.state == State::Cancelled)
 }
 
 pub fn cancel(id: u64) -> Result<Task> {
@@ -432,6 +448,21 @@ mod tests {
             interrupted(1, Vec::new(), Vec::new()).unwrap();
         }
         assert_eq!(list()[0].state, State::Failed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_task_cancelled_while_running_stays_cancelled() {
+        let (_g, dir) = scratch("cancel");
+        add("back up my photos").unwrap();
+        start_next().unwrap();
+        assert!(!cancelled(1));
+        cancel(1).unwrap();
+        assert!(cancelled(1), "the running task sees it and stops");
+        let ask = Ask { plan: "write a file".into(), call: json!({"tool": "write_file", "args": {"path": "~/x", "text": "x"}}), yes: None, result: String::new() };
+        let t = finish(1, Ok("Done.".into()), Vec::new(), vec![ask.clone()]).unwrap();
+        assert_eq!((t.state, t.open_asks()), (State::Cancelled, 0), "no Done, and nothing new to approve");
+        assert_eq!(interrupted(1, Vec::new(), vec![ask]).unwrap().state, State::Cancelled);
         let _ = std::fs::remove_dir_all(dir);
     }
 

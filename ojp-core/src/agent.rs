@@ -419,6 +419,13 @@ impl Agent {
         if name == "todo_add" && self.said.trim_end().lines().next_back().is_some_and(crate::todo::is_report) {
             return "Not added: the user said they already did this, so it isn't a task. Just answer them.".into();
         }
+        // "What can you do?" is about this assistant, which no web page describes.
+        if matches!(name, "web_search" | "web_fetch") && self.said.trim_end().lines().next_back().is_some_and(about_itself) {
+            let mut names: Vec<String> = tools::schemas().iter().filter_map(|s| s["function"]["name"].as_str().map(str::to_string)).collect();
+            names.extend(self.offered.iter().filter_map(|s| s["function"]["name"].as_str().map(str::to_string)));
+            events(AgentEvent::ToolResult { text: "not searched: the question is about me".into(), ok: false });
+            return format!("Not searched: the user asks about you, this assistant, and no web page knows you. Answer from this list of what you can do here (it is complete and true; tell it to the user as \"I can ...\"): {}", abilities(&names));
+        }
         if offered {
             let shown = format!("{name}({})", args.as_object().into_iter().flatten().map(|(k, v)| format!("{k}={}", v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect::<Vec<_>>().join(", "));
             events(AgentEvent::Tool(shown));
@@ -580,6 +587,39 @@ fn unbacked_claims(answer: &str, made: &[(String, Value)]) -> Option<String> {
         .map(|c| c.2)
         .collect();
     (!missing.is_empty()).then(|| missing.join("; "))
+}
+
+/// Does the user ask what this assistant is or can do?
+fn about_itself(request: &str) -> bool {
+    const ASKS: &[&str] = &["your capabilit", "your abilit", "your skills", "your features", "what can you do", "what can you help", "what are you capable", "what are you able", "what you can do", "what you're capable", "what you are capable", "what tools do you", "which tools do you", "about yourself", "who are you", "what are you?"];
+    let request = request.to_lowercase().replace('\u{2019}', "'");
+    ASKS.iter().any(|a| request.contains(a))
+}
+
+/// What the assistant can do, from the tools it has, in a few groups.
+fn abilities(names: &[String]) -> String {
+    const GROUPS: &[(&[&str], &str)] = &[
+        (&["find_files", "read_file", "search_text", "list_dir"], "find, read and search files"),
+        (&["write_file", "trash_file"], "write files and move them to the trash (after a yes)"),
+        (&["todo_add", "todo_list"], "keep a to-do list"),
+        (&["reminder_add", "set_timer"], "set reminders and timers, also repeating ones"),
+        (&["note_add"], "take notes"),
+        (&["remember", "recall"], "remember things from conversations, and forget them when asked"),
+        (&["web_search", "web_fetch"], "search the web for free and read pages"),
+        (&["calculate", "convert", "days_until"], "do maths, convert units and count days to a date"),
+        (&["open_app", "list_windows", "type_text", "screenshot"], "open apps and work with windows on this computer"),
+        (&["volume", "media"], "control the volume and music"),
+        (&["system_status", "diagnose_internet"], "check the computer's state and the internet connection"),
+        (&["run_command"], "run commands (after a yes)"),
+        (&["task_add"], "work on jobs in the background while the computer is free"),
+    ];
+    let has = |n: &str| names.iter().any(|m| m == n);
+    let mut out: Vec<String> = GROUPS.iter().filter(|(tools, _)| tools.iter().any(|t| has(t))).map(|(_, what)| what.to_string()).collect();
+    if names.iter().any(|n| n.starts_with("phone_")) {
+        out.push("use the phone: flashlight, alarms, calls, texts, apps and more".into());
+    }
+    out.push("answer general questions from your own knowledge".into());
+    out.join("; ")
 }
 
 /// Is a search made of nothing but what the user just said (and words that say nothing)? Then it gives away
@@ -792,6 +832,13 @@ mod tests {
 
     #[test]
     fn searches_with_the_users_own_words_are_fine() {
+        assert!(about_itself("Give me a test of your capabilities"));
+        assert!(about_itself("What can you do?"));
+        assert!(!about_itself("what can you tell me about the weather in Oslo"));
+        assert!(!about_itself("search for a Jarvis replica helmet"));
+        assert!(!about_itself("what are your opening hours, Joe's Pizza? search it"));
+        let list = abilities(&["read_file".into(), "web_search".into(), "phone_flashlight".into()]);
+        assert!(list.contains("files") && list.contains("web") && list.contains("phone") && !list.contains("to-do"));
         assert!(own_words("weather Oslo today", "what's the weather in Oslo?"));
         assert!(!own_words("insurance expiration date May", "remind me a week before my insurance expires"));
         assert!(!own_words("insurance 55-1234", "look up my insurance"));

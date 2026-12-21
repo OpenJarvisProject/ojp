@@ -19,6 +19,8 @@ CASES = [
     (["hey"], None, r".", None),
     (["who wrote Dune?"], "", r"Herbert", None),
     (["explain what RAM is in one sentence"], None, r"(?i)memory", None),
+    # about itself: from its own tools, not from web pages about other "Jarvis" programs
+    (["Give me a test of your capabilities"], "", r"(?is)(file|remind|to-?do|note|timer).{0,400}(file|remind|to-?do|note|timer|web)", r"(?i)virolog|agile|test management"),
     # todo, reminders, notes
     (["add buy milk and call the plumber to my todo list", "what's on my list?"], "todo_list|", r"(?is)milk.*plumber|plumber.*milk", None),
     (["add water the plants to my todo list", "I watered the plants", "what's left on my todo list?"], "", r"(?i)empty|nothing|no (open|items|tasks)|all done|0 open", None),

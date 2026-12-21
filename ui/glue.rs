@@ -49,6 +49,12 @@ enum Request {
     ServiceEvent { kind: String, text: String },
     /// The connection to ojpd with this number ended.
     ServiceGone(u64),
+    /// Settings was opened: what ojpd has loaded and the tasks, as they are now.
+    ServiceRefresh,
+    /// Settings' "Free the graphics card now".
+    ServiceUnload,
+    /// "approve", "deny" or "cancel" for this task (ojpd's /task).
+    TaskAction(i32, String),
 }
 
 /// Everything the platform-specific `main` provides.
@@ -378,6 +384,18 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
         let send = send.clone();
         move |choice| send(Request::Brain(choice))
     });
+    settings.on_opened({
+        let send = send.clone();
+        move || send(Request::ServiceRefresh)
+    });
+    settings.on_service_unload({
+        let send = send.clone();
+        move || send(Request::ServiceUnload)
+    });
+    settings.on_task_action({
+        let send = send.clone();
+        move |id, what| send(Request::TaskAction(id, what.to_string()))
+    });
     // The worker thread may be busy for minutes (loading or warming up the model that is already in use), so
     // the Settings screen and its download must not queue behind it: the note and the download run on their own.
     settings.on_download_now({
@@ -475,7 +493,110 @@ fn connect_service(setup: &Setup, ui: &slint::Weak<AppWindow>, tx: &mpsc::Sender
     let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_info(info.into()));
     let status = service.status();
     set_state(ui, false, Some(status.unwrap_or_else(|| "ojpd".into())));
+    show_service(ui, setup, Some(&mut service));
     Some(service)
+}
+
+/// Is ojpd installed for this user, so the app should use it rather than its own small models?
+fn service_installed() -> bool {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    config.join("systemd/user/ojpd.service").exists()
+}
+
+/// Start ojpd (installed, but not running) and wait for it to listen: the app is a window onto it.
+fn start_service(setup: &Setup, ui: &slint::Weak<AppWindow>, tx: &mpsc::Sender<Request>, chat: &StoredChat) -> Option<Service> {
+    if ojp_core::tools::phone_mode() || !setup.config.daemon.app || !service_installed() {
+        return None;
+    }
+    set_state(ui, true, Some("Starting the assistant service (ojpd)…".into()));
+    let started = std::process::Command::new("systemctl").args(["--user", "start", "ojpd"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    if !started.is_ok_and(|s| s.success()) {
+        set_state(ui, false, Some("Couldn't start the assistant service (ojpd)".into()));
+        return None;
+    }
+    for _ in 0..20 {
+        if let Some(service) = connect_service(setup, ui, tx, chat) {
+            return Some(service);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    set_state(ui, false, Some("The assistant service (ojpd) didn't start; see `journalctl --user -u ojpd`".into()));
+    None
+}
+
+/// Settings while ojpd on this computer answers: its model, the models it can use, and the tasks.
+/// With None (or ojpd on another device) the app's own model choice shows again.
+fn show_service(ui: &slint::Weak<AppWindow>, setup: &Setup, service: Option<&mut Service>) {
+    let Some(service) = service.filter(|s| s.device.is_empty()) else {
+        let _ = ui.upgrade_in_event_loop(|ui| {
+            let settings = ui.global::<Settings>();
+            settings.set_service_here(false);
+            settings.set_tasks_waiting(0);
+        });
+        return;
+    };
+    let status = match service.details() {
+        Some((brain, vram, game)) => {
+            let brain = if brain.starts_with("not loaded") { "Nothing loaded: the model loads when you ask something.".to_string() } else { format!("{}{}", brain[..1].to_uppercase(), &brain[1..]) };
+            let vram = vram.map_or(String::new(), |mb| format!("\n{mb} MB of graphics memory free."));
+            let game = game.map_or(String::new(), |g| format!("\nGame mode: {g} is running."));
+            format!("{brain}{vram}{game}")
+        }
+        None => "Busy right now.".into(),
+    };
+    let tiers: Vec<String> = setup
+        .config
+        .brain
+        .tiers
+        .iter()
+        .map(|t| {
+            let mut when = Vec::new();
+            if t.min_free_vram_mb > 0 {
+                when.push(format!("with {} MB of graphics memory free", t.min_free_vram_mb));
+            }
+            if t.gpu_layers == 0 && !t.name.contains("processor") {
+                when.push("on the processor".into());
+            }
+            if t.min_free_ram_mb > 0 {
+                when.push(format!("with {} MB of memory free", t.min_free_ram_mb));
+            }
+            if !t.while_gaming {
+                when.push("not while a game runs".into());
+            }
+            let model = t.model.file_name().map_or_else(|| t.model.display().to_string(), |n| n.to_string_lossy().into_owned());
+            format!("• {} ({model}){}", t.name, if when.is_empty() { String::new() } else { format!(": {}", when.join(", ")) })
+        })
+        .collect();
+    let tiers = if tiers.is_empty() { "No models set up ([brain] tiers in the settings file).".to_string() } else { format!("Models, the first that fits is used:\n{}", tiers.join("\n")) };
+    let list = ojp_core::tasks::list();
+    let waiting = list.iter().map(|t| t.open_asks()).sum::<usize>() as i32;
+    // Newest first; finished ones only while they are recent enough to matter.
+    let rows: Vec<crate::TaskRow> = list
+        .iter()
+        .rev()
+        .take(10)
+        .map(|t| {
+            use ojp_core::tasks::State;
+            let asks: Vec<String> = t.asks.iter().filter(|a| a.yes.is_none()).map(|a| format!("• {}", a.plan)).collect();
+            crate::TaskRow {
+                id: t.id as i32,
+                title: ojp_core::tasks::short(&t.text, 90).into(),
+                state: t.state_text().into(),
+                asks: asks.join("\n").into(),
+                answer: ojp_core::tasks::short(&t.answer, 300).into(),
+                open: matches!(t.state, State::Waiting | State::Running),
+            }
+        })
+        .collect();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        let settings = ui.global::<Settings>();
+        settings.set_service_here(true);
+        settings.set_service_status(status.into());
+        settings.set_service_tiers(tiers.into());
+        settings.set_tasks(Rc::new(VecModel::from(rows)).into());
+        settings.set_tasks_waiting(waiting);
+    });
 }
 
 /// Is the service gone for longer than a restart, or a phone's Wi-Fi dropping out, takes? Counts one look.
@@ -1032,7 +1153,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
     let store = ChatStore::new(&setup.data_dir);
     let mut chat = StoredChat::new();
     show_chat(&ui, &store, &chat);
-    let mut service = connect_service(&setup, &ui, &tx, &chat);
+    let mut service = connect_service(&setup, &ui, &tx, &chat).or_else(|| start_service(&setup, &ui, &tx, &chat));
     // Looks since the service was lost, until the app's own models have stepped in.
     let mut service_lost: Option<u32> = None;
     let mut engine = if service.is_some() { None } else { load_engine(&setup, &ui) };
@@ -1081,11 +1202,15 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                         ui.global::<Chat>().set_thinking(true);
                     });
                 }
-            } else if matches!(request, Request::Devices) && engine.is_none() && lost_for(&mut service_lost) && download::missing(&setup.config).is_empty() {
-                // It is gone for longer than a restart takes: the app's own models step in.
-                engine = load_engine(&setup, &ui);
-                if let Some(engine) = engine.as_mut() {
-                    engine.set_history(chat.messages.iter().map(|m| (m.from_user, m.text.clone())));
+            } else if matches!(request, Request::Devices) && engine.is_none() && lost_for(&mut service_lost) {
+                // It is gone for longer than a restart takes: start it again. Only if that can't be done do
+                // the app's own small models step in.
+                service = start_service(&setup, &ui, &tx, &chat);
+                if service.is_none() && download::missing(&setup.config).is_empty() {
+                    engine = load_engine(&setup, &ui);
+                    if let Some(engine) = engine.as_mut() {
+                        engine.set_history(chat.messages.iter().map(|m| (m.from_user, m.text.clone())));
+                    }
                 }
             }
         }
@@ -1103,6 +1228,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 if service.as_ref().is_some_and(|s| s.id == id) {
                     service = None;
                     service_lost = Some(0);
+                    show_service(&ui, &setup, None);
                     set_state(&ui, false, Some("Lost the assistant service (ojpd); trying again".into()));
                 }
             }
@@ -1197,7 +1323,27 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 });
                 let _ = tx.send(Request::Devices);
             }
+            Request::ServiceRefresh => show_service(&ui, &setup, service.as_mut()),
+            Request::ServiceUnload => {
+                if let Some(s) = service.as_mut() {
+                    s.unload();
+                }
+                show_service(&ui, &setup, service.as_mut());
+                if let Some(status) = service.as_mut().and_then(|s| s.status()) {
+                    set_state(&ui, false, Some(status));
+                }
+            }
+            Request::TaskAction(id, what) => {
+                let Some(s) = service.as_mut() else { continue };
+                let line = format!("/{what} {id}");
+                match s.ask(&line, &mut |_| {}) {
+                    Ok(text) => push_note(&ui, text),
+                    Err(e) => push_note(&ui, format!("{line}: {e:#}")),
+                }
+                show_service(&ui, &setup, service.as_mut());
+            }
             Request::Devices => {
+                show_service(&ui, &setup, service.as_mut());
                 if ojp_core::platform::available() {
                     let text = ojp_core::tools_android::shizuku_text();
                     let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_shizuku_text(text.into()));

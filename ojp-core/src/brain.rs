@@ -338,6 +338,10 @@ impl Brain {
     /// as it arrives. Setting `stop` ends the reply early (what arrived so far is returned).
     pub fn chat(&mut self, messages: &[Value], tools: &[Value], stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
         self.prime(messages, tools, stop);
+        // Stopped while the instructions were being read in: nothing more is wanted.
+        if stop.load(Ordering::Relaxed) {
+            return Ok(Reply::default());
+        }
         let mut wrote = false;
         let first = self.chat_once(messages, tools, None, 1500, stop, &mut |t| {
             wrote = true;

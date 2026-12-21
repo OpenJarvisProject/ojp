@@ -25,6 +25,21 @@ export struct Message {
     meta: string,
 }
 
+// A task left for later (ojpd's /task), as shown in Settings.
+export struct TaskRow {
+    id: int,
+    // "Put every deadline on my todo list".
+    title: string,
+    // "done" / "waiting for a free moment" / "working on it now".
+    state: string,
+    // What waits for the user's OK, one per line; empty: nothing.
+    asks: string,
+    // The result, shortened.
+    answer: string,
+    // Not finished yet: it can be cancelled.
+    open: bool,
+}
+
 // A paired device, as shown in Settings.
 export struct Device {
     name: string,
@@ -127,6 +142,22 @@ export global Settings {
     // 2 a paired device's model whenever reachable.
     in-out property <int> brain;
     callback brain-changed(int);
+    // Desktop: the app is a window onto the assistant service (ojpd) on this computer, so its own small
+    // models aren't used. Then Settings shows ojpd's model instead of the model choice.
+    in-out property <bool> service-here;
+    // "8B loaded, using about 5600 MB of graphics memory" / "Nothing loaded: ...".
+    in-out property <string> service-status;
+    // The models ojpd can use, one per line, and when.
+    in-out property <string> service-tiers;
+    in-out property <[TaskRow]> tasks;
+    // How many things tasks want the user's OK for.
+    in-out property <int> tasks-waiting;
+    // Free the graphics card now.
+    callback service-unload();
+    // "approve", "deny" or "cancel", for this task.
+    callback task-action(int, string);
+    // The Settings page was opened: show what is current.
+    callback opened();
     // Paired devices (see ojp-core::link) and the pairing dialog's state.
     in-out property <[Device]> devices;
     // Shown while this device waits for another to enter it.
@@ -885,6 +916,20 @@ component Sidebar inherits Rectangle {
                 }
             }
         }
+        if Settings.tasks-waiting > 0: Rectangle {
+            height: 36px;
+            border-radius: Look.item;
+            background: Palette.accent-background;
+            TouchArea {
+                clicked => { root.open-settings(); }
+            }
+            Text {
+                text: Settings.tasks-waiting == 1 ? "A task needs your OK" : Settings.tasks-waiting + " task steps need your OK";
+                color: Palette.accent-foreground;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
         Rectangle {
             height: 44px;
             border-radius: Look.item;
@@ -1050,6 +1095,73 @@ component SettingsPage inherits Rectangle {
                 alignment: start;
 
                 Text { text: "OpenJarvis " + Settings.version; font-size: 0.8rem; opacity: 0.6; }
+                if Settings.service-here: VerticalLayout {
+                    spacing: 10px;
+                    Text { text: "Assistant"; font-weight: 700; color: Palette.accent-background; }
+                    Text {
+                        text: "The assistant service (ojpd) on this computer answers, with its own model, memory and tools. It picks the biggest model that fits in the free graphics memory, and makes room when a game starts.";
+                        wrap: word-wrap;
+                        font-size: 0.85rem;
+                        opacity: 0.65;
+                    }
+                    Text { text: Settings.service-status; wrap: word-wrap; font-weight: 700; }
+                    Text { text: Settings.service-tiers; wrap: word-wrap; font-size: 0.85rem; }
+                    HorizontalLayout {
+                        alignment: start;
+                        AppButton {
+                            text: "Free the graphics card now";
+                            clicked => { Settings.service-unload(); }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Palette.border; opacity: 0.4; }
+                    Text { text: "Tasks"; font-weight: 700; color: Palette.accent-background; }
+                    Text {
+                        text: "Leave a job for later in the chat: \"/task tidy up my notes\", or \"later, ...\". It is worked on when the computer is free (no game, nobody asking anything). Anything risky waits here for your OK.";
+                        wrap: word-wrap;
+                        font-size: 0.85rem;
+                        opacity: 0.65;
+                    }
+                    if Settings.tasks.length == 0: Text { text: "No tasks."; font-size: 0.85rem; }
+                    for task in Settings.tasks: Rectangle {
+                        border-radius: Look.item;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    Text { text: "#" + task.id + " " + task.title; font-weight: 700; wrap: word-wrap; }
+                                    Text { text: task.state; font-size: 0.85rem; opacity: 0.65; }
+                                }
+                                if task.open: AppButton {
+                                    text: "Cancel";
+                                    horizontal-stretch: 0;
+                                    clicked => { Settings.task-action(task.id, "cancel"); }
+                                }
+                            }
+                            if task.answer != "": Text { text: task.answer; wrap: word-wrap; font-size: 0.85rem; }
+                            if task.asks != "": Text { text: "Waiting for your OK:\n" + task.asks; wrap: word-wrap; font-size: 0.85rem; }
+                            if task.asks != "": HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                AppButton {
+                                    text: "Approve";
+                                    primary: true;
+                                    clicked => { Settings.task-action(task.id, "approve"); }
+                                }
+                                AppButton {
+                                    text: "Deny";
+                                    clicked => { Settings.task-action(task.id, "deny"); }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !Settings.service-here: VerticalLayout {
+                spacing: 14px;
                 Text { text: "Model"; font-weight: 700; color: Palette.accent-background; }
                 ChoiceRow {
                     title: "Classic (Qwen2.5)";
@@ -1072,6 +1184,7 @@ component SettingsPage inherits Rectangle {
                     text: "Download the model";
                     primary: true;
                     clicked => { Settings.download-now(); }
+                }
                 }
 
                 Rectangle { height: 1px; background: Palette.border; opacity: 0.4; }
@@ -1122,6 +1235,8 @@ component SettingsPage inherits Rectangle {
                         font-size: 0.85rem;
                         opacity: 0.65;
                     }
+                    if !Settings.service-here: VerticalLayout {
+                    spacing: 14px;
                     Text { text: "Where answers are written"; font-weight: 700; }
                     ChoiceRow {
                         title: "On this device";
@@ -1152,6 +1267,7 @@ component SettingsPage inherits Rectangle {
                         wrap: word-wrap;
                         font-size: 0.85rem;
                         opacity: 0.65;
+                    }
                     }
                     for device[i] in Settings.devices: VerticalLayout {
                         spacing: 6px;
@@ -1431,6 +1547,7 @@ export component AppWindow inherits Window {
     }
 
     in-out property <bool> show-settings;
+    changed show-settings => { if root.show-settings { Settings.opened(); } }
     // Text offered for selecting and copying (hold a message), and the delete / rename dialogs.
     property <bool> sheet-open;
     property <string> sheet-text;

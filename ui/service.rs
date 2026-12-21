@@ -138,6 +138,20 @@ impl Service {
         })
     }
 
+    /// What ojpd says about itself: what is loaded, free graphics memory, the game running.
+    pub fn details(&mut self) -> Option<(String, Option<u64>, Option<String>)> {
+        self.conn.send(&ClientMsg::Status).ok()?;
+        self.wait(|m| match m {
+            DaemonMsg::Status { brain, free_vram_mb, game } => Some((brain, free_vram_mb, game)),
+            _ => None,
+        })
+    }
+
+    /// Free the graphics card now.
+    pub fn unload(&mut self) -> bool {
+        self.conn.send(&ClientMsg::Unload).is_ok() && self.wait(|m| matches!(m, DaemonMsg::Done { .. } | DaemonMsg::Error { .. }).then_some(())).is_some()
+    }
+
     fn wait<T>(&self, mut pick: impl FnMut(DaemonMsg) -> Option<T>) -> Option<T> {
         loop {
             if let Some(t) = pick(self.replies.recv_timeout(Duration::from_secs(5)).ok()?) {
