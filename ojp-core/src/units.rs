@@ -33,7 +33,10 @@ fn temperature(unit: &str) -> Option<(&'static str, fn(f64) -> f64, fn(f64) -> f
 }
 
 pub fn convert(value: &str, from: &str, to: &str) -> Result<String> {
-    let v: f64 = value.trim().replace(',', "").parse().ok().filter(|v: &f64| v.is_finite()).with_context(|| format!("{value:?} isn't a number"))?;
+    let v: f64 = match value.trim().replace(',', "").parse().ok().filter(|v: &f64| v.is_finite()) {
+        Some(v) => v,
+        None => two_part(value, from).with_context(|| format!("{value:?} isn't a number"))?,
+    };
     let (result, a, b) = match (temperature(from), temperature(to)) {
         (Some((a, up, _)), Some((b, _, down))) => (down(up(v)), a, b),
         (None, None) => {
@@ -46,6 +49,19 @@ pub fn convert(value: &str, from: &str, to: &str) -> Result<String> {
         _ => bail!("{from} can't be converted to {to}"),
     };
     Ok(format!("{} {a} = {} {b}", short(v), short(result)))
+}
+
+/// "6 foot 2", "6'2\"", "5 ft 10 in" in feet; "5 lb 3 oz" in pounds; "11 st 4" in stone.
+fn two_part(value: &str, from: &str) -> Option<f64> {
+    let numbers: Vec<f64> = value.split(|c: char| !(c.is_ascii_digit() || c == '.')).filter(|p| !p.is_empty()).map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let &[big, small] = numbers.as_slice() else { return None };
+    let parts = match find(from).ok()?.2 {
+        "ft" => 12.0,
+        "lb" => 16.0,
+        "st" => 14.0,
+        _ => return None,
+    };
+    (small < parts).then_some(big + small / parts)
 }
 
 /// About six digits that matter, without trailing zeros.
@@ -72,6 +88,10 @@ mod tests {
         assert_eq!(c("6", "feet", "cm"), "6 ft = 182.88 cm");
         assert_eq!(c("2", "cups", "ml"), "2 cup = 473.176 ml");
         assert_eq!(c("1,000", "MB", "GB"), "1000 mb = 1 gb");
+        assert_eq!(c("6 foot 2", "foot", "cm"), "6.16667 ft = 187.96 cm");
+        assert_eq!(c("6'2\"", "ft", "cm"), "6.16667 ft = 187.96 cm");
+        assert_eq!(c("5 lb 8 oz", "lb", "kg"), "5.5 lb = 2.49476 kg");
+        assert!(c("6 foot 14", "foot", "cm").starts_with("error"));
         assert!(c("5", "kg", "miles").contains("can't be converted"));
         assert!(c("5", "dollars", "euros").contains("web_search"));
         assert!(c("5", "celsius", "kg").starts_with("error"));
