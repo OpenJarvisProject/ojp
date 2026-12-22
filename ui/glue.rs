@@ -1636,8 +1636,11 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 }
                 if setup.config.tts.enabled {
                     if tts.is_none() {
-                        // Loaded at startup was skipped; do it now.
-                        enable_tts(&mut setup, &ui, &mut tts);
+                        // Loaded at startup was skipped; do it now. If it
+                        // can't be, say so once, not after every reply.
+                        if !enable_tts(&mut setup, &ui, &mut tts) {
+                            setup.config.tts.enabled = false;
+                        }
                     }
                     if let (Some(tts), Some(reply)) = (&tts, chat.messages.last()) {
                         tts.speak(&reply.text);
