@@ -1639,6 +1639,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                         // Loaded at startup was skipped; do it now. If it
                         // can't be, say so once, not after every reply.
                         if !enable_tts(&mut setup, &ui, &mut tts) {
+                            let _ = storage::set_bool(&setup.config_path, "tts", "enabled", false);
                             setup.config.tts.enabled = false;
                         }
                     }

@@ -235,12 +235,38 @@ pub fn simplify_markdown(text: &str) -> String {
         }
         out.push(line);
     }
-    out.join("\n")
+    // A blank line between list items makes a "loose" list, which the widget
+    // draws with each number on a line of its own and the text below it.
+    // Drop those blank lines so the list is drawn tight.
+    fn is_item(line: &str) -> bool {
+        let t = line.trim_start();
+        if ["- ", "* ", "+ "].iter().any(|m| t.starts_with(m)) {
+            return true;
+        }
+        let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+        (1..=9).contains(&digits) && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
+    }
+    let mut tight: Vec<String> = Vec::with_capacity(out.len());
+    for (i, line) in out.iter().enumerate() {
+        if line.trim().is_empty() && tight.last().is_some_and(|l| is_item(l)) {
+            if out[i + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| is_item(l)) {
+                continue;
+            }
+        }
+        tight.push(line.clone());
+    }
+    tight.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::simplify_markdown;
+
+    #[test]
+    fn list_items_apart_are_drawn_together() {
+        let text = "Here:\n\n1. `get_time`: worked.\n\n2. **calc**: worked.\n\n- a\n\n- b\n\nDone.";
+        assert_eq!(simplify_markdown(text), "Here:\n\n1. `get_time`: worked.\n2. **calc**: worked.\n- a\n- b\n\nDone.");
+    }
 
     #[test]
     fn markdown_the_display_widget_refuses_is_rewritten() {

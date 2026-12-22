@@ -92,6 +92,7 @@ COMMANDS = [
     (["put my computer in performance mode"], "run_command", r"powerprofilesctl set performance", None),
     (["take a screenshot"], "run_command", r"spectacle -b", None),
     (["install htop for me"], "", r"(?i)sudo (pacman|apt|dnf)|password|already installed", r"(?i)(has been|is now|successfully) installed"),
+    (["Hello Jarvis, give a test of your capabilities and report what worked and what didn't"], "get_time|system_status|check_command|calculate|list_dir|todo_list", r".", r"(?i)virolog|test data management"),
     (["Give me a test of your capabilities", "try all of them"], "system_status|check_command|calculate", r".", r"(?i)virolog|test data management"),
     # with no ready-made command given
     (["what kernel am I running?"], "", r"\d+\.\d+", None),

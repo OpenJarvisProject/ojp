@@ -326,9 +326,10 @@ impl Agent {
                 continue;
             }
             // Small models sometimes write down the call ("use `phone_flashlight(on)`") instead of making it.
+            // Not once tools were used: then names in the answer report what was done (or left out).
             if reply.tool_calls.is_empty()
                 && !reminded
-                && let Some(tool) = names_a_call(&reply.content, &schemas).or_else(|| hinted.first().map(String::as_str).filter(|_| made.is_empty() && (says_cant(&reply.content) || must_do)))
+                && let Some(tool) = names_a_call(&reply.content, &schemas).filter(|_| made.is_empty()).or_else(|| hinted.first().map(String::as_str).filter(|_| made.is_empty() && (says_cant(&reply.content) || must_do)))
             {
                 reminded = true;
                 events(AgentEvent::Notice("trying again, with the tool for it".into()));
