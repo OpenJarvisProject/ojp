@@ -61,6 +61,7 @@ fi
 if [[ -n $models ]]; then
     mkdir -p "$data/models"
     for f in "$models"/*.gguf; do
+        [[ -e $f ]] || continue   # an empty models folder
         to=$data/models/$(basename "$f")
         if [[ -e $to && $(stat -c %s "$to") == $(stat -c %s "$f") ]]; then continue; fi
         echo "copying $(basename "$f") ..."

@@ -8,6 +8,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+# Debian's "-" starts a packaging revision and "~" sorts before the release:
+# 0.1.0-dev.1 becomes 0.1.0~dev.1, after 0.0.26 and before 0.1.0.
+VERSION=${VERSION/-/\~}
 ARCH=${ARCH:-arm64}
 case "$ARCH" in
     arm64) BIN=target/aarch64-unknown-linux-gnu/release; EXTRA_DEPS="" ;;

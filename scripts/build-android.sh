@@ -20,10 +20,19 @@ BT=$SDK/build-tools/35.0.0
 export ANDROID_HOME=$SDK ANDROID_NDK_HOME=$NDK ANDROID_NDK_ROOT=$NDK
 export ANDROID_JAR=$SDK/platforms/android-35/android.jar ANDROID_D8_JAR=$BT/lib/d8.jar
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-# Android only installs an update with a higher versionCode: 0.0.2 -> 2,
-# 0.1.0 -> 100, 1.2.3 -> 10203.
-IFS=. read -r V_MAJ V_MIN V_PAT <<< "$VERSION"
-VERSION_CODE=$((V_MAJ * 10000 + V_MIN * 100 + V_PAT))
+# Android only installs an update with a higher versionCode. Since the
+# 0.1.0 development builds (the ojpd line) it is (MAJ*10000 + MIN*100 + PAT)*100
+# plus the dev number, or plus 99 for the release itself:
+# 0.1.0-dev.1 -> 10001, 0.1.0-dev.2 -> 10002, 0.1.0 -> 10099. (The old 0.0.x
+# builds used plain MAJ*10000 + MIN*100 + PAT, so 0.0.26 was 26.)
+BASE=${VERSION%%-*}
+IFS=. read -r V_MAJ V_MIN V_PAT <<< "$BASE"
+case $VERSION in
+    *-dev.*) V_DEV=${VERSION##*-dev.} ;;
+    *-*) echo "unknown pre-release in version $VERSION"; exit 1 ;;
+    *) V_DEV=99 ;;
+esac
+VERSION_CODE=$(( (V_MAJ * 10000 + V_MIN * 100 + V_PAT) * 100 + V_DEV ))
 SRC=ojp-android/android
 OUT=ojp-android/build
 
