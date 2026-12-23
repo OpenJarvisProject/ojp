@@ -425,8 +425,14 @@ component RoundButton inherits Rectangle {
     }
 }
 
+// One message. Positioned and sized by hand, not with layouts: a wrapped text inside nested layouts reports
+// its height for the wrong width (as one long line), which made the chat shorter than what it holds, so
+// the end of it couldn't be scrolled to. Each text here gets its width set first, and its height is then
+// measured at that width.
 component Bubble inherits Rectangle {
     in property <Message> message;
+    // The width of the chat column; the user's bubble takes only what its words need of it.
+    in property <length> column;
     // Held down for half a second: the text is offered for selecting and copying.
     callback long-pressed(string);
     property <bool> fired;
@@ -435,6 +441,15 @@ component Bubble inherits Rectangle {
     // The user's words sit in a tinted bubble; replies are plain text on the page, like a document; a line
     // with only the grey part (a notice) stands alone, quieter still.
     property <bool> note: !message.from-user && message.text == "";
+    property <length> pad-x: message.from-user ? 16px : 2px;
+    property <length> pad-y: message.from-user ? 10px : 2px;
+    property <length> inner: self.width - 2 * self.pad-x;
+    property <length> text-height: message.text == "" ? 0px
+        : (!message.from-user && message.blocks.length > 0) ? math.preferred-height : txt.preferred-height;
+    property <length> gap: message.meta != "" && message.text != "" ? 6px : 0px;
+    property <length> meta-height: message.meta == "" ? 0px : meta.preferred-height;
+    width: message.from-user ? min(root.column * 0.8, txt.preferred-width + 2 * self.pad-x + 1px) : root.column;
+    height: self.pad-y * 2 + self.text-height + self.gap + self.meta-height;
     background: message.from-user ? Palette.accent-background.transparentize(78%) : transparent;
     border-radius: Look.material ? 22px : 14px;
     Timer {
@@ -446,62 +461,59 @@ component Bubble inherits Rectangle {
         }
     }
 
-    VerticalLayout {
-        padding-left: message.from-user ? 16px : 2px;
-        padding-right: message.from-user ? 16px : 2px;
-        padding-top: message.from-user ? 10px : 2px;
-        padding-bottom: message.from-user ? 10px : 2px;
-        spacing: 0px;
-        // The user's own words: `rendered` holds them as typed, with long words made breakable.
-        if message.from-user: StyledText {
-            text: message.rendered;
-            default-color: Palette.foreground;
-        }
-        if !message.from-user && message.blocks.length == 0: StyledText {
-            text: message.rendered;
-            default-color: Palette.foreground;
-            link-color: Palette.accent-background;
-        }
-        if !message.from-user && message.blocks.length > 0: VerticalLayout {
-            spacing: 6px;
-            // Each block is a row with an explicit height taken from the text laid out at the row's own width: a wrapped
-            // text inside nested layouts reports a height for the wrong width, and the bubble of a long reply with a
-            // formula ended halfway through the text (and the list could not be scrolled to the end).
-            for block in message.blocks: Rectangle {
-                // Rendered at twice the logical size; shrinks (keeping its proportions) if the bubble is narrower.
-                property <length> shown-width: min(block.image.width * 0.5px, self.width);
-                height: block.is-math ? self.shown-width * block.image.height / max(block.image.width, 1) : txt.preferred-height;
-                txt := StyledText {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    visible: !block.is-math;
-                    text: block.text;
-                    default-color: Palette.foreground;
-                    link-color: Palette.accent-background;
-                    default-font-size: block.is-math ? 1px : 16px;
-                }
-                if block.is-math: Image {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.shown-width;
-                    height: parent.height;
-                    source: block.image;
-                    colorize: Palette.foreground;
-                    image-fit: contain;
-                }
+    // The user's words as typed, or a reply as markdown; long words in both made breakable (`rendered`).
+    txt := StyledText {
+        x: root.pad-x;
+        y: root.pad-y;
+        width: root.inner;
+        visible: message.text != "" && (message.from-user || message.blocks.length == 0);
+        text: message.rendered;
+        default-color: Palette.foreground;
+        link-color: Palette.accent-background;
+    }
+    // A reply with display math: pieces of text and pictures of formulas, each row with an explicit height.
+    math := VerticalLayout {
+        x: root.pad-x;
+        y: root.pad-y;
+        width: root.inner;
+        visible: !message.from-user && message.blocks.length > 0;
+        spacing: 6px;
+        for block in message.blocks: Rectangle {
+            // Rendered at twice the logical size; shrinks (keeping its proportions) if the bubble is narrower.
+            property <length> shown-width: min(block.image.width * 0.5px, self.width);
+            height: block.is-math ? self.shown-width * block.image.height / max(block.image.width, 1) : block-text.preferred-height;
+            block-text := StyledText {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                visible: !block.is-math;
+                text: block.text;
+                default-color: Palette.foreground;
+                link-color: Palette.accent-background;
+                default-font-size: block.is-math ? 1px : 16px;
+            }
+            if block.is-math: Image {
+                x: 0px;
+                y: 0px;
+                width: parent.shown-width;
+                height: parent.height;
+                source: block.image;
+                colorize: Palette.foreground;
+                image-fit: contain;
             }
         }
-        if message.meta != "" && !root.note: Rectangle { height: 6px; }
-        // Not inside an `if` (see SettingRow): a conditional wrapped Text reports the wrong height.
-        Text {
-            text: message.meta;
-            wrap: word-wrap;
-            font-size: self.text == "" ? 1px : 0.78rem;
-            color: Palette.foreground;
-            opacity: root.note ? 0.6 : 0.45;
-            horizontal-alignment: root.note ? center : left;
-        }
+    }
+    meta := Text {
+        x: root.pad-x;
+        y: root.pad-y + root.text-height + root.gap;
+        width: root.inner;
+        visible: message.meta != "";
+        text: message.meta;
+        wrap: word-wrap;
+        font-size: 0.78rem;
+        color: Palette.foreground;
+        opacity: root.note ? 0.6 : 0.45;
+        horizontal-alignment: root.note ? center : left;
     }
     press := TouchArea { }
 }
@@ -615,16 +627,16 @@ component ChatPage inherits Rectangle {
                 for message in Chat.messages: VerticalLayout {
                     // The assistant's empty bubble that waits for the first word is not drawn: the thinking
                     // indicator under the list stands in for it.
-                    if message.from-user || message.text != "" || message.meta != "": HorizontalLayout {
-                        // One column, at most `Look.column` wide and centred, as in a document; the user's
-                        // words are a bubble on the right that is only as wide as they need.
-                        padding-left: root.side;
-                        padding-right: root.side;
-                        padding-top: message.from-user ? 10px : 4px;
-                        padding-bottom: 4px;
-                        alignment: message.from-user ? end : stretch;
-                        Bubble {
-                            max-width: message.from-user ? (list.visible-width - 2 * root.side) * 0.8 : 100000px;
+                    // One column, at most `Look.column` wide and centred, as in a document; the user's words
+                    // are a bubble on the right that is only as wide as they need. The row's height comes from
+                    // the bubble's, which measures its texts at their real width (see Bubble).
+                    if message.from-user || message.text != "" || message.meta != "": Rectangle {
+                        property <length> top: message.from-user ? 10px : 4px;
+                        height: bubble.height + self.top + 4px;
+                        bubble := Bubble {
+                            column: list.visible-width - 2 * root.side;
+                            x: message.from-user ? parent.width - root.side - self.width : root.side;
+                            y: parent.top;
                             message: message;
                             long-pressed(text) => { root.show-text(text); }
                         }
