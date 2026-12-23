@@ -106,14 +106,14 @@ fn run() -> Result<()> {
             "ojpc [message]          talk to the ojpd assistant (no message: interactive)\n\
              ojpc --status | --unload | --watch\n\
              ojpc --to DEVICE ...    use the daemon on a paired device (or OJPC_TO=DEVICE; --port N if not 47610)\n\
-             ojpc --join CODE [ip:port]   pair with a device running `ojpd --pair`"
+             ojpc --join CODE [ip[:port]] pair with a device running `ojpd --pair`"
         );
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("--join") {
-        let code = args.get(1).ok_or_else(|| anyhow!("usage: ojpc --join CODE [ip:port]"))?;
-        let addr = args.get(2).map(|a| a.parse()).transpose().map_err(|e| anyhow!("{e}: give the address as ip:port"))?;
-        let name = Connection::join(code, addr)?;
+        let typed = args[1..].join(" ");
+        let (code, addr) = ojp_core::link::pair::code_and_address(&typed).map_err(|e| anyhow!("{e} (usage: ojpc --join CODE [ip[:port]])"))?;
+        let name = Connection::join(&code, addr)?;
         println!("Paired with {name}. Talk to its assistant with:  ojpc --to {name}");
         return Ok(());
     }

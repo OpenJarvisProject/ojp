@@ -10,7 +10,8 @@
 # Needs: Android SDK (platform 35, build-tools 35), NDK, JDK 17+,
 # cargo-ndk, rustup target aarch64-linux-android.
 # Signs with $OJP_KEYSTORE (default ~/.android/ojp-debug.keystore, created
-# on first run, password "android"). Use your own keystore for releases.
+# on first run, password "android"). Releases: OJP_KEYSTORE=<release key>
+# OJP_KEYSTORE_PASS_FILE=<file holding its password>.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -74,6 +75,9 @@ if [[ ! -f "$KS" ]]; then
     keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias ojp \
         -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=OJP debug" >/dev/null
 fi
-"$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --out ojp.apk "$OUT/aligned.apk"
+# A release key's password is read from a file ($OJP_KEYSTORE_PASS_FILE), never written here.
+PASS=pass:android
+[[ -z "${OJP_KEYSTORE_PASS_FILE:-}" ]] || PASS=file:$OJP_KEYSTORE_PASS_FILE
+"$BT/apksigner" sign --ks "$KS" --ks-pass "$PASS" --out ojp.apk "$OUT/aligned.apk"
 "$BT/apksigner" verify ojp.apk
 echo "built $(du -h ojp.apk | cut -f1) ojp.apk"

@@ -633,10 +633,10 @@ fn ask_service(service: &mut Service, ui: &slint::Weak<AppWindow>, text: &str) -
             set_stage(ui, format!("Using {call}"));
             meta.push(call);
         }
-        DaemonMsg::ToolResult { ok, .. } => {
+        DaemonMsg::ToolResult { ok, text } => {
             set_stage(ui, "Thinking about what that says".into());
             if !ok && let Some(last) = meta.last_mut() {
-                last.push_str(" (didn't work)");
+                last.push_str(if text == "declined" { " (you said no)" } else { " (didn't work)" });
             }
         }
         DaemonMsg::Ask { question } => {
@@ -903,10 +903,16 @@ fn load_engine(setup: &Setup, ui: &slint::Weak<AppWindow>) -> Option<Engine> {
             ui,
             true,
             format!(
-                "OpenJarvis needs to download its AI models once: {}. They stay on this device, and \
-                 everything runs offline after that.{}",
+                "To answer by itself, OpenJarvis needs to download its AI models once: {}. They stay on this \
+                 device, and everything runs offline after that.{}{}",
                 parts.join(" and "),
-                if choose { " Where should they be stored?" } else { "" }
+                if choose { " Where should they be stored?" } else { "" },
+                if ojp_core::tools::phone_mode() {
+                    "\n\nOr skip this and use your computer's assistant: run `ojpd --pair` on the computer, then \
+                     Settings > Devices here."
+                } else {
+                    ""
+                }
             ),
             -1.0,
         );
@@ -1109,7 +1115,7 @@ fn pair_in_background(ui: slint::Weak<AppWindow>, send: impl Fn(Request) + Send 
                 let shown = offer.code.clone();
                 let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_pair_code(shown.into()));
             }),
-            Some(code) => link::pair::join(&me, code, DEFAULT_PORT, None),
+            Some(typed) => link::pair::code_and_address(typed).and_then(|(code, addr)| link::pair::join(&me, &code, DEFAULT_PORT, addr)),
         });
         let message = match result {
             // A computer running ojpd: use its assistant from now on. It may need a moment to save the pairing.

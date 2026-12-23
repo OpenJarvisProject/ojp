@@ -126,6 +126,24 @@ pub fn host(me: &Identity, my_port: u16, timeout: Duration, announce: &mut dyn F
     bail!("nobody entered the code in time")
 }
 
+/// What was typed into a pairing box: the code, and optionally where the other device is ("CODE",
+/// "CODE 100.80.1.2", "CODE 192.168.1.5:47620", "CODE [fd7a::1]"); without a port, the pairing port.
+/// An address is needed where the other device can't be found by looking around the local network:
+/// through a VPN, or from an emulator.
+pub fn code_and_address(typed: &str) -> Result<(String, Option<SocketAddr>)> {
+    let mut words = typed.split_whitespace();
+    let code = words.next().context("type the code shown on the other device")?.to_string();
+    let Some(at) = words.next() else { return Ok((code, None)) };
+    if words.next().is_some() {
+        bail!("give the code, then at most one address");
+    }
+    let addr = at
+        .parse::<SocketAddr>()
+        .or_else(|_| at.trim_matches(['[', ']']).parse::<std::net::IpAddr>().map(|ip| SocketAddr::new(ip, PAIR_PORT)))
+        .map_err(|_| anyhow::anyhow!("{at:?} isn't an address: give it as an IP, like 192.168.1.5 or 100.80.1.2, optionally with :port"))?;
+    Ok((code, Some(addr)))
+}
+
 /// Enter the code shown on the other device. Finds it on the network unless `addr` is given.
 pub fn join(me: &Identity, code: &str, my_port: u16, addr: Option<SocketAddr>) -> Result<Peer> {
     if digits(code).len() != 8 {
@@ -167,6 +185,15 @@ pub fn join(me: &Identity, code: &str, my_port: u16, addr: Option<SocketAddr>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_may_come_with_an_address() {
+        assert_eq!(code_and_address(" 1234-5678 ").unwrap(), ("1234-5678".into(), None));
+        assert_eq!(code_and_address("1234-5678 100.80.1.2").unwrap().1, Some("100.80.1.2:47620".parse().unwrap()));
+        assert_eq!(code_and_address("1234-5678 192.168.1.5:47621").unwrap().1, Some("192.168.1.5:47621".parse().unwrap()));
+        assert_eq!(code_and_address("1234-5678 [fd7a::1]").unwrap().1, Some("[fd7a::1]:47620".parse().unwrap()));
+        assert!(code_and_address("1234-5678 my-pc").is_err() && code_and_address("").is_err());
+    }
 
     #[test]
     fn right_code_pairs_wrong_code_does_not() {

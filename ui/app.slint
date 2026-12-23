@@ -448,7 +448,9 @@ component Bubble inherits Rectangle {
         : (!message.from-user && message.blocks.length > 0) ? math.preferred-height : txt.preferred-height;
     property <length> gap: message.meta != "" && message.text != "" ? 6px : 0px;
     property <length> meta-height: message.meta == "" ? 0px : meta.preferred-height;
-    width: message.from-user ? min(root.column * 0.8, txt.preferred-width + 2 * self.pad-x + 1px) : root.column;
+    // A little more than the words measure: at a phone's screen scaling, the exact width rounded down and
+    // a one-word message counted as wrapping onto a second line.
+    width: message.from-user ? min(root.column * 0.8, txt.preferred-width + 2 * self.pad-x + 6px) : root.column;
     height: self.pad-y * 2 + self.text-height + self.gap + self.meta-height;
     background: message.from-user ? Palette.accent-background.transparentize(78%) : transparent;
     border-radius: Look.material ? 22px : 14px;
@@ -1466,7 +1468,7 @@ component SettingsPage inherits Rectangle {
                     HorizontalLayout {
                         spacing: 8px;
                         code-input := AppField {
-                            placeholder-text: "Code from the other device";
+                            placeholder-text: "Code, and address if needed";
                             horizontal-stretch: 1;
                         }
                         AppButton {
