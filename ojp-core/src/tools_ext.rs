@@ -69,7 +69,7 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
 
 /// `root`: the folder (home or a configured one) the path was reached through. Outside home the secret
 /// folders count at any depth: a mounted disk may hold an old home folder.
-fn is_secret(path: &Path, root: &Path) -> bool {
+pub(crate) fn is_secret(path: &Path, root: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(root) else { return true };
     if SECRET_PATHS.iter().any(|s| rel.starts_with(s)) {
         return true;
@@ -509,7 +509,7 @@ fn http_get_within(url: &str, limit: Duration) -> Result<String> {
         check_public_url(&url)?;
         let left = limit.checked_sub(started.elapsed()).filter(|d| !d.is_zero()).context("that page took too long")?;
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(left)).max_redirects(0).max_redirects_will_error(false).build().into();
-        let mut response = agent.get(&url).header("User-Agent", USER_AGENT).call().context("couldn't reach that page")?;
+        let mut response = agent.get(&url).header("User-Agent", USER_AGENT).call().map_err(|e| anyhow::anyhow!("couldn't reach that page: {}", why_unreachable(&e)))?;
         if response.status().is_redirection() {
             let to = response.headers().get("location").and_then(|l| l.to_str().ok()).context("that page moved without saying where")?;
             url = join_url(&url, to);
@@ -553,12 +553,101 @@ fn get_page(url: &str) -> Result<String> {
     Ok(body)
 }
 
+/// What went wrong when a site couldn't be reached, in words the model can pass on.
+fn why_unreachable(e: &ureq::Error) -> String {
+    use std::io::ErrorKind;
+    let hung_up = "the site hung up while the secure (HTTPS) connection was being set up. Its server or reverse proxy \
+        isn't set up to serve this address, or it turns away programs";
+    match e {
+        ureq::Error::StatusCode(code) => {
+            let meaning = match code {
+                401 | 403 => "it needs a login or refuses this visitor",
+                404 | 410 => "there is no such page",
+                429 => "too many visits; try later",
+                502 | 504 => "the site's reverse proxy couldn't reach the program behind it",
+                503 => "the site is down or overloaded for now",
+                500..=599 => "the site itself failed",
+                _ => "the site refused",
+            };
+            format!("the site answered with error {code}: {meaning}")
+        }
+        ureq::Error::HostNotFound => "no site has that name (it isn't in DNS)".into(),
+        ureq::Error::Timeout(_) => "the site didn't answer in time".into(),
+        ureq::Error::ConnectionFailed => "nothing answered at that address (refused or unreachable)".into(),
+        ureq::Error::Io(io) => match io.kind() {
+            ErrorKind::ConnectionRefused => "the site's computer refused the connection (nothing listens there)".into(),
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => hung_up.into(),
+            ErrorKind::TimedOut => "the site didn't answer in time".into(),
+            ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => "this computer has no route to that site".into(),
+            _ => {
+                let text = io.to_string();
+                let lower = text.to_lowercase();
+                if lower.contains("lookup address") || lower.contains("name or service not known") || lower.contains("no address associated") {
+                    "no site has that name (it isn't in DNS)".into()
+                } else if lower.contains("certificate") {
+                    let reason = ["expired", "not valid for name", "unknown issuer", "self-signed", "revoked"].iter().find(|r| lower.contains(*r));
+                    format!("the site's security certificate isn't valid{}", reason.map_or(String::new(), |r| format!(" ({r})")))
+                } else {
+                    format!("network error: {text}")
+                }
+            }
+        },
+        ureq::Error::Rustls(tls) => {
+            let tls = tls.to_string();
+            if tls.to_lowercase().contains("certificate") {
+                format!("the site's security certificate isn't valid ({tls})")
+            } else {
+                format!("the secure (HTTPS) connection failed: {tls}")
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The text of `<title>` and the description meta tag, for pages with no text of their own.
+fn page_title(html: &str) -> (Option<String>, Option<String>) {
+    let lower = html.to_lowercase();
+    let title = lower.find("<title").and_then(|at| {
+        let start = at + lower[at..].find('>')? + 1;
+        let end = start + lower[start..].find("</title")?;
+        Some(html_to_text(&html[start..end])).filter(|t| !t.is_empty())
+    });
+    let description = lower.match_indices("<meta").find_map(|(at, _)| {
+        let end = at + lower[at..].find('>')?;
+        let tag = &lower[at..end];
+        if !tag.contains("name=\"description\"") && !tag.contains("property=\"og:description\"") {
+            return None;
+        }
+        let from = at + tag.find("content=\"")? + 9;
+        let to = from + html[from..].find('"')?;
+        Some(html_to_text(&html[from..to])).filter(|t| !t.is_empty())
+    });
+    (title, description)
+}
+
 pub fn web_fetch(url: &str) -> Result<String> {
     require_internet()?;
     let body = http_get(url.trim())?;
     let text = html_to_text(&body);
     if text.is_empty() {
-        bail!("that page has no readable text");
+        let (title, description) = page_title(&body);
+        let scripted = body.to_lowercase().contains("<script");
+        if title.is_none() && description.is_none() && !scripted {
+            bail!("that page is empty: the site sent nothing to read");
+        }
+        let mut found = String::new();
+        if let Some(title) = title {
+            found.push_str(&format!("Its title is \"{title}\". "));
+        }
+        if let Some(description) = description {
+            found.push_str(&format!("It describes itself as: {description}. "));
+        }
+        if scripted {
+            found.push_str("The rest of the page is drawn by JavaScript in a browser (it is a web app), so fetching it gives only an empty frame: what it shows can't be read this way.");
+        } else {
+            found.push_str("It has no other text.");
+        }
+        return Ok(format!("{url}:\n{found}"));
     }
     Ok(format!("{url}:\n{}", clip(&text, 3500)))
 }
@@ -908,6 +997,22 @@ pub(crate) mod tests {
     }
 
     use crate::TEST_ENV as ENV;
+
+    #[test]
+    fn a_page_made_by_javascript_says_so() {
+        let html = r#"<!doctype html><html><head><title>girust</title><meta name="description" content="A forge"><script type="module" src="/a.js"></script></head><body><div id="app"></div></body></html>"#;
+        assert_eq!(page_title(html), (Some("girust".into()), Some("A forge".into())));
+    }
+
+    /// Needs the internet; shows what each kind of failure turns into.
+    #[test]
+    #[ignore]
+    fn unreachable_sites_are_explained() {
+        set_policy(Policy { internet: true });
+        for url in std::env::var("OJP_TEST_URLS").unwrap_or_default().split_whitespace() {
+            println!("{url} -> {:?}", web_fetch(url));
+        }
+    }
 
     pub(crate) fn fake_home() -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
         let guard = ENV.lock().unwrap_or_else(|e| e.into_inner());

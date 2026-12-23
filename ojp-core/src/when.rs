@@ -24,7 +24,7 @@ fn days(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// Year, month and day of a day since 1970.
-fn date(day: i64) -> (i64, i64, i64) {
+pub(crate) fn date(day: i64) -> (i64, i64, i64) {
     let z = day + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;

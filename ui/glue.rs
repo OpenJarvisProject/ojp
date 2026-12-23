@@ -255,7 +255,7 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
     let start = {
         let (send, messages, weak) = (send.clone(), messages.clone(), ui.as_weak());
         Rc::new(move |text: slint::SharedString| {
-            messages.push(Message { from_user: true, text: text.clone(), ..Default::default() });
+            messages.push(shown(Message { from_user: true, text: text.clone(), ..Default::default() }));
             messages.push(Message::default());
             if let Some(ui) = weak.upgrade() {
                 ui.global::<Chat>().set_busy(true);
@@ -655,8 +655,23 @@ fn ask_service(service: &mut Service, ui: &slint::Weak<AppWindow>, text: &str) -
 
 /// Markdown for display, with LaTeX math turned into Unicode first.
 fn render(text: &str) -> StyledText {
-    let text = ojp_core::format::simplify_markdown(&ojp_core::format::latex_to_unicode(text));
+    let text = ojp_core::format::breakable(&ojp_core::format::simplify_markdown(&ojp_core::format::latex_to_unicode(text)));
     StyledText::from_markdown(&text).unwrap_or_else(|_| StyledText::from_plain_text(&text))
+}
+
+/// Fill in how a message is drawn from its text: replies as markdown, the user's own words as typed, and
+/// long words in both and in the grey line made breakable, so nothing is wider than the window.
+fn shown(mut m: Message) -> Message {
+    if m.from_user {
+        m.rendered = StyledText::from_plain_text(&ojp_core::format::breakable(&m.text));
+    } else {
+        m.rendered = render(&m.text);
+        m.blocks = blocks(&m.text);
+    }
+    if m.meta.chars().count() >= 24 {
+        m.meta = ojp_core::format::breakable(&m.meta).into();
+    }
+    m
 }
 
 thread_local! {
@@ -714,12 +729,12 @@ fn blocks(text: &str) -> ModelRc<Block> {
 }
 
 fn reply(text: &str, meta: &str) -> Message {
-    Message { text: text.into(), rendered: render(text), blocks: blocks(text), meta: meta.into(), ..Default::default() }
+    shown(Message { text: text.into(), meta: meta.into(), ..Default::default() })
 }
 
 fn to_message(m: &StoredMessage) -> Message {
     if m.from_user {
-        Message { from_user: true, text: m.text.as_str().into(), meta: m.meta.as_str().into(), ..Default::default() }
+        shown(Message { from_user: true, text: m.text.as_str().into(), meta: m.meta.as_str().into(), ..Default::default() })
     } else {
         reply(&m.text, &m.meta)
     }
@@ -734,9 +749,7 @@ fn edit_last(ui: &slint::Weak<AppWindow>, edit: impl FnOnce(&mut Message) + Send
             && let Some(mut message) = messages.row_data(last)
         {
             edit(&mut message);
-            message.rendered = render(&message.text);
-            message.blocks = blocks(&message.text);
-            messages.set_row_data(last, message);
+            messages.set_row_data(last, shown(message));
         }
     });
 }
@@ -787,7 +800,7 @@ fn push_message(ui: &slint::Weak<AppWindow>, text: String, meta: &'static str) {
 
 /// A small grey line on its own.
 fn push_note(ui: &slint::Weak<AppWindow>, meta: String) {
-    push_row(ui, move || Message { meta: meta.into(), ..Default::default() });
+    push_row(ui, move || shown(Message { meta: meta.into(), ..Default::default() }));
 }
 
 /// Like `push_message`, for something that came by itself: a question just sent and the empty reply that

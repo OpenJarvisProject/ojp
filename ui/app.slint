@@ -15,8 +15,8 @@ export struct Message {
     from-user: bool,
     // Raw text, as typed or as streamed from the model.
     text: string,
-    // Assistant replies rendered from `text` (markdown; LaTeX math turned
-    // into Unicode by ojp-core::format) by the Rust side.
+    // How `text` is drawn, filled in by the Rust side: replies as markdown (LaTeX
+    // math turned into Unicode by ojp-core::format), the user's words as typed.
     rendered: styled-text,
     // Only when the reply has display math: the pieces to show instead of
     // `rendered`.
@@ -214,6 +214,8 @@ export global Look {
     out property <length> small: Settings.material ? 14px : 8px;
     out property <length> dialog: Settings.material ? 28px : 16px;
     out property <length> field: Settings.material ? 28px : 14px;
+    // How wide the chat may get: about 90 characters a line.
+    out property <length> column: 820px;
 }
 
 // The platform's button, or a pill in the Material look.
@@ -394,6 +396,35 @@ component IconButton inherits Rectangle {
     }
 }
 
+// A round button with an icon (send, stop), 44px like the text box beside it.
+component RoundButton inherits Rectangle {
+    in property <image> icon;
+    // Said by screen readers, and shown when hovered.
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    accessible-role: button;
+    accessible-label: root.label;
+    background: !root.enabled ? Palette.control-background
+        : root.primary ? (touch.pressed ? Palette.accent-background.darker(20%) : touch.has-hover ? Palette.accent-background.brighter(10%) : Palette.accent-background)
+        : (touch.pressed ? Palette.border : Palette.control-background);
+    Image {
+        source: root.icon;
+        width: 22px;
+        height: 22px;
+        colorize: !root.enabled ? Palette.foreground.transparentize(60%) : root.primary ? Palette.accent-foreground : Palette.foreground;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
 component Bubble inherits Rectangle {
     in property <Message> message;
     // Held down for half a second: the text is offered for selecting and copying.
@@ -401,8 +432,11 @@ component Bubble inherits Rectangle {
     property <bool> fired;
     property <bool> down: press.pressed;
     changed down => { if (!self.down) { self.fired = false; } }
-    background: message.from-user ? Palette.accent-background : Palette.alternate-background;
-    border-radius: Look.card;
+    // The user's words sit in a tinted bubble; replies are plain text on the page, like a document; a line
+    // with only the grey part (a notice) stands alone, quieter still.
+    property <bool> note: !message.from-user && message.text == "";
+    background: message.from-user ? Palette.accent-background.transparentize(78%) : transparent;
+    border-radius: Look.material ? 22px : 14px;
     Timer {
         interval: 500ms;
         running: root.down && !root.fired;
@@ -413,14 +447,15 @@ component Bubble inherits Rectangle {
     }
 
     VerticalLayout {
-        padding: 10px;
+        padding-left: message.from-user ? 16px : 2px;
+        padding-right: message.from-user ? 16px : 2px;
+        padding-top: message.from-user ? 10px : 2px;
+        padding-bottom: message.from-user ? 10px : 2px;
         spacing: 0px;
-        Text {
-            text: message.from-user ? message.text : "";
-            wrap: word-wrap;
-            color: Palette.accent-foreground;
-            // An empty Text still takes a line; at 1px it takes next to nothing.
-            font-size: self.text == "" ? 1px : 1rem;
+        // The user's own words: `rendered` holds them as typed, with long words made breakable.
+        if message.from-user: StyledText {
+            text: message.rendered;
+            default-color: Palette.foreground;
         }
         if !message.from-user && message.blocks.length == 0: StyledText {
             text: message.rendered;
@@ -457,14 +492,15 @@ component Bubble inherits Rectangle {
                 }
             }
         }
-        if message.meta != "": Rectangle { height: 4px; }
+        if message.meta != "" && !root.note: Rectangle { height: 6px; }
         // Not inside an `if` (see SettingRow): a conditional wrapped Text reports the wrong height.
         Text {
             text: message.meta;
             wrap: word-wrap;
-            font-size: self.text == "" ? 1px : 0.8rem;
-            color: message.from-user ? Palette.accent-foreground : Palette.foreground;
-            opacity: 0.6;
+            font-size: self.text == "" ? 1px : 0.78rem;
+            color: Palette.foreground;
+            opacity: root.note ? 0.6 : 0.45;
+            horizontal-alignment: root.note ? center : left;
         }
     }
     press := TouchArea { }
@@ -476,6 +512,8 @@ component ChatPage inherits Rectangle {
     // The chat list is always visible beside the chat, so no menu button.
     in property <bool> docked;
     background: Palette.background;
+    // Space on each side of the chat column, so lines don't run the width of a big window.
+    out property <length> side: max(14px, (self.width - Look.column) / 2);
 
     // Seconds since the current answer started, counted while `Chat.thinking`.
     property <int> think-secs;
@@ -535,18 +573,28 @@ component ChatPage inherits Rectangle {
                     progress: Chat.load-progress;
                 }
             }
-            AppButton {
+            // Beside the chat list there is one already.
+            if !root.docked: AppButton {
                 text: "New chat";
                 enabled: !Chat.busy || Chat.thinking;
                 clicked => { Chat.clear(); }
             }
         }
+        Rectangle {
+            height: 1px;
+            background: Palette.border;
+            opacity: 0.5;
+            vertical-stretch: 0;
+        }
 
         // Not a ListView: a ListView only instantiates visible rows and
         // re-estimates its height while scrolling, which the auto-scroll
         // below then mistook for new content (you couldn't scroll up).
+        Rectangle {
+        vertical-stretch: 1;
         list := ScrollView {
-            vertical-stretch: 1;
+            width: parent.width;
+            height: parent.height;
             // Follow new text only while the user is at the bottom; scrolling
             // up to read older messages stops following.
             property <bool> follow: true;
@@ -559,6 +607,8 @@ component ChatPage inherits Rectangle {
                 }
             }
             VerticalLayout {
+                // Never wider than the window: a reply too wide for it would make the whole chat scroll sideways.
+                width: list.visible-width;
                 padding-top: 4px;
                 padding-bottom: 4px;
                 alignment: start;
@@ -566,13 +616,15 @@ component ChatPage inherits Rectangle {
                     // The assistant's empty bubble that waits for the first word is not drawn: the thinking
                     // indicator under the list stands in for it.
                     if message.from-user || message.text != "" || message.meta != "": HorizontalLayout {
-                        // Indent from the opposite side so user and assistant
-                        // messages read as two columns.
-                        padding-left: message.from-user ? 56px : 12px;
-                        padding-right: message.from-user ? 12px : 56px;
-                        padding-top: 4px;
+                        // One column, at most `Look.column` wide and centred, as in a document; the user's
+                        // words are a bubble on the right that is only as wide as they need.
+                        padding-left: root.side;
+                        padding-right: root.side;
+                        padding-top: message.from-user ? 10px : 4px;
                         padding-bottom: 4px;
+                        alignment: message.from-user ? end : stretch;
                         Bubble {
+                            max-width: message.from-user ? (list.visible-width - 2 * root.side) * 0.8 : 100000px;
                             message: message;
                             long-pressed(text) => { root.show-text(text); }
                         }
@@ -581,10 +633,54 @@ component ChatPage inherits Rectangle {
             }
         }
 
+        // A new chat: a greeting and a few things to try, which send themselves when clicked.
+        if Chat.messages.length == 0 && !Chat.download-needed: VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+            alignment: center;
+            padding-left: root.side;
+            padding-right: root.side;
+            spacing: 18px;
+            Text {
+                text: "How can I help?";
+                font-size: 1.7rem;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+            for idea in Platform.os == OperatingSystemType.android
+                ? ["What's on my to-do list?", "Remind me in 20 minutes to take a break", "What can you do?"]
+                : ["What's on my to-do list?", "Remind me in 20 minutes to take a break", "What's using the most memory right now?", "Make an index of my Downloads folder"]: HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    max-width: 420px;
+                    preferred-width: idea-text.preferred-width + 36px;
+                    height: 42px;
+                    border-radius: 21px;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    background: idea-touch.pressed ? Palette.control-background : idea-touch.has-hover ? Palette.alternate-background : transparent;
+                    idea-text := Text {
+                        text: idea;
+                        font-size: 0.95rem;
+                        opacity: 0.85;
+                        overflow: elide;
+                        width: parent.width - 36px;
+                        horizontal-alignment: center;
+                    }
+                    idea-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        enabled: !Chat.busy;
+                        clicked => { Chat.send(idea); }
+                    }
+                }
+            }
+        }
+        }
+
         // While the assistant works: a spinner, how long it has been at it, and what it is doing now.
         if Chat.thinking: HorizontalLayout {
-            padding-left: 18px;
-            padding-right: 18px;
+            padding-left: root.side + 2px;
+            padding-right: root.side;
             padding-top: 2px;
             padding-bottom: 2px;
             spacing: 10px;
@@ -667,19 +763,31 @@ component ChatPage inherits Rectangle {
             }
         }
 
-        if Chat.question != "": VerticalLayout {
-            padding: 12px;
-            spacing: 8px;
+        // Asked before something is changed: a card that stands out, with the exact action.
+        if Chat.question != "": HorizontalLayout {
+            padding-left: root.side;
+            padding-right: root.side;
+            padding-top: 6px;
             vertical-stretch: 0;
+            Rectangle {
+            background: Palette.alternate-background;
+            border-radius: Look.material ? 20px : 12px;
+            border-width: 1px;
+            border-color: Palette.accent-background.transparentize(50%);
+            VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
             Text {
                 text: Chat.question;
                 wrap: word-wrap;
+                font-weight: 600;
             }
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
                 AppButton {
                     text: "Yes";
+                    primary: true;
                     clicked => { Chat.answer(true); }
                 }
                 AppButton {
@@ -687,10 +795,12 @@ component ChatPage inherits Rectangle {
                     clicked => { Chat.answer(false); }
                 }
             }
+            }
+            }
         }
         if Chat.queued.length > 0: VerticalLayout {
-            padding-left: 16px;
-            padding-right: 16px;
+            padding-left: root.side + 2px;
+            padding-right: root.side;
             spacing: 2px;
             vertical-stretch: 0;
             for waiting[i] in Chat.queued: Rectangle {
@@ -718,7 +828,10 @@ component ChatPage inherits Rectangle {
         }
 
         HorizontalLayout {
-            padding: 10px;
+            padding-left: root.side;
+            padding-right: root.side;
+            padding-top: 8px;
+            padding-bottom: 12px;
             spacing: 8px;
             vertical-stretch: 0;
             // A box that grows with what is typed (up to about six lines), then scrolls.
@@ -786,12 +899,19 @@ component ChatPage inherits Rectangle {
                     primary: true;
                     clicked => { root.submit(); }
                 }
-                if Chat.thinking: AppButton {
+                if Chat.thinking && input.text == "" && input.preedit-text == "": RoundButton {
+                    icon: @image-url("../assets/stop.svg");
+                    label: "Stop";
+                    clicked => { Chat.stop(); }
+                }
+                if Chat.thinking && (input.text != "" || input.preedit-text != ""): AppButton {
                     text: "Stop";
                     clicked => { Chat.stop(); }
                 }
-                if !Chat.busy: AppButton {
-                    text: "Send";
+                if !Chat.busy: RoundButton {
+                    icon: @image-url("../assets/send.svg");
+                    label: "Send";
+                    primary: true;
                     enabled: input.text != "" || input.preedit-text != "";
                     clicked => { root.submit(); }
                 }
@@ -818,7 +938,6 @@ component Sidebar inherits Rectangle {
         }
         AppButton {
             text: "New chat";
-            primary: true;
             enabled: !Chat.busy || Chat.thinking;
             clicked => {
                 Chat.clear();

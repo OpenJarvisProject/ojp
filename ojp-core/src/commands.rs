@@ -67,7 +67,8 @@ const ASKS_A_SERVICE: &[&str] = &[
 /// read-only service, which would stop it if this list were wrong.
 const LOOKERS: &[&str] = &[
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "fd", "du", "df", "free", "ps", "uptime", "uname", "lscpu", "lsblk", "lspci", "lsusb", "file", "stat", "date", "whoami", "id", "pwd", "which",
-    "sort", "uniq", "cut", "tr", "tree", "sensors", "nproc", "hostname", "findmnt", "lsmod",
+    "sort", "uniq", "cut", "tr", "tree", "sensors", "nproc", "hostname", "findmnt", "lsmod", "ffprobe", "mediainfo", "pdfinfo",
+    "md5sum", "sha256sum",
 ];
 
 /// Is `command` one that only looks at things, going by its words?
@@ -345,6 +346,7 @@ const RECIPES: &[Recipe] = &[
     Recipe { words: &["using the most", "uses the most", "eating my", "hogging", "most memory", "most ram", "most cpu", "slow"], program: "ps", how: "check_command `ps -eo comm,%cpu,rss --sort=-rss | head -15` for memory (rss is in KB), `--sort=-%cpu` for the processor" },
     Recipe { words: &["taking up space", "taking up the most", "biggest", "largest", "disk space", "using space"], program: "du", how: "check_command `du -xh --max-depth=1 ~ 2>/dev/null | sort -rh | head -15`" },
     Recipe { words: &["usb"], program: "cat", how: "check_command `cat /sys/bus/usb/devices/*/product`" },
+    Recipe { words: &["metadata", "duration", "video resolution", "codec", "frame rate", "how long is the video", "how long is that video"], program: "ffprobe", how: "check_command `ffprobe -v error -show_entries format=duration,size,bit_rate:stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels:format_tags -of default=noprint_wrappers=1 'PATH'` (for a video, a song or a picture)" },
     Recipe { words: &["how big", "how large", "size of"], program: "du", how: "check_command `du -sh PATH`" },
     Recipe { words: &["changed last", "last changed", "modified last", "last modified", "recently changed", "newest file", "latest file", "most recent file"], program: "find", how: "check_command `find ~ -type f -not -path '*/.*' -printf '%TF %TH:%TM  %p\\n' | sort -r | head`" },
     Recipe { words: &["rename", "move "], program: "mv", how: "run_command `mv -n 'OLD' 'NEW'` (rename or move; never trash_file for this)" },
@@ -499,6 +501,10 @@ mod tests {
             assert!(hint("turn off the wi-fi please").unwrap().ends_with("`nmcli radio wifi off`]"));
             assert!(!hint("is my wifi on?").unwrap().contains("radio wifi on`]"));
         }
+        if installed("ffprobe") {
+            assert!(hint("pull the metadata from one of those videos").unwrap().contains("ffprobe -v error"));
+        }
+        assert!(is_lookup("ffprobe -v quiet -show_format -of json ~/Videos/a.mp4"));
         assert!(is_question("is my wifi on") && is_question("Turn it off?") && !is_question("turn off the wifi"));
         assert_eq!(only_command("[If this needs a command, here it is: run_command `systemctl suspend`]"), Some("systemctl suspend"));
         assert_eq!(only_command("[If this needs a command, here it is: run_command `pkill -x NAME`]"), None);

@@ -113,12 +113,13 @@ const BRAIN_ONLY: &[Tool] = &[
     Tool { name: "todo_done", doc: "check off a todo item the user has finished", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::todo::done(text(a, "item")?) },
     Tool { name: "todo_remove", doc: "delete an item from the todo list without it being done; item is its number or words from it", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::todo::remove(text(a, "item")?) },
     Tool { name: "trash_file", doc: "delete a file or folder: moves it to the trash, where the user can get it back (asks the user first). Look up its path with find_files if you only know what it's about", args: &[Arg { name: "path", kind: ArgKind::Text { max: 150 } }], kind: Kind::Act, risk: Risk::Confirm, explore: false, run: |a| ext::trash_file(text(a, "path")?) },
+    Tool { name: "index_folder", doc: "make an index of everything in a folder and the folders inside it (the user says index, catalog, inventory, what's all in there): counts, sizes, kinds of files, biggest ones. It only looks, changes nothing, and saves the full list to search later", args: &[Arg { name: "path", kind: ArgKind::Text { max: 300 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::index::index_folder(text(a, "path")?) },
     Tool { name: "git_projects", doc: "list the git projects (repositories, code projects) on this computer, most recently used first", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |_| ext::git_projects() },
 ];
 
 /// Every tool the daemon's model has.
 fn brain_tools() -> Vec<&'static Tool> {
-    let more = BRAIN_ONLY.iter().filter(|t| !phone_mode() || !matches!(t.name, "git_projects" | "check_command"));
+    let more = BRAIN_ONLY.iter().filter(|t| !phone_mode() || !matches!(t.name, "git_projects" | "check_command" | "index_folder"));
     active().into_iter().chain(more).collect()
 }
 
@@ -698,7 +699,7 @@ pub fn reads_untrusted(call: &Value) -> bool {
 /// into the conversation?
 pub fn reads_private(call: &Value) -> bool {
     matches!(call["tool"].as_str(), Some("read_file" | "search_text" | "clipboard" | "run_command" | "check_command" | "adb_shell" | "recall" | "memories_list" | "notes_list"
-        | "find_files" | "list_dir" | "git_projects" | "trash_file" | "todo_list" | "todo_done" | "todo_remove" | "reminders_list" | "reminder_cancel" | "tags_list" | "list_windows" | "tasks_list"))
+        | "find_files" | "list_dir" | "index_folder" | "git_projects" | "trash_file" | "todo_list" | "todo_done" | "todo_remove" | "reminders_list" | "reminder_cancel" | "tags_list" | "list_windows" | "tasks_list"))
 }
 
 /// What a call would send out to the internet, if it does.

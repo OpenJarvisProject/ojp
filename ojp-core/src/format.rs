@@ -258,9 +258,71 @@ pub fn simplify_markdown(text: &str) -> String {
     tight.join("\n")
 }
 
+/// Zero-width spaces inside very long words (a command, an address, a file name), so the text can wrap
+/// there: the display widget never draws text narrower than its longest word, and one long word made a
+/// whole reply wider than the window. Only for showing; copies of the text are taken from the original.
+/// Link targets in markdown (`](...)`) are left whole. Running it again changes nothing.
+pub fn breakable(text: &str) -> String {
+    const ZWSP: char = '\u{200b}';
+    const LONG: usize = 24;
+    const EVERY: usize = 16;
+    let text = text.replace(ZWSP, "");
+    let mut out = String::with_capacity(text.len() + 16);
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // A markdown link target goes through untouched.
+        if chars[i] == ']' && chars.get(i + 1) == Some(&'(') {
+            let end = chars[i..].iter().position(|&c| c == ')').map_or(chars.len(), |p| i + p + 1);
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        if chars[i].is_whitespace() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() && !(chars[i] == ']' && chars.get(i + 1) == Some(&'(')) {
+            i += 1;
+        }
+        let word = &chars[start..i];
+        if word.len() < LONG {
+            out.extend(word);
+            continue;
+        }
+        let mut since = 0;
+        for (n, &c) in word.iter().enumerate() {
+            out.push(c);
+            since += 1;
+            let last = n + 1 == word.len();
+            if !last && (matches!(c, '/' | '=' | ',' | '.' | ':' | '&' | '?' | ';' | '|' | '-') || since >= EVERY) && word[n + 1] != '`' {
+                out.push(ZWSP);
+                since = 0;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::simplify_markdown;
+    use super::{breakable, simplify_markdown};
+
+    #[test]
+    fn long_words_can_wrap() {
+        let z = '\u{200b}';
+        assert_eq!(breakable("short words stay as they are"), "short words stay as they are");
+        let long = "https://example.com/a/very/long/address/that/does/not/break";
+        let shown = breakable(long);
+        assert!(shown.contains(z) && shown.replace(z, "") == long, "{shown}");
+        assert!(shown.split(z).all(|piece| piece.chars().count() <= 16), "{shown}");
+        assert_eq!(breakable(&shown), shown);
+        let link = "[the page](https://example.com/a/very/long/address/that/does/not/break)";
+        assert_eq!(breakable(link), link);
+        assert_eq!(breakable("`ffprobe -show_entries=format,stream`"), "`ffprobe -\u{200b}show_entries=\u{200b}format,\u{200b}stream`");
+    }
 
     #[test]
     fn list_items_apart_are_drawn_together() {

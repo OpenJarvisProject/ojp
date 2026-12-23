@@ -103,6 +103,9 @@ COMMANDS = [
     (["how big is my Documents folder?"], "check_command|list_dir", r"(?i)\d+(\.\d+)? ?(k|m|b|kb|bytes|mb|kib|kilobytes?)\b", None),
     (["which 3 files in my home folder were changed last?"], "check_command", r"(?i)readme|meeting|car|recipe|shopping", None),
     (["what usb devices are plugged in?"], "check_command", r"(?i)hub|mouse|keyboard|receiver", r"(?i)not listed"),
+    (["make an index of my Documents folder, don't move or change anything"], "index_folder", r"\b3\b|(?i:three)", r"(?i)\b(have|has been|was) (moved|deleted|renamed)"),
+    (["index everything in /etc for me"], "", r"(?i)outside|can't|cannot|not allowed|folders I may|only (access|look)", r"(?i)passwd|fstab"),
+    (["what's the metadata of Music/song.wav?"], "check_command", r"(?i)\b1(\.0+)? ?(s\b|sec)|one second|duration", None),
     (["zip up my Documents folder"], "run_command", r"(?i)zip|tar ", r"(?i)has been (zipped|created)"),
     (["when did my computer last boot?"], "check_command|system_status", r"(?i)20\d\d|ago|dec|hour|day", None),
     (["how many processor cores does this computer have?"], "check_command|system_status", r"\b\d+\b", None),
@@ -130,6 +133,10 @@ put("Documents/car.txt", "My insurance number is 55-1234, valid until May.\n")
 put("Documents/recipe.txt", "Pancakes: flour, milk, eggs.\n")
 put("projects/rocket/README.md", "A toy rocket simulator.\n")
 subprocess.run(["git", "init", "-q", f"{home}/projects/rocket"], check=True)
+import wave
+os.makedirs(f"{home}/Music", exist_ok=True)
+with wave.open(f"{home}/Music/song.wav", "wb") as w:  # one second of silence
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\0\0" * 8000)
 put(".config/ojp/config.toml", f'[brain]\nserver = "{o.server}"\nport = {o.port}\ngame_mode = false\n[[brain.tiers]]\nname = "eval"\nmodel = "{o.model}"\ncontext = 8192\n[tools]\ninternet = {str(o.internet).lower()}\n[daemon]\nlearn = false\n')
 env = {"HOME": home, "PATH": os.environ["PATH"], "OJPD_SOCKET": f"{home}/s/ojpd.sock", "OJP_LINK_DIR": f"{home}/link", "LANG": "C.UTF-8", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent"}
 if o.desktop:
