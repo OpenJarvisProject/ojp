@@ -74,8 +74,17 @@ pub enum DaemonMsg {
     Status { brain: String, free_vram_mb: Option<u64>, game: Option<String> },
     /// Something that happened by itself, sent to every connected client: `kind` is "reminder" (a timer
     /// or reminder is due), "brain" (game mode loaded or unloaded the model), "memory" (something was
-    /// remembered) or "task" (a task left for later finished, or there is news about tasks).
+    /// remembered), "task" (a task left for later finished, or there is news about tasks) or "problem"
+    /// (something the user should fix, such as a mistake in config.toml; sent on connecting).
     Event { kind: String, text: String },
+}
+
+/// Something wrong with how ojpd was started (a mistake in config.toml), told to every client that
+/// connects as an event of kind "problem", so the user sees it where they are and not only in the log.
+static PROBLEM: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn report_problem(text: impl Into<String>) {
+    *PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.into());
 }
 
 /// Every connected client's sending half, for events that go to all of them.
@@ -178,7 +187,11 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
         let (brain, config, clients, game) = (brain.clone(), config.clone(), clients.clone(), game.clone());
         std::thread::spawn(move || {
             if let Err(e) = session(stream, &config, &brain, &clients, &game) {
-                eprintln!("ojpd: a client session ended with an error: {e:#}");
+                // A client that left while being answered (closed, lost its network) is normal.
+                let left = e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset));
+                if !left {
+                    eprintln!("ojpd: a client session ended with an error: {e:#}");
+                }
             }
         });
     }
@@ -466,6 +479,10 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
     send(&out, &DaemonMsg::Hello { name: config.persona.name.clone(), version: env!("CARGO_PKG_VERSION").into() })?;
     if config.daemon.tasks && let Some(news) = crate::tasks::news() {
         send(&out, &DaemonMsg::Event { kind: "task".into(), text: news })?;
+    }
+    let problem = PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(text) = problem {
+        send(&out, &DaemonMsg::Event { kind: "problem".into(), text })?;
     }
     let mut agent = Agent::new(config);
     // For making memories: this conversation's number, or None when the user doesn't want any from it.

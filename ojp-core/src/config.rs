@@ -559,6 +559,18 @@ pub fn desktop_paths() -> (PathBuf, PathBuf) {
     (xdg("XDG_CONFIG_HOME", ".config").join("ojp/config.toml"), xdg("XDG_DATA_HOME", ".local/share").join("ojp"))
 }
 
+/// A TOML error in one line ("line 12, column 7: unclosed table, expected `]`"), without the drawing of
+/// the spot that the parser adds.
+fn short_error(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let at = text.find("at line ").map(|i| text[i + 3..].lines().next().unwrap_or_default().trim().to_string());
+    let what = lines.iter().rev().find(|l| !l.starts_with(' ') && !l.contains('|') && !l.contains("at line ")).map(|l| l.trim_matches(|c| c == ')' || c == ' '));
+    match (at, what) {
+        (Some(at), Some(what)) => format!("{at}: {what}"),
+        _ => lines.join(" "),
+    }
+}
+
 impl Config {
     /// Read `path`, writing the commented default there first if it
     /// doesn't exist yet. Relative model paths resolve against `data_dir`.
@@ -575,16 +587,29 @@ impl Config {
         Ok(config)
     }
 
-    /// Like `load_or_init`, but never fails: if the file can't be read or
-    /// parsed, use the defaults (still rooted in `data_dir`) and return a
-    /// warning for the UI to show instead of silently ignoring it.
+    /// Like `load_or_init`, but never fails. A file that works is also kept as `<name>.last-good`; if the
+    /// file can't be read or parsed (a typo while editing it), that copy is used, else the defaults (still
+    /// rooted in `data_dir`), with a warning for the UI to show instead of silently ignoring it. So a
+    /// mistake doesn't quietly turn off what the user had set up, such as use from their phone.
     pub fn load_or_default(path: &Path, data_dir: &Path) -> (Config, Option<String>) {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".last-good");
+        let last_good = path.with_file_name(name);
         match Config::load_or_init(path, data_dir) {
-            Ok(config) => (config, None),
+            Ok(config) => {
+                if let Ok(text) = std::fs::read(path)
+                    && std::fs::read(&last_good).ok().as_ref() != Some(&text)
+                {
+                    let _ = crate::storage::write_atomic(&last_good, &text);
+                }
+                (config, None)
+            }
             Err(e) => {
-                let mut config = Config::default();
+                let earlier = std::fs::read_to_string(&last_good).ok().and_then(|t| toml::from_str::<Config>(&t).ok());
+                let used = if earlier.is_some() { "the last settings that worked are in use until it is fixed" } else { "default settings are in use" };
+                let mut config = earlier.unwrap_or_default();
                 config.resolve_paths(data_dir);
-                (config, Some(format!("Couldn't use the settings file ({e:#}), so default settings are in use.")))
+                (config, Some(format!("The settings file has a mistake, so {used}: {}", short_error(&format!("{e:#}")))))
             }
         }
     }
@@ -652,6 +677,25 @@ mod tests {
         assert!(warning.is_some());
         assert_eq!(config.models.router.as_deref(), Some(Path::new("/data/ojp/models/router.gguf")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_mistake_in_the_config_uses_the_last_one_that_worked() {
+        let dir = std::env::temp_dir().join(format!("ojp-config-last-good-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[daemon]\nremote = true\n").unwrap();
+        let (config, warning) = Config::load_or_default(&path, Path::new("/data/ojp"));
+        assert!(config.daemon.remote && warning.is_none());
+        std::fs::write(&path, "[daemon]\nremote = true\n[brain\n").unwrap();
+        let (config, warning) = Config::load_or_default(&path, Path::new("/data/ojp"));
+        assert!(config.daemon.remote, "the phone link stays on");
+        let warning = warning.unwrap();
+        assert!(warning.contains("last settings that worked"), "{warning}");
+        assert!(warning.ends_with("line 3, column 7: unclosed table, expected `]`"), "{warning}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[daemon]\nremote = true\n[brain\n", "the user's file is left for them to fix");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

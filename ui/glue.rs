@@ -1235,7 +1235,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
         }
         match request {
             Request::ServiceEvent { kind, text } => {
-                if kind == "memory" || kind == "task" {
+                if kind == "memory" || kind == "task" || kind == "problem" {
                     push_note(&ui, text);
                 } else if kind == "reminder" {
                     push_aside(&ui, text, "reminder");

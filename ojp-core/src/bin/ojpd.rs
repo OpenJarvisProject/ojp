@@ -12,6 +12,7 @@ fn main() {
     let (config, warning) = ojp_core::Config::load_or_default(&config_path, &data_dir);
     if let Some(w) = warning {
         eprintln!("ojpd: {w}");
+        ojp_core::daemon::report_problem(format!("{w} (in {})", config_path.display()));
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
