@@ -175,7 +175,7 @@ fn summary(top: &Path, files: &[File], folders: usize, unreadable: usize, other_
 fn kind(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
     match ext.as_str() {
-        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "wmv" | "flv" | "ts" => "videos",
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "wmv" | "flv" => "videos",
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "bmp" | "svg" | "tif" | "tiff" | "avif" | "raw" | "dng" => "pictures",
         "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac" | "wma" => "music and sound",
         "pdf" | "doc" | "docx" | "odt" | "txt" | "md" | "rtf" | "epub" | "xls" | "xlsx" | "ods" | "csv" | "ppt" | "pptx" | "odp" => "documents",

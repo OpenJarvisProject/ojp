@@ -391,7 +391,7 @@ pub fn self_check(switches: bool, shizuku_only: bool) -> String {
         let text: String = what.trim().replace('\n', " | ").replace(',', ", ").chars().take(240).collect();
         out.push(format!("{mark}{name}: {text}"));
     };
-    let mut info = |name: &str, topic: &str| match call("info", topic) {
+    let info = |name: &str, topic: &str| match call("info", topic) {
         Ok(t) => Some((name.to_string(), true, t)),
         Err(e) => Some((name.to_string(), false, format!("{e:#}"))),
     };

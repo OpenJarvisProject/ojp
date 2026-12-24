@@ -50,17 +50,7 @@ pub fn fingerprint(public: &[u8]) -> String {
 }
 
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(tmp, path).with_context(|| format!("saving {}", path.display()))
+    crate::storage::write_atomic(path, bytes)
 }
 
 /// This device.
@@ -197,7 +187,7 @@ impl Peers {
     }
 
     pub fn load() -> Peers {
-        std::fs::read_to_string(Self::path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        crate::storage::load_json(&Self::path())
     }
 
     pub fn save(&self) -> Result<()> {

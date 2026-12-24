@@ -584,13 +584,17 @@ pub fn log_path() -> std::path::PathBuf {
 pub fn read_stream(reader: impl BufRead, stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
     let mut reply = Reply::default();
     let mut calls: Vec<(String, String, String)> = Vec::new();
+    // Whether the reply came to its end, rather than the server dying in the middle of it.
+    let mut finished = false;
     for line in reader.lines() {
         if stop.load(Ordering::Relaxed) {
+            finished = true;
             break; // dropping the connection makes llama-server stop generating
         }
         let line = line.context("reading the model's reply")?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
         if data == "[DONE]" {
+            finished = true;
             break;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
@@ -600,6 +604,9 @@ pub fn read_stream(reader: impl BufRead, stop: &AtomicBool, on_text: &mut dyn Fn
         if let Some(t) = chunk.get("timings") {
             reply.tokens = t["predicted_n"].as_u64().or(reply.tokens);
             reply.tokens_per_second = t["predicted_per_second"].as_f64().or(reply.tokens_per_second);
+        }
+        if chunk["choices"].get(0).is_some_and(|c| c["finish_reason"].is_string()) {
+            finished = true;
         }
         let Some(delta) = chunk["choices"].get(0).map(|c| &c["delta"]) else { continue };
         if let Some(text) = delta["content"].as_str()
@@ -626,6 +633,9 @@ pub fn read_stream(reader: impl BufRead, stop: &AtomicBool, on_text: &mut dyn Fn
                 }
             }
         }
+    }
+    if !finished && !stop.load(Ordering::Relaxed) {
+        bail!("the model server stopped in the middle of its reply (it may have crashed); ask again");
     }
     for (i, c) in calls.iter_mut().enumerate() {
         if c.0.is_empty() {
@@ -692,6 +702,17 @@ mod tests {
         left.sort();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(left, ["b.bin", "c.bin", "other.txt"]);
+    }
+
+    #[test]
+    fn a_reply_cut_off_in_the_middle_is_an_error() {
+        let cut = "data: {\"choices\":[{\"delta\":{\"content\":\"Half an ans\"}}]}\n\n";
+        let e = read_stream(cut.as_bytes(), &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        assert!(e.to_string().contains("stopped in the middle"), "{e}");
+        // A finish reason without [DONE] is a whole reply, and so is one the user stopped.
+        let ended = format!("{cut}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n");
+        assert_eq!(read_stream(ended.as_bytes(), &AtomicBool::new(false), &mut |_| {}).unwrap().content, "Half an ans");
+        assert!(read_stream(cut.as_bytes(), &AtomicBool::new(true), &mut |_| {}).is_ok());
     }
 
     #[test]

@@ -76,9 +76,29 @@ pub struct Channel {
     pub remote: Vec<u8>,
 }
 
+/// Notice within about a minute when the other device is gone without closing the connection (out of
+/// Wi-Fi range, switched networks, powered off): the system checks an idle connection after 30 s and gives
+/// up after 3 unanswered checks 10 s apart, and gives up on data unacknowledged for 60 s. Without this a
+/// vanished phone holds its connection (and one of the few places for devices) forever, and a phone
+/// waits forever for a computer that is gone.
+pub(crate) fn keep_alive(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let set = |level: libc::c_int, name: libc::c_int, value: libc::c_int| unsafe {
+        // SAFETY: fd is an open socket for the life of `stream`; value is a c_int, as these options take.
+        libc::setsockopt(fd, level, name, (&raw const value).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 30);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
+    set(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 60_000);
+}
+
 impl Channel {
     /// The connecting side.
     pub fn initiate(mut stream: TcpStream, private: &[u8]) -> Result<Channel> {
+        keep_alive(&stream);
         stream.set_read_timeout(Some(Duration::from_secs(8)))?;
         stream.set_write_timeout(Some(Duration::from_secs(8)))?;
         let mut hs = snow::Builder::new(PARAMS_XX.parse()?).local_private_key(private)?.build_initiator()?;
@@ -93,6 +113,7 @@ impl Channel {
 
     /// The accepting side.
     pub fn respond(mut stream: TcpStream, private: &[u8]) -> Result<Channel> {
+        keep_alive(&stream);
         stream.set_read_timeout(Some(Duration::from_secs(8)))?;
         stream.set_write_timeout(Some(Duration::from_secs(8)))?;
         let mut hs = snow::Builder::new(PARAMS_XX.parse()?).local_private_key(private)?.build_responder()?;
@@ -235,6 +256,25 @@ impl ChannelWriter {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn link_connections_notice_a_vanished_device() {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        keep_alive(&stream);
+        let get = |level, name| {
+            let mut v: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: a valid socket, and a c_int-sized buffer with its length.
+            unsafe { libc::getsockopt(stream.as_raw_fd(), level, name, (&raw mut v).cast(), &mut len) };
+            v
+        };
+        assert_eq!(get(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+        assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), 30);
+        assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT), 60_000);
+    }
+
     use super::*;
     use std::net::TcpListener;
 

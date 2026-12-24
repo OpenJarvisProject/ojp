@@ -4,7 +4,7 @@
 //! later the desktop and phone apps) only send what the user says and show what comes back. They talk
 //! over a Unix socket that only this user can open, one JSON object per line in each direction. This is
 //! the first concrete form of OJP-2 (the client-daemon API); docs/ojpd-protocol.md describes it.
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -434,8 +434,16 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
     {
         let (stop, out) = (stop.clone(), out.clone());
         std::thread::spawn(move || {
-            for line in BufReader::new(stream).lines() {
-                let Ok(line) = line else { break };
+            let mut reader = BufReader::new(stream);
+            loop {
+                let line = match read_line(&mut reader) {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => break,
+                };
+                let Ok(line) = line else {
+                    let _ = send(&out, &DaemonMsg::Error { text: format!("that message is too long (over {} MB)", MAX_LINE >> 20) });
+                    continue;
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -557,6 +565,39 @@ fn run_turn_locked(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &A
         }
     };
     agent.turn(&mut guard, text, stop, &mut events, &mut SessionClient { out, rx, stop, calls: 0 })
+}
+
+/// The longest line a client may send: enough for a long conversation's history.
+const MAX_LINE: usize = 16 << 20;
+
+/// The next line from a client: None at the end, `Err(())` inside for a line over `MAX_LINE` (skipped
+/// without keeping it). Text that isn't valid UTF-8 is kept with replacement characters, so the line
+/// is answered with an error rather than ending the session.
+fn read_line(reader: &mut impl BufRead) -> std::io::Result<Option<Result<String, ()>>> {
+    let mut buf = Vec::new();
+    if reader.by_ref().take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf)? == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_LINE && buf.last() != Some(&b'\n') {
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            match chunk.iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    reader.consume(i + 1);
+                    break;
+                }
+                None => {
+                    let n = chunk.len();
+                    reader.consume(n);
+                }
+            }
+        }
+        return Ok(Some(Err(())));
+    }
+    Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())))
 }
 
 /// The agent's way to the client of a session.
@@ -722,6 +763,20 @@ fn read_msg(reader: &mut BufReader<UnixStream>) -> Result<Option<DaemonMsg>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bad_and_overlong_lines_are_answered_not_fatal() {
+        let mut input = b"{\"type\":\"status\"}\n\xff\xfe junk\n".to_vec();
+        input.extend(std::iter::repeat_n(b'x', MAX_LINE + 10));
+        input.extend(b"\n{\"type\":\"new\"}\nno newline at the end");
+        let mut r = std::io::Cursor::new(input);
+        let mut lines = Vec::new();
+        while let Some(line) = read_line(&mut r).unwrap() {
+            lines.push(line.map(|l| l.chars().take(30).collect::<String>()));
+        }
+        assert_eq!(lines, [Ok("{\"type\":\"status\"}\n".into()), Ok("\u{fffd}\u{fffd} junk\n".into()), Err(()), Ok("{\"type\":\"new\"}\n".into()), Ok("no newline at the end".into())]);
+    }
+
     use super::*;
 
     /// A stand-in for llama-server: answers each chat request with the next scripted SSE reply, and

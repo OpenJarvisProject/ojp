@@ -116,16 +116,11 @@ impl ChatStore {
         if chat.messages.is_empty() {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.dir)?;
-        let path = self.path(&chat.id);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(chat)?)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
+        crate::storage::write_atomic(&self.path(&chat.id), &serde_json::to_vec_pretty(chat)?)
     }
 
     fn read_drafts(&self) -> std::collections::BTreeMap<String, String> {
-        std::fs::read(&self.drafts).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        crate::storage::load_json(&self.drafts)
     }
 
     /// The unsent message typed in chat `key` (`new` for a chat with no messages), or "".
@@ -143,13 +138,7 @@ impl ChatStore {
         } else {
             drafts.insert(key.to_string(), text.chars().take(20_000).collect());
         }
-        if let Some(parent) = self.drafts.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = self.drafts.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&drafts)?)?;
-        std::fs::rename(&tmp, &self.drafts)?;
-        Ok(())
+        crate::storage::write_atomic(&self.drafts, &serde_json::to_vec(&drafts)?)
     }
 
     /// Give a saved chat a title of the user's choosing (an empty one goes back to the automatic title).

@@ -41,7 +41,7 @@ fn change<T>(f: impl FnOnce(&mut Vec<Pending>) -> T) -> T {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = pending_path();
     // Kept in a file, so a restart (or a long game) doesn't lose what was said before it.
-    let before: Vec<Pending> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let before: Vec<Pending> = crate::storage::load_json(&path);
     let mut list = before.clone();
     let out = f(&mut list);
     if list != before {

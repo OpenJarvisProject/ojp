@@ -117,7 +117,7 @@ fn path() -> PathBuf {
 }
 
 fn read() -> Vec<Task> {
-    std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    crate::storage::load_json(&path())
 }
 
 fn write(list: &[Task]) -> Result<()> {
@@ -136,9 +136,7 @@ fn write(list: &[Task]) -> Result<()> {
             !old
         })
         .collect();
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&kept)?)?;
-    std::fs::rename(tmp, path).context("saving tasks")
+    crate::storage::write_atomic(&path, &serde_json::to_vec_pretty(&kept)?)
 }
 
 fn change<T>(f: impl FnOnce(&mut Vec<Task>) -> Result<T>) -> Result<T> {

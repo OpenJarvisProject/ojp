@@ -74,7 +74,7 @@ impl Client {
         let name = match conn.recv()? {
             Some(DaemonMsg::Hello { name, .. }) => name,
             Some(DaemonMsg::Error { text }) => bail!("{text}"),
-            None => bail!("ojpd closed the connection"),
+            None => bail!("lost the connection to ojpd (it stopped, or the network between us went away)"),
             _ => "assistant".into(),
         };
         let mut reader = conn.reader()?;
@@ -95,7 +95,7 @@ impl Client {
     }
 
     fn recv(&self) -> Result<DaemonMsg> {
-        self.rx.recv().map_err(|_| anyhow!("ojpd closed the connection"))
+        self.rx.recv().map_err(|_| anyhow!("lost the connection to ojpd (it stopped, or the network between us went away)"))
     }
 }
 
@@ -272,7 +272,7 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
     INTERRUPTS.store(u32::MAX, Ordering::SeqCst);
     let _ = watcher.join();
     if result.is_err() {
-        bail!("ojpd closed the connection");
+        bail!("lost the connection to ojpd (it stopped, or the network between us went away)");
     }
     result
 }

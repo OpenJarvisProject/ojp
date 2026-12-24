@@ -96,7 +96,7 @@ pub fn vocabulary() -> Vec<(String, Vec<String>)> {
     let mut vocab: Vec<(String, Vec<String>)> =
         SEED_TAGS.iter().map(|(t, w)| (t.to_string(), w.iter().map(|x| x.to_string()).collect())).collect();
     let user: HashMap<String, Vec<String>> =
-        std::fs::read_to_string(tags_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        crate::storage::load_json(&tags_path());
     for (tag, words) in user {
         match vocab.iter_mut().find(|(t, _)| *t == tag) {
             Some((_, existing)) => existing.extend(words),
@@ -162,8 +162,7 @@ pub fn add_vocabulary(tag: &str, words: &[String]) -> Result<()> {
     }
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = tags_path();
-    let mut user: HashMap<String, Vec<String>> =
-        std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut user: HashMap<String, Vec<String>> = crate::storage::load_json(&path);
     let entry = user.entry(tag).or_default();
     for w in words {
         let w = w.trim().to_lowercase();
@@ -171,11 +170,7 @@ pub fn add_vocabulary(tag: &str, words: &[String]) -> Result<()> {
             entry.push(w);
         }
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, serde_json::to_vec_pretty(&user)?)?;
-    Ok(())
+    write_private(&path, &serde_json::to_vec_pretty(&user)?)
 }
 
 /// Every tag with how many memories carry it, most used first.
@@ -232,27 +227,32 @@ pub fn file(name: &str) -> PathBuf {
 
 /// Write a file that only the user can read, all at once.
 pub fn write_private(path: &std::path::Path, body: &[u8]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(0o600);
-        if tmp.exists() {
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-    }
-    std::io::Write::write_all(&mut options.open(&tmp)?, body)?;
-    std::fs::rename(tmp, path).context("saving memory")
+    crate::storage::write_atomic(path, body)
 }
 
 fn read() -> Vec<Memory> {
-    let text = std::fs::read_to_string(path()).unwrap_or_default();
-    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    let path = path();
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            eprintln!("ojp: couldn't read {}: {e}", path.display());
+            return Vec::new();
+        }
+    };
+    // One memory per line. A line that can't be read (a bad byte, cut short) loses only itself, and the
+    // whole file is kept aside first, since the next save leaves that line out.
+    let text = String::from_utf8_lossy(&bytes);
+    let mut bad = 0;
+    let list: Vec<Memory> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(l).map_err(|_| bad += 1).ok())
+        .collect();
+    if bad > 0 || matches!(text, std::borrow::Cow::Owned(_)) {
+        crate::storage::keep_damaged(&path, &bytes, &format!("{bad} unreadable line(s)"));
+    }
+    list
 }
 
 fn write(list: &[Memory]) -> Result<()> {
@@ -614,7 +614,7 @@ fn tombstones_path() -> PathBuf {
 }
 
 fn read_tombstones() -> Vec<Tombstone> {
-    std::fs::read_to_string(tombstones_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    crate::storage::load_json(&tombstones_path())
 }
 
 fn write_tombstones(list: &[Tombstone]) -> Result<()> {
@@ -662,6 +662,24 @@ pub fn merge(remote: SyncState) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_damaged_memory_file_loses_nothing_that_can_be_read() {
+        let (_g, dir) = fresh();
+        let good = |t: &str| serde_json::to_string(&serde_json::json!({"id": 1, "text": t, "tags": [], "created": 1})).unwrap();
+        // A bad byte (which used to make the whole file read as empty) and a line cut short by a crash.
+        let mut body = format!("{}\n{}\n", good("first"), good("second")).into_bytes();
+        body.extend(b"{\"id\": 3, \"text\": \"caf\xe9\", \"tags\": [], \"created\": 1}\n{\"id\": 4, \"te");
+        std::fs::write(path(), &body).unwrap();
+        let texts: Vec<String> = read().into_iter().map(|m| m.text).collect();
+        let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().into_string().unwrap()).filter(|n| n.contains(".damaged-")).collect();
+        let copy = kept.first().map(|n| std::fs::read(dir.join(n)).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(texts, ["first", "second", "caf\u{fffd}"]);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(copy.unwrap(), body);
+    }
+
     use super::*;
 
     #[test]
