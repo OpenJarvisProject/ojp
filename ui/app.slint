@@ -90,6 +90,8 @@ export global Chat {
     callback open-chat(string);
     callback delete-chat(string);
     callback copy-chat(string);
+    // The chat list was opened (the drawer on a phone): the host brings it up to date.
+    callback list-shown();
 
     // While the model loads: 0..1, or negative when nothing is loading, and a line saying what it is doing.
     in-out property <float> load-progress: -1;
@@ -1696,6 +1698,7 @@ export component AppWindow inherits Window {
     // to its new value, so the drawer continues from under the finger
     // instead of jumping (Slint's SwipeGestureHandler pattern).
     property <length> drawer-rest: drawer-open ? drawer-width : 0px;
+    changed drawer-open => { if (self.drawer-open) { Chat.list-shown(); } }
     animate drawer-rest { duration: 220ms; easing: ease-out; }
     property <length> drag-offset;
     property <length> drawer-pos: clamp(drawer-rest + drag-offset, 0px, drawer-width);

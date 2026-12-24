@@ -1,5 +1,6 @@
-//! Saved chats: one JSON file per chat in `<data dir>/chats/`, kept only on
-//! this device (no logs or copies anywhere else).
+//! Saved chats: one JSON file per chat in `<data dir>/chats/`. With ojpd running, its store is the one
+//! every device sees (the app on the computer shares the folder; paired phones reach it over the
+//! encrypted link); a phone keeps only what it said while it couldn't reach ojpd, until it hands that over.
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,10 +28,25 @@ pub struct StoredChat {
     pub renamed: bool,
 }
 
+/// A line of the chat list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatInfo {
+    pub id: String,
+    pub title: String,
+    pub updated: u64,
+}
+
+/// Changes to the store are read-change-write: one at a time, for every connection of this process.
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl StoredChat {
     pub fn new() -> StoredChat {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        StoredChat { id: format!("{}", now.as_millis()), title: String::new(), updated: now.as_secs(), messages: Vec::new(), renamed: false }
+        // The time, and something random so chats started on two devices in the same millisecond differ.
+        let mut r = [0u8; 3];
+        let _ = getrandom::fill(&mut r);
+        let id = format!("{}{:02x}{:02x}{:02x}", now.as_millis(), r[0], r[1], r[2]);
+        StoredChat { id, title: String::new(), updated: now.as_secs(), messages: Vec::new(), renamed: false }
     }
 
     /// Title from the first user message, shortened at a word boundary.
@@ -91,6 +107,48 @@ impl ChatStore {
         self.dir.join(format!("{safe}.json"))
     }
 
+    /// The chat list, newest first.
+    pub fn infos(&self) -> Vec<ChatInfo> {
+        self.list().into_iter().map(|c| ChatInfo { id: c.id, title: c.title, updated: c.updated }).collect()
+    }
+
+    /// Add messages to chat `id` (a new chat when there is none, or it was deleted meanwhile, perhaps on
+    /// another device); returns the chat as saved.
+    pub fn append(&self, id: Option<&str>, messages: Vec<StoredMessage>) -> Result<StoredChat> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut chat = id.and_then(|id| self.load(id).ok()).unwrap_or_default();
+        chat.messages.extend(messages);
+        chat.refresh_title();
+        chat.touch();
+        self.save(&chat)?;
+        Ok(chat)
+    }
+
+    /// Keep a chat another device made while it couldn't reach this one; returns the id it is kept under.
+    /// One that continues a chat kept here (the same id, starting with the same messages) replaces it;
+    /// one whose id is taken by a different chat (both went on separately) is kept as a new chat.
+    pub fn import(&self, mut chat: StoredChat) -> Result<String> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if chat.messages.is_empty() {
+            anyhow::bail!("an empty chat");
+        }
+        chat.id = chat.id.chars().filter(char::is_ascii_alphanumeric).take(40).collect();
+        chat.title = chat.title.chars().take(80).collect();
+        if let Ok(here) = self.load(&chat.id)
+            && !(chat.messages.len() >= here.messages.len() && chat.messages[..here.messages.len()] == here.messages[..])
+        {
+            if here.messages.len() > chat.messages.len() && here.messages[..chat.messages.len()] == chat.messages[..] {
+                return Ok(here.id); // nothing new in it
+            }
+            chat.id = StoredChat::new().id;
+        }
+        if chat.id.is_empty() {
+            chat.id = StoredChat::new().id;
+        }
+        self.save(&chat)?;
+        Ok(chat.id)
+    }
+
     /// All saved chats, most recently updated first. Unreadable files are
     /// skipped rather than failing the whole list.
     pub fn list(&self) -> Vec<StoredChat> {
@@ -105,6 +163,9 @@ impl ChatStore {
     }
 
     pub fn load(&self, id: &str) -> Result<StoredChat> {
+        if !id.chars().any(|c| c.is_ascii_alphanumeric()) {
+            anyhow::bail!("no such chat");
+        }
         let path = self.path(id);
         serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?)
             .with_context(|| format!("parsing {}", path.display()))
@@ -143,6 +204,7 @@ impl ChatStore {
 
     /// Give a saved chat a title of the user's choosing (an empty one goes back to the automatic title).
     pub fn rename(&self, id: &str, title: &str) -> Result<()> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut chat = self.load(id)?;
         let title = title.trim();
         if title.is_empty() {
@@ -156,6 +218,7 @@ impl ChatStore {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.path(id);
         if path.exists() {
             std::fs::remove_file(path)?;
@@ -166,6 +229,42 @@ impl ChatStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn devices_add_to_one_chat_and_hand_over_offline_ones() {
+        let dir = std::env::temp_dir().join(format!("ojp-chats-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChatStore::new(&dir);
+        let m = |u: bool, t: &str| StoredMessage { from_user: u, text: t.into(), meta: String::new() };
+        let a = store.append(None, vec![m(true, "hello there")]).unwrap();
+        let a = store.append(Some(&a.id), vec![m(false, "hi")]).unwrap();
+        assert_eq!((a.messages.len(), a.title.as_str()), (2, "hello there"));
+        assert_ne!(StoredChat::new().id, StoredChat::new().id);
+        // A deleted chat isn't brought back by a device still in it: that becomes a new chat.
+        store.delete(&a.id).unwrap();
+        let b = store.append(Some(&a.id), vec![m(true, "more")]).unwrap();
+        assert_ne!(b.id, a.id);
+        // The phone went on with chat b while away: its longer copy replaces it.
+        let mut away = b.clone();
+        away.messages.push(m(false, "said offline"));
+        assert_eq!(store.import(away.clone()).unwrap(), b.id);
+        assert_eq!(store.load(&b.id).unwrap().messages.len(), 2);
+        // An old copy changes nothing; one that went another way is kept beside it.
+        assert_eq!(store.import(b.clone()).unwrap(), b.id);
+        let mut other = b.clone();
+        other.messages.push(m(false, "a different reply"));
+        let kept = store.import(other).unwrap();
+        assert_ne!(kept, b.id);
+        assert_eq!(store.load(&b.id).unwrap().messages[1].text, "said offline");
+        // Nothing outside the folder, whatever the id.
+        let mut evil = b.clone();
+        evil.id = "../../x".into();
+        evil.messages = vec![m(true, "x")];
+        let id = store.import(evil).unwrap();
+        assert!(dir.join("chats").join(format!("{id}.json")).exists());
+        assert!(store.load("../").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn transcript_has_every_message_and_its_grey_line() {
         let mut c = StoredChat::new();

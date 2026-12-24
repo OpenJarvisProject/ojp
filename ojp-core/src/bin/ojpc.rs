@@ -83,6 +83,8 @@ impl Client {
             while let Ok(Some(msg)) = reader.recv() {
                 match msg {
                     DaemonMsg::Event { kind, text } => show_event(&kind, &text),
+                    // Chats changed on other devices: nothing to show here.
+                    DaemonMsg::ChatChanged { .. } => {}
                     other => {
                         if tx.send(other).is_err() {
                             break;
@@ -147,6 +149,10 @@ fn run() -> Result<()> {
         Some(_) => return ask(&mut client, &args.join(" ")),
         None => {}
     }
+    // Kept by ojpd like the apps' chats, so a conversation here can be read and continued on the phone.
+    // (An older ojpd answers with an error: then it simply isn't kept.)
+    client.conn.send(&ClientMsg::Open { id: None })?;
+    let _ = client.recv()?;
     println!("{}", dim(&format!("Talking to {name}. /new starts over, /status, /unload, /quit.")));
     let stdin = std::io::stdin();
     loop {
@@ -263,7 +269,14 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
                 eprintln!("error: {text}");
                 break Ok(());
             }
-            DaemonMsg::Hello { .. } | DaemonMsg::Call { .. } | DaemonMsg::Status { .. } | DaemonMsg::Event { .. } => {}
+            DaemonMsg::Hello { .. }
+            | DaemonMsg::Call { .. }
+            | DaemonMsg::Status { .. }
+            | DaemonMsg::Event { .. }
+            | DaemonMsg::Chats { .. }
+            | DaemonMsg::Chat { .. }
+            | DaemonMsg::Opened { .. }
+            | DaemonMsg::ChatChanged { .. } => {}
         }
     };
     if mid_line {

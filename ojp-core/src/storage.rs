@@ -102,8 +102,15 @@ pub fn keep_damaged(path: &Path, bytes: &[u8], why: &str) -> Option<PathBuf> {
 /// Replace a file all at once: a crash leaves the old one or the new one, never half of either. The new
 /// file is readable by the user only.
 pub fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    if let Some(dir) = path.parent()
+        && !dir.exists()
+    {
+        // Folders made for the user's files are theirs alone too (not even the names can be listed).
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
     }
     let mut tmp_name = path.file_name().context("no file name")?.to_os_string();
     tmp_name.push(".tmp");

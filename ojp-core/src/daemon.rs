@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, AgentEvent};
 use crate::brain::{self, Brain};
+use crate::chats::StoredMessage;
 use crate::config::Config;
 
 /// What a client sends.
@@ -42,6 +43,23 @@ pub enum ClientMsg {
     Status,
     /// Free the graphics card now.
     Unload,
+    /// The saved chats (answered with `chats`). Chats are kept by ojpd, so every device sees the same ones.
+    ChatList,
+    /// Go on with saved chat `id`, or start a new one (no id); answered with `chat`. From then on this
+    /// connection's conversation is saved by ojpd (a client that never sends this keeps its own chats).
+    Open {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    /// A saved chat, to look at (copying it, say) without going on with it; answered with `chat`.
+    Get { id: String },
+    /// Give a chat a title (empty: back to the automatic one); answered with `done`.
+    Rename { id: String, title: String },
+    /// Delete a chat on every device; answered with `done`.
+    Delete { id: String },
+    /// A chat this device made while it couldn't reach ojpd, to keep with the others; answered with
+    /// `done`, whose text is the id it is kept under.
+    Import { chat: crate::chats::StoredChat },
 }
 
 /// One message of an earlier conversation.
@@ -72,6 +90,15 @@ pub enum DaemonMsg {
     Done { text: String },
     Error { text: String },
     Status { brain: String, free_vram_mb: Option<u64>, game: Option<String> },
+    /// The saved chats, newest first.
+    Chats { chats: Vec<crate::chats::ChatInfo> },
+    /// A saved chat (the answer to `open`; empty for a new one). A very long one comes with only its
+    /// newest messages.
+    Chat { chat: crate::chats::StoredChat },
+    /// The chat this connection is in was saved for the first time, under this id.
+    Opened { id: String },
+    /// A saved chat changed, on any device (sent to every client): `messages` is how many it has now.
+    ChatChanged { id: String, title: String, updated: u64, messages: usize, deleted: bool },
     /// Something that happened by itself, sent to every connected client: `kind` is "reminder" (a timer
     /// or reminder is due), "brain" (game mode loaded or unloaded the model), "memory" (something was
     /// remembered), "task" (a task left for later finished, or there is news about tasks) or "problem"
@@ -89,22 +116,40 @@ pub fn report_problem(text: impl Into<String>) {
 
 /// Every connected client's sending half, for events that go to all of them.
 #[derive(Clone, Default)]
-struct Clients(Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>);
+struct Clients {
+    all: Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>,
+    /// Those that asked for the kept chats: only they are told when one changes (an older client
+    /// wouldn't know the message).
+    chats: Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>,
+}
 
 impl Clients {
     fn add(&self, out: Arc<Mutex<UnixStream>>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(out);
+        self.all.lock().unwrap_or_else(|e| e.into_inner()).push(out);
+    }
+
+    fn wants_chats(&self, out: &Arc<Mutex<UnixStream>>) {
+        let mut list = self.chats.lock().unwrap_or_else(|e| e.into_inner());
+        if !list.iter().any(|c| Arc::ptr_eq(c, out)) {
+            list.push(out.clone());
+        }
     }
 
     fn remove(&self, out: &Arc<Mutex<UnixStream>>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !Arc::ptr_eq(c, out));
+        self.all.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !Arc::ptr_eq(c, out));
+        self.chats.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !Arc::ptr_eq(c, out));
     }
 
     /// Send to every client; returns how many got it.
     fn broadcast(&self, msg: &DaemonMsg) -> usize {
-        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = self.all.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|c| send(c, msg).is_ok());
         list.len()
+    }
+
+    /// Tell the clients that keep up with the chats.
+    fn broadcast_chats(&self, msg: &DaemonMsg) {
+        self.chats.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| send(c, msg).is_ok());
     }
 }
 
@@ -434,12 +479,12 @@ fn next_chat() -> u64 {
 fn session(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>) -> Result<()> {
     let out = Arc::new(Mutex::new(stream.try_clone()?));
     clients.add(out.clone());
-    let result = session_loop(stream, config, brain, game, &out);
+    let result = session_loop(stream, config, brain, game, &out, clients);
     clients.remove(&out);
     result
 }
 
-fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game: &Mutex<Option<String>>, out: &Arc<Mutex<UnixStream>>) -> Result<()> {
+fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game: &Mutex<Option<String>>, out: &Arc<Mutex<UnixStream>>, clients: &Clients) -> Result<()> {
     let out = out.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<ClientMsg>();
@@ -487,6 +532,9 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
     let mut agent = Agent::new(config);
     // For making memories: this conversation's number, or None when the user doesn't want any from it.
     let mut chat = Some(next_chat());
+    // The saved chat this connection is in, once the client asked ojpd to keep its chats (`open`).
+    let mut saved = Saved::default();
+    let store = crate::chats::ChatStore::new(&crate::tools::data_dir());
     while let Ok(msg) = rx.recv() {
         match msg {
             ClientMsg::Say { text } if text.trim() == "/private" => {
@@ -513,23 +561,93 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
                     crate::learn::heard(chat, &text);
                 }
                 agent.game = game.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let reply = run_turn(&mut agent, brain, &text, &stop, &out, &rx);
+                let started = std::time::Instant::now();
+                if saved.on {
+                    saved.before_turn(&store, &mut agent);
+                    saved.add(&store, &out, clients, vec![StoredMessage { from_user: true, text: text.clone(), meta: String::new() }]);
+                }
+                let mut meta = Vec::new();
+                let reply = run_turn(&mut agent, brain, &text, &stop, &out, &rx, &mut meta);
+                if saved.on {
+                    meta.push(if stop.load(Ordering::Relaxed) { "stopped".into() } else { String::new() });
+                    if let Err(e) = &reply {
+                        meta.push(format!("error: {e:#}"));
+                    }
+                    meta.push(format!("{:.1} s", started.elapsed().as_secs_f32()));
+                    let meta = meta.into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · ");
+                    let text = reply.as_ref().map_or(String::new(), |t| t.clone());
+                    saved.add(&store, &out, clients, vec![StoredMessage { from_user: false, text, meta }]);
+                }
                 match reply {
                     Ok(text) => send(&out, &DaemonMsg::Done { text })?,
                     Err(e) => send(&out, &DaemonMsg::Error { text: format!("{e:#}") })?,
                 }
             }
+            ClientMsg::ChatList => {
+                clients.wants_chats(&out);
+                send(&out, &DaemonMsg::Chats { chats: store.infos() })?;
+            }
+            ClientMsg::Open { id } => {
+                clients.wants_chats(&out);
+                let loaded = match id.as_deref().filter(|id| !id.is_empty()) {
+                    Some(id) => match store.load(id) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            send(&out, &DaemonMsg::Error { text: "that chat isn't kept here any more (deleted on another device?)".into() })?;
+                            continue;
+                        }
+                    },
+                    None => crate::chats::StoredChat { id: String::new(), ..Default::default() },
+                };
+                chat.into_iter().for_each(crate::learn::ended);
+                chat = Some(next_chat());
+                agent.set_history(loaded.messages.iter().map(|m| (m.from_user, m.text.clone())));
+                saved = Saved { on: true, id: (!loaded.id.is_empty()).then(|| loaded.id.clone()), seen: loaded.messages.len() };
+                send(&out, &DaemonMsg::Chat { chat: fit(loaded) })?;
+            }
+            ClientMsg::Get { id } => match store.load(&id) {
+                Ok(c) => send(&out, &DaemonMsg::Chat { chat: fit(c) })?,
+                Err(_) => send(&out, &DaemonMsg::Error { text: "that chat isn't kept here any more (deleted on another device?)".into() })?,
+            },
+            ClientMsg::Rename { id, title } => match store.rename(&id, &title) {
+                Ok(()) => {
+                    if let Ok(c) = store.load(&id) {
+                        changed(clients, &c, false);
+                    }
+                    send(&out, &DaemonMsg::Done { text: String::new() })?;
+                }
+                Err(e) => send(&out, &DaemonMsg::Error { text: format!("couldn't rename the chat: {e:#}") })?,
+            },
+            ClientMsg::Delete { id } => match store.delete(&id) {
+                Ok(()) => {
+                    clients.broadcast_chats(&DaemonMsg::ChatChanged { id, title: String::new(), updated: 0, messages: 0, deleted: true });
+                    send(&out, &DaemonMsg::Done { text: String::new() })?;
+                }
+                Err(e) => send(&out, &DaemonMsg::Error { text: format!("couldn't delete the chat: {e:#}") })?,
+            },
+            ClientMsg::Import { chat: imported } => match store.import(imported) {
+                Ok(id) => {
+                    if let Ok(c) = store.load(&id) {
+                        changed(clients, &c, false);
+                    }
+                    send(&out, &DaemonMsg::Done { text: id })?;
+                }
+                Err(e) => send(&out, &DaemonMsg::Error { text: format!("couldn't keep that chat: {e:#}") })?,
+            },
             ClientMsg::Tools { tools } => agent.set_offered(tools),
             // The answer to a call that isn't waited for any more.
             ClientMsg::Result { .. } => {}
             ClientMsg::Approve { .. } => send(&out, &DaemonMsg::Error { text: "nothing is waiting for a yes or no".into() })?,
             ClientMsg::New => {
                 agent.clear();
+                saved.id = None;
+                saved.seen = 0;
                 chat.into_iter().for_each(crate::learn::ended);
                 chat = Some(next_chat());
                 send(&out, &DaemonMsg::Done { text: String::new() })?;
             }
             ClientMsg::History { messages } => {
+                saved = Saved::default();
                 chat.into_iter().for_each(crate::learn::ended);
                 chat = Some(next_chat());
                 agent.set_history(messages.into_iter().map(|m| (m.user, m.text)));
@@ -554,14 +672,14 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
     Ok(())
 }
 
-fn run_turn(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBool, out: &Mutex<UnixStream>, rx: &Receiver<ClientMsg>) -> Result<String> {
+fn run_turn(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBool, out: &Mutex<UnixStream>, rx: &Receiver<ClientMsg>, meta: &mut Vec<String>) -> Result<String> {
     LAST_REQUEST.store(crate::reminders::now(), Ordering::Relaxed);
-    let reply = run_turn_locked(agent, brain, text, stop, out, rx);
+    let reply = run_turn_locked(agent, brain, text, stop, out, rx, meta);
     LAST_REQUEST.store(crate::reminders::now(), Ordering::Relaxed);
     reply
 }
 
-fn run_turn_locked(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBool, out: &Mutex<UnixStream>, rx: &Receiver<ClientMsg>) -> Result<String> {
+fn run_turn_locked(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBool, out: &Mutex<UnixStream>, rx: &Receiver<ClientMsg>, meta: &mut Vec<String>) -> Result<String> {
     let mut guard = match brain.try_lock() {
         Ok(g) => g,
         Err(_) => {
@@ -571,6 +689,16 @@ fn run_turn_locked(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &A
         }
     };
     let mut events = |e: AgentEvent| {
+        // The grey line kept under the reply in a saved chat, as the apps draw it.
+        match &e {
+            AgentEvent::Notice(text) | AgentEvent::Tool(text) => meta.push(text.clone()),
+            AgentEvent::ToolResult { text, ok: false } => {
+                if let Some(last) = meta.last_mut() {
+                    last.push_str(if text == "declined" { " (you said no)" } else { " (didn't work)" });
+                }
+            }
+            _ => {}
+        }
         let msg = match e {
             AgentEvent::Text(text) => DaemonMsg::Text { text },
             AgentEvent::Notice(text) => DaemonMsg::Notice { text },
@@ -615,6 +743,62 @@ fn read_line(reader: &mut impl BufRead) -> std::io::Result<Option<Result<String,
         return Ok(Some(Err(())));
     }
     Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())))
+}
+
+/// The saved chat a connection is in.
+#[derive(Default)]
+struct Saved {
+    /// The client asked ojpd to keep its chats.
+    on: bool,
+    /// None until the chat's first message is saved.
+    id: Option<String>,
+    /// How many of its messages this connection's conversation has: fewer than the store means another
+    /// device went on with the chat meanwhile.
+    seen: usize,
+}
+
+impl Saved {
+    /// Take in what other devices added to the chat since this connection last looked.
+    fn before_turn(&mut self, store: &crate::chats::ChatStore, agent: &mut Agent) {
+        let Some(chat) = self.id.as_deref().and_then(|id| store.load(id).ok()) else { return };
+        if chat.messages.len() != self.seen {
+            agent.set_history(chat.messages.iter().map(|m| (m.from_user, m.text.clone())));
+            self.seen = chat.messages.len();
+        }
+    }
+
+    fn add(&mut self, store: &crate::chats::ChatStore, out: &Mutex<UnixStream>, clients: &Clients, messages: Vec<StoredMessage>) {
+        match store.append(self.id.as_deref(), messages) {
+            Ok(chat) => {
+                if self.id.as_deref() != Some(chat.id.as_str()) {
+                    let _ = send(out, &DaemonMsg::Opened { id: chat.id.clone() });
+                    self.id = Some(chat.id.clone());
+                }
+                self.seen = chat.messages.len();
+                changed(clients, &chat, false);
+            }
+            Err(e) => {
+                let _ = send(out, &DaemonMsg::Notice { text: format!("couldn't save the chat: {e:#}") });
+            }
+        }
+    }
+}
+
+/// Tell every client that a saved chat changed.
+fn changed(clients: &Clients, chat: &crate::chats::StoredChat, deleted: bool) {
+    clients.broadcast_chats(&DaemonMsg::ChatChanged { id: chat.id.clone(), title: chat.title.clone(), updated: chat.updated, messages: chat.messages.len(), deleted });
+}
+
+/// A chat small enough to send in one message over the device link (8 MB): very long ones lose their
+/// oldest messages.
+fn fit(mut chat: crate::chats::StoredChat) -> crate::chats::StoredChat {
+    const MOST: usize = 4 << 20;
+    let mut size: usize = chat.messages.iter().map(|m| m.text.len() + m.meta.len() + 64).sum();
+    while size > MOST && chat.messages.len() > 1 {
+        let m = chat.messages.remove(0);
+        size -= m.text.len() + m.meta.len() + 64;
+    }
+    chat
 }
 
 /// The agent's way to the client of a session.

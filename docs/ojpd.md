@@ -209,6 +209,22 @@ for pairing (Noise XX: each device proves its own key; nothing else gets in).
 `ojpd --devices` lists the devices that may use it; `ojpd --unpair <name>` takes that away. The
 permission (`daemon` in `peers.json`) is only given by `ojpd --pair`, not by pairing the apps.
 
+### Chats on every device
+
+ojpd keeps the chats (`<data dir>/ojp/chats/`, one file per chat, readable by your user only), and
+every app that uses it shows the same list: start a chat on the computer and go on with it on the
+phone, or the other way round. When a chat changes, every app showing it is told at once. Interactive
+`ojpc` sessions are kept too.
+
+- Chats travel only over the local socket (your user only) or the encrypted link, and only to devices
+  paired with `ojpd --pair`; `ojpd --unpair <name>` cuts a device off. A paired device can read,
+  rename and delete chats, like the assistant it already uses.
+- The app on the computer shares ojpd's folder, so its chats from before are all there.
+- A phone that can't reach the computer answers with its own model (if it has one) and keeps those
+  chats itself; on reconnecting it hands them over and deletes its copies, so a chat deleted on the
+  computer meanwhile can't come back from the phone. A chat both went on with separately is kept twice.
+- An app older than 0.1.0-dev.4 keeps its own chats, as before.
+
 ## Tasks for later
 
 Give it a job to do on its own: `/task look through my Documents and put every deadline on my todo list`, or in
@@ -269,6 +285,12 @@ Client to daemon:
 | `new` | | start a new conversation (answered with `done`) |
 | `status` | | answered with `status` |
 | `unload` | | free the graphics card (answered with `done`) |
+| `chat_list` | | the kept chats, answered with `chats` |
+| `open` | `id` (optional) | go on with kept chat `id`, or start a new one; answered with `chat`. From then on this connection's conversation is saved by ojpd |
+| `get` | `id` | a kept chat without going on with it; answered with `chat` |
+| `rename` | `id`, `title` | empty title: back to the automatic one; answered with `done` |
+| `delete` | `id` | answered with `done` |
+| `import` | `chat` | a chat made while ojpd couldn't be reached; answered with `done` and the id it is kept under |
 
 Daemon to client:
 
@@ -284,7 +306,14 @@ Daemon to client:
 | `done` | `text` | the request is finished; `text` is the whole answer |
 | `error` | `text` | the request failed |
 | `status` | `brain`, `free_vram_mb`, `game` | `game` is the running game's name, if any |
-| `event` | `kind`, `text` | sent to every client by itself: `reminder` (a timer or reminder is due), `brain` (game mode unloaded the model) |
+| `event` | `kind`, `text` | sent to every client by itself: `reminder` (a timer or reminder is due), `brain` (game mode unloaded the model), `memory`, `task`, `problem` (a mistake in config.toml, on connecting) |
+| `chats` | `chats` | `[{id, title, updated}]`, newest first |
+| `chat` | `chat` | `{id, title, updated, messages: [{from_user, text, meta}], renamed}`; a very long chat comes with only its newest messages |
+| `opened` | `id` | the chat this connection is in was saved for the first time, under this id |
+| `chat_changed` | `id`, `title`, `updated`, `messages`, `deleted` | a kept chat changed, on any device; sent to clients that sent `chat_list` or `open` |
+
+A client skips lines it doesn't understand (a newer ojpd), and ojpd answers one it doesn't understand
+with `error`. Lines are limited to 16 MB.
 
 Each connection is its own conversation; the brain is shared, so a second client's request waits
 for the first one's (it gets a `notice` saying so). Anything other than `approve` sent while an `ask`

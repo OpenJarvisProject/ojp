@@ -6,7 +6,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::Context;
-use ojp_core::chats::StoredMessage;
+use ojp_core::chats::{ChatInfo, StoredChat, StoredMessage};
 use ojp_core::daemon::{ClientMsg, Connection, DaemonMsg, Said, write_msg};
 
 use super::Request;
@@ -24,6 +24,10 @@ pub struct Service {
     pub id: u64,
     /// The paired device it runs on; empty: this one.
     pub device: String,
+    /// It keeps the chats, for every device (an older ojpd doesn't: then the app keeps its own).
+    pub synced: bool,
+    /// The id ojpd gave the chat being written in, when its first message was saved.
+    opened: Option<String>,
 }
 
 fn send_now(msg: &ClientMsg) {
@@ -96,6 +100,7 @@ impl Service {
             while let Ok(Some(msg)) = incoming.recv() {
                 let sent = match msg {
                     DaemonMsg::Event { kind, text } => tx.send(Request::ServiceEvent { kind, text }).is_ok(),
+                    DaemonMsg::ChatChanged { id, messages, deleted, .. } => tx.send(Request::ChatChanged { id, messages, deleted }).is_ok(),
                     msg => replies_tx.send(msg).is_ok(),
                 };
                 if !sent {
@@ -114,7 +119,74 @@ impl Service {
         if ojp_core::tools::phone_mode() {
             conn.send(&ClientMsg::Tools { tools: ojp_core::tools::phone_schemas() })?;
         }
-        Ok(Service { conn, replies, id, device })
+        let mut service = Service { conn, replies, id, device, synced: false, opened: None };
+        service.synced = service.chat_list().is_some();
+        Ok(service)
+    }
+
+    /// The chats ojpd keeps, newest first; None from an ojpd that doesn't keep them.
+    pub fn chat_list(&mut self) -> Option<Vec<ChatInfo>> {
+        self.conn.send(&ClientMsg::ChatList).ok()?;
+        self.wait(|m| match m {
+            DaemonMsg::Chats { chats } => Some(Some(chats)),
+            DaemonMsg::Error { .. } => Some(None),
+            _ => None,
+        })
+        .flatten()
+    }
+
+    /// Go on with a kept chat (or start a new one, with None); returns it as kept.
+    pub fn open(&mut self, id: Option<&str>) -> anyhow::Result<StoredChat> {
+        self.opened = None;
+        self.conn.send(&ClientMsg::Open { id: id.map(str::to_string) })?;
+        self.chat_reply()
+    }
+
+    /// A kept chat, without going on with it.
+    pub fn get(&mut self, id: &str) -> anyhow::Result<StoredChat> {
+        self.conn.send(&ClientMsg::Get { id: id.into() })?;
+        self.chat_reply()
+    }
+
+    fn chat_reply(&mut self) -> anyhow::Result<StoredChat> {
+        match self.wait(|m| match m {
+            DaemonMsg::Chat { chat } => Some(Ok(chat)),
+            DaemonMsg::Error { text } => Some(Err(anyhow::anyhow!(text))),
+            _ => None,
+        }) {
+            Some(r) => r,
+            None => anyhow::bail!("the assistant service didn't answer"),
+        }
+    }
+
+    pub fn rename(&mut self, id: &str, title: &str) -> anyhow::Result<String> {
+        self.call(ClientMsg::Rename { id: id.into(), title: title.into() })
+    }
+
+    pub fn delete(&mut self, id: &str) -> anyhow::Result<String> {
+        self.call(ClientMsg::Delete { id: id.into() })
+    }
+
+    /// Hand over a chat made while ojpd couldn't be reached; returns the id it is kept under.
+    pub fn import(&mut self, chat: StoredChat) -> anyhow::Result<String> {
+        self.call(ClientMsg::Import { chat })
+    }
+
+    /// The id the chat being written in got from ojpd, once.
+    pub fn take_opened(&mut self) -> Option<String> {
+        self.opened.take()
+    }
+
+    fn call(&mut self, msg: ClientMsg) -> anyhow::Result<String> {
+        self.conn.send(&msg)?;
+        match self.wait(|m| match m {
+            DaemonMsg::Done { text } => Some(Ok(text)),
+            DaemonMsg::Error { text } => Some(Err(anyhow::anyhow!(text))),
+            _ => None,
+        }) {
+            Some(r) => r,
+            None => anyhow::bail!("the assistant service didn't answer"),
+        }
     }
 
     /// What ojpd should take as the conversation so far (a saved chat was opened, or a new one started).
@@ -168,6 +240,7 @@ impl Service {
             match self.replies.recv() {
                 Ok(DaemonMsg::Done { text }) => return Ok(text),
                 Ok(DaemonMsg::Error { text }) => anyhow::bail!(text),
+                Ok(DaemonMsg::Opened { id }) => self.opened = Some(id),
                 Ok(DaemonMsg::Call { id, tool, args }) => {
                     let (text, ok) = match run_here(&tool, &args, on) {
                         Ok(text) => (text, true),

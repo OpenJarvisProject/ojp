@@ -255,9 +255,96 @@ def chatty():
     print(f"     (30 turns in {time.time() - t:.1f} s)")
 
 
+def chat_sync():
+    pc, phone = C(), C()
+    pc.send(type="chat_list")
+    before = {c["id"] for c in pc.until({"chats"})[0]["chats"]}
+    for c in (pc, phone):
+        c.send(type="open")
+        m, seen = c.until({"chat", "error"})
+        assert m and m["type"] == "chat" and m["chat"]["messages"] == [], f"open: {seen}"
+    pc.send(type="say", text="list for sync")
+    m, seen = pc.until({"done"})
+    opened = [x for x in seen if x["type"] == "opened"]
+    assert len(opened) == 1, f"no id for the new chat: {seen}"
+    cid = opened[0]["id"]
+    # The phone hears about it twice: the question, then the answer.
+    counts = []
+    while len(counts) < 2:
+        m, _ = phone.until({"chat_changed"}, 10)
+        assert m, "the phone wasn't told"
+        if m["id"] == cid:
+            counts.append(m["messages"])
+    assert counts == [1, 2], counts
+    phone.send(type="chat_list")
+    chats = phone.until({"chats"})[0]["chats"]
+    assert chats[0]["id"] == cid and chats[0]["title"] == "list for sync", chats[:2]
+    phone.send(type="open", id=cid)
+    chat = phone.until({"chat"})[0]["chat"]
+    assert [x["from_user"] for x in chat["messages"]] == [True, False] and "Here is a test" in chat["messages"][1]["text"], chat
+    assert chat["messages"][1]["meta"].endswith(" s"), chat["messages"][1]["meta"]
+    # The phone goes on with it; then the computer does: each takes in what the other said.
+    phone.send(type="say", text="code please")
+    assert phone.until({"done"})[0]
+    pc.send(type="say", text="hello again")
+    m, seen = pc.until({"done"})
+    assert not [x for x in seen if x["type"] == "opened"], "a second chat was made"
+    phone.send(type="open", id=cid)
+    chat = phone.until({"chat"})[0]["chat"]
+    assert [x["text"] for x in chat["messages"] if x["from_user"]] == ["list for sync", "code please", "hello again"], chat
+    # Rename and delete reach every device.
+    phone.send(type="rename", id=cid, title="Renamed on the phone")
+    assert phone.until({"done"})[0]
+    m = None
+    while not m or m["id"] != cid:
+        m, _ = pc.until({"chat_changed"}, 10)
+    assert m["title"] == "Renamed on the phone", m
+    pc.send(type="delete", id=cid)
+    assert pc.until({"done"})[0]
+    m = None
+    while not m or m["id"] != cid:
+        m, _ = phone.until({"chat_changed"}, 10)
+    assert m["deleted"], m
+    # A chat the phone made offline is handed over; an old copy changes nothing.
+    offline = {"id": "offline1", "title": "said offline", "updated": 5, "messages": [{"from_user": True, "text": "said offline", "meta": ""}, {"from_user": False, "text": "ok", "meta": ""}]}
+    phone.send(type="import", chat=offline)
+    kept = phone.until({"done"})[0]["text"]
+    phone.send(type="import", chat={**offline, "messages": offline["messages"][:1]})
+    assert phone.until({"done"})[0]["text"] == kept
+    phone.send(type="delete", id=kept)
+    assert phone.until({"done"})[0]
+    # An old app (history, no open) keeps its own chats: nothing is saved for it.
+    old = C()
+    pc.until({"chat_changed"}, 1)  # (the deletes above)
+    old.send(type="history", messages=[])
+    old.until({"done"})
+    old.send(type="say", text="hello from an old app")
+    old.until({"done"})
+    old.send(type="chat_list")
+    after = {c["id"] for c in old.until({"chats"})[0]["chats"]}
+    assert after == before, f"left behind: {after - before}"
+    # It isn't sent chat news it wouldn't understand: a chat changing elsewhere reaches only new clients.
+    old2 = C()
+    pc.send(type="open"); pc.until({"chat"})
+    pc.send(type="say", text="hello while an old app listens"); pc.until({"done"})
+    old2.send(type="status")
+    _, seen = old2.until({"status"})
+    assert not [x for x in seen if x["type"] == "chat_changed"], seen
+    pc.send(type="chat_list")
+    for c in pc.until({"chats"})[0]["chats"]:
+        if c["title"] == "hello while an old app listens":
+            pc.send(type="delete", id=c["id"]); pc.until({"done"})
+    old2.close()
+    # Crafted ids reach nothing outside the chats folder.
+    phone.send(type="open", id="../../config")
+    assert phone.until({"chat", "error"})[0]["type"] == "error"
+    for c in (pc, phone, old):
+        c.close()
+
+
 for name, fn in [("works", works), ("two_at_once", two_at_once), ("status_while_busy", status_while_busy),
                  ("gone_mid_reply", gone_mid_reply), ("gone_while_asked", gone_while_asked), ("stop_mid_reply", stop_mid_reply),
                  ("phone_gone_mid_call", phone_gone_mid_call), ("phone_tool_never_answers", phone_tool_never_answers),
-                 ("junk", junk), ("many_clients", many_clients), ("chatty", chatty), ("model_dies", model_dies), ("huge_line", huge_line)]:
+                 ("junk", junk), ("many_clients", many_clients), ("chatty", chatty), ("model_dies", model_dies), ("huge_line", huge_line), ("chat_sync", chat_sync)]:
     check(name, fn)
 print(f"\n{sum(r[1] == 'ok' for r in results)}/{len(results)} passed")

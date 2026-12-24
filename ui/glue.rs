@@ -47,6 +47,12 @@ enum Request {
     Preview,
     /// Something ojpd announced: a reminder is due, game mode unloaded the model.
     ServiceEvent { kind: String, text: String },
+    /// A chat kept by ojpd changed, perhaps on another device: it has `messages` messages now.
+    ChatChanged { id: String, messages: usize, deleted: bool },
+    /// Copy a chat ojpd keeps (not on this device) to the clipboard.
+    CopyChat(String),
+    /// The chat list was opened: bring it up to date.
+    RefreshList,
     /// The connection to ojpd with this number ended.
     ServiceGone(u64),
     /// Settings was opened: what ojpd has loaded and the tasks, as they are now.
@@ -322,18 +328,28 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
     });
     // Copy a whole saved chat to the clipboard. Not through the worker, which may be busy generating.
     chat.on_copy_chat({
-        let (weak, store) = (ui.as_weak(), ChatStore::new(&data_dir));
+        let (weak, store, send) = (ui.as_weak(), ChatStore::new(&data_dir), send.clone());
         let assistant = assistant_name.clone();
         move |id| {
             let (weak, store, assistant, id) = (weak.clone(), store.clone(), assistant.clone(), id.to_string());
+            let send = send.clone();
             std::thread::spawn(move || {
-                let note = match store.load(&id).map(|c| c.transcript(&assistant)).and_then(|t| ojp_core::platform::copy_text(&t).map(|_| t)) {
-                    Ok(text) => format!("Copied the chat ({} characters).", text.chars().count()),
+                let Ok(saved) = store.load(&id) else {
+                    // Kept by ojpd, not on this device: the worker asks it.
+                    send(Request::CopyChat(id));
+                    return;
+                };
+                let note = match ojp_core::platform::copy_text(&saved.transcript(&assistant)) {
+                    Ok(()) => format!("Copied the chat ({} characters).", saved.transcript(&assistant).chars().count()),
                     Err(e) => format!("Couldn't copy the chat: {e:#}"),
                 };
                 let _ = weak.upgrade_in_event_loop(move |ui| ui.global::<Chat>().set_status(note.into()));
             });
         }
+    });
+    chat.on_list_shown({
+        let send = send.clone();
+        move || send(Request::RefreshList)
     });
     chat.on_delete_chat({
         let send = send.clone();
@@ -480,12 +496,45 @@ fn stop_reply() {
 }
 
 /// Use ojpd from now on, if it is running (and the config doesn't say otherwise).
-fn connect_service(setup: &Setup, ui: &slint::Weak<AppWindow>, tx: &mpsc::Sender<Request>, chat: &StoredChat) -> Option<Service> {
+fn connect_service(setup: &Setup, ui: &slint::Weak<AppWindow>, tx: &mpsc::Sender<Request>, store: &ChatStore, chat: &mut StoredChat) -> Option<Service> {
     // The one on this computer; or, when that is what the user chose, a paired computer's.
     let here = !ojp_core::tools::phone_mode() && setup.config.daemon.app;
     let there = setup.config.link.brain == "ojpd";
     let mut service = here.then(|| Service::connect(tx, false).ok()).flatten().or_else(|| there.then(|| Service::connect(tx, true).ok()).flatten())?;
-    service.set_history(&chat.messages);
+    if service.synced {
+        // Chats this device made while it couldn't reach the computer go to it, and then live only there
+        // (so one deleted there can't come back from a copy here). The app on the computer itself shares
+        // ojpd's folder: nothing to hand over.
+        if !service.device.is_empty() {
+            for local in store.list() {
+                let old = local.id.clone();
+                match service.import(local) {
+                    Ok(id) => {
+                        let _ = store.delete(&old);
+                        if chat.id == old {
+                            chat.id = id;
+                        }
+                    }
+                    Err(e) => eprintln!("openjarvis: couldn't hand chat {old} to the computer: {e:#}"),
+                }
+            }
+        }
+        let going_on = (!chat.messages.is_empty()).then(|| chat.id.clone());
+        match service.open(going_on.as_deref()) {
+            Ok(kept) if going_on.is_some() => *chat = kept,
+            Ok(_) => {}
+            Err(_) => {
+                // Deleted on another device meanwhile.
+                *chat = StoredChat::new();
+                let _ = service.open(None);
+            }
+        }
+        let mut wrapped = Some(service);
+        show_chat(ui, store, chat_rows(store, &mut wrapped), chat);
+        service = wrapped.expect("just wrapped");
+    } else {
+        service.set_history(&chat.messages);
+    }
     set_download(ui, false, String::new(), -1.0);
     drop_setup_messages(ui);
     set_model_note(ui, "The app uses the assistant service (ojpd) and its model. The choice here is only for when that can't be reached.".into(), false);
@@ -505,7 +554,7 @@ fn service_installed() -> bool {
 }
 
 /// Start ojpd (installed, but not running) and wait for it to listen: the app is a window onto it.
-fn start_service(setup: &Setup, ui: &slint::Weak<AppWindow>, tx: &mpsc::Sender<Request>, chat: &StoredChat) -> Option<Service> {
+fn start_service(setup: &Setup, ui: &slint::Weak<AppWindow>, tx: &mpsc::Sender<Request>, store: &ChatStore, chat: &mut StoredChat) -> Option<Service> {
     if ojp_core::tools::phone_mode() || !setup.config.daemon.app || !service_installed() {
         return None;
     }
@@ -516,7 +565,7 @@ fn start_service(setup: &Setup, ui: &slint::Weak<AppWindow>, tx: &mpsc::Sender<R
         return None;
     }
     for _ in 0..20 {
-        if let Some(service) = connect_service(setup, ui, tx, chat) {
+        if let Some(service) = connect_service(setup, ui, tx, store, chat) {
             return Some(service);
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -820,11 +869,19 @@ fn push_row(ui: &slint::Weak<AppWindow>, row: impl FnOnce() -> Message + Send + 
 }
 
 /// Show `chat` on screen and refresh the sidebar list.
-fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, chat: &StoredChat) {
+/// The chat list: ojpd's when it keeps the chats, else this device's.
+fn chat_rows(store: &ChatStore, service: &mut Option<Service>) -> Vec<(String, String)> {
+    match service.as_mut().filter(|s| s.synced).map(|s| s.chat_list()) {
+        Some(Some(list)) => list.into_iter().map(|c| (c.id, c.title)).collect(),
+        Some(None) => Vec::new(),
+        None => store.list().into_iter().map(|c| (c.id, c.title)).collect(),
+    }
+}
+
+fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, list: Vec<(String, String)>, chat: &StoredChat) {
     let messages: Vec<StoredMessage> = chat.messages.clone();
     let id = if chat.messages.is_empty() { String::new() } else { chat.id.clone() };
     let draft = store.draft(if id.is_empty() { "new" } else { &id });
-    let list: Vec<(String, String)> = store.list().into_iter().map(|c| (c.id, c.title)).collect();
     let _ = ui.upgrade_in_event_loop(move |ui| {
         let chat = ui.global::<Chat>();
         let model = chat.get_messages();
@@ -1171,8 +1228,8 @@ fn device_rows(handle: &ojp_core::engine::LinkHandle) -> Vec<Device> {
 fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWindow>, tx: mpsc::Sender<Request>) {
     let store = ChatStore::new(&setup.data_dir);
     let mut chat = StoredChat::new();
-    show_chat(&ui, &store, &chat);
-    let mut service = connect_service(&setup, &ui, &tx, &chat).or_else(|| start_service(&setup, &ui, &tx, &chat));
+    show_chat(&ui, &store, chat_rows(&store, &mut None), &chat);
+    let mut service = connect_service(&setup, &ui, &tx, &store, &mut chat).or_else(|| start_service(&setup, &ui, &tx, &store, &mut chat));
     // Looks since the service was lost, until the app's own models have stepped in.
     let mut service_lost: Option<u32> = None;
     let mut engine = if service.is_some() { None } else { load_engine(&setup, &ui) };
@@ -1212,7 +1269,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
         // ojpd was started, or came back, since the last look.
         // A question doesn't wait for a computer out of reach when this device can answer it.
         if service.is_none() && (matches!(request, Request::Devices) || matches!(request, Request::Ask(_)) && (engine.is_none() || setup.config.link.brain != "ojpd")) {
-            service = connect_service(&setup, &ui, &tx, &chat);
+            service = connect_service(&setup, &ui, &tx, &store, &mut chat);
             if service.is_some() {
                 engine = None;
                 if matches!(request, Request::Ask(_)) {
@@ -1224,7 +1281,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
             } else if matches!(request, Request::Devices) && engine.is_none() && lost_for(&mut service_lost) {
                 // It is gone for longer than a restart takes: start it again. Only if that can't be done do
                 // the app's own small models step in.
-                service = start_service(&setup, &ui, &tx, &chat);
+                service = start_service(&setup, &ui, &tx, &store, &mut chat);
                 if service.is_none() && download::missing(&setup.config).is_empty() {
                     engine = load_engine(&setup, &ui);
                     if let Some(engine) = engine.as_mut() {
@@ -1242,6 +1299,35 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 } else if let Some(status) = service.as_mut().and_then(|s| s.status()) {
                     set_state(&ui, false, Some(format!("{status} · {text}")));
                 }
+            }
+            Request::ChatChanged { id, messages, deleted } => {
+                let Some(s) = service.as_mut().filter(|s| s.synced) else { continue };
+                if id == chat.id && deleted {
+                    chat = StoredChat::new();
+                    let _ = s.open(None);
+                    push_note(&ui, "This chat was deleted on another device.".into());
+                    show_chat(&ui, &store, chat_rows(&store, &mut service), &chat);
+                } else if id == chat.id && messages > chat.messages.len() {
+                    // Another device went on with the chat on screen.
+                    if let Ok(kept) = s.open(Some(&id)) {
+                        chat = kept;
+                    }
+                    show_chat(&ui, &store, chat_rows(&store, &mut service), &chat);
+                } else {
+                    refresh_list(&ui, chat_rows(&store, &mut service), &chat);
+                }
+            }
+            Request::RefreshList => refresh_list(&ui, chat_rows(&store, &mut service), &chat),
+            Request::CopyChat(id) => {
+                let got = match service.as_mut().filter(|s| s.synced) {
+                    Some(s) => s.get(&id),
+                    None => store.load(&id),
+                };
+                let note = match got.map(|c| c.transcript(&setup.config.persona.name)).and_then(|t| ojp_core::platform::copy_text(&t).map(|_| t)) {
+                    Ok(text) => format!("Copied the chat ({} characters).", text.chars().count()),
+                    Err(e) => format!("Couldn't copy the chat: {e:#}"),
+                };
+                let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Chat>().set_status(note.into()));
             }
             Request::ServiceGone(id) => {
                 if service.as_ref().is_some_and(|s| s.id == id) {
@@ -1298,7 +1384,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                     engine.set_brain(brain);
                 }
                 if brain == "ojpd" && service.is_none() {
-                    service = connect_service(&setup, &ui, &tx, &chat);
+                    service = connect_service(&setup, &ui, &tx, &store, &mut chat);
                     if service.is_some() {
                         engine = None;
                     } else if let Err(e) = Service::connect(&tx, true) {
@@ -1404,26 +1490,39 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
             Request::NewChat => {
                 chat = StoredChat::new();
                 if let Some(service) = service.as_mut() {
-                    service.set_history(&[]);
+                    if service.synced {
+                        let _ = service.open(None);
+                    } else {
+                        service.set_history(&[]);
+                    }
                 }
                 if let Some(engine) = engine.as_mut() {
                     engine.clear();
                 }
-                show_chat(&ui, &store, &chat);
+                show_chat(&ui, &store, chat_rows(&store, &mut service), &chat);
             }
-            Request::OpenChat(id) => match store.load(&id) {
-                Ok(loaded) => {
-                    chat = loaded;
-                    if let Some(service) = service.as_mut() {
-                        service.set_history(&chat.messages);
+            Request::OpenChat(id) => {
+                let opened = match service.as_mut().filter(|s| s.synced) {
+                    Some(s) => s.open(Some(&id)),
+                    None => store.load(&id),
+                };
+                match opened {
+                    Ok(loaded) => {
+                        chat = loaded;
+                        if let Some(service) = service.as_mut().filter(|s| !s.synced) {
+                            service.set_history(&chat.messages);
+                        }
+                        if let Some(engine) = engine.as_mut() {
+                            engine.set_history(chat.messages.iter().map(|m| (m.from_user, m.text.clone())));
+                        }
+                        show_chat(&ui, &store, chat_rows(&store, &mut service), &chat);
                     }
-                    if let Some(engine) = engine.as_mut() {
-                        engine.set_history(chat.messages.iter().map(|m| (m.from_user, m.text.clone())));
+                    Err(e) => {
+                        push_message(&ui, format!("Couldn't open that chat: {e:#}"), "error");
+                        refresh_list(&ui, chat_rows(&store, &mut service), &chat);
                     }
-                    show_chat(&ui, &store, &chat);
                 }
-                Err(e) => push_message(&ui, format!("Couldn't open that chat: {e:#}"), "error"),
-            },
+            }
             Request::PhoneCheck(full) => {
                 set_state(&ui, true, Some("Checking what the phone lets me do…".into()));
                 let report = ojp_core::tools_android::self_check(full, false);
@@ -1431,36 +1530,48 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 chat.messages.push(StoredMessage { from_user: false, text: report, meta: "phone check".into() });
                 chat.refresh_title();
                 chat.touch();
-                let _ = store.save(&chat);
-                show_chat(&ui, &store, &chat);
-                refresh_list(&ui, &store, &chat);
+                if !service.as_ref().is_some_and(|s| s.synced) {
+                    let _ = store.save(&chat);
+                }
+                show_chat(&ui, &store, chat_rows(&store, &mut service), &chat);
                 set_state(&ui, false, Some(String::new()));
             }
             Request::RenameChat(id, title) => {
-                if let Err(e) = store.rename(&id, &title) {
+                let renamed = match service.as_mut().filter(|s| s.synced) {
+                    Some(s) => s.rename(&id, &title).map(|_| ()),
+                    None => store.rename(&id, &title),
+                };
+                if let Err(e) = renamed {
                     push_message(&ui, format!("Couldn't rename the chat: {e:#}"), "settings");
                 }
-                if id == chat.id
-                    && let Ok(renamed) = store.load(&id)
-                {
-                    chat.title = renamed.title;
-                    chat.renamed = renamed.renamed;
-                }
-                show_chat(&ui, &store, &chat);
+                refresh_list(&ui, chat_rows(&store, &mut service), &chat);
             }
             Request::DeleteChat(id) => {
-                let _ = store.delete(&id);
+                match service.as_mut().filter(|s| s.synced) {
+                    Some(s) => {
+                        if let Err(e) = s.delete(&id) {
+                            push_message(&ui, format!("Couldn't delete the chat: {e:#}"), "settings");
+                        }
+                    }
+                    None => {
+                        let _ = store.delete(&id);
+                    }
+                }
                 let _ = store.set_draft(&id, "");
                 if id == chat.id {
                     chat = StoredChat::new();
                     if let Some(service) = service.as_mut() {
-                        service.set_history(&[]);
+                        if service.synced {
+                            let _ = service.open(None);
+                        } else {
+                            service.set_history(&[]);
+                        }
                     }
                     if let Some(engine) = engine.as_mut() {
                         engine.clear();
                     }
                 }
-                show_chat(&ui, &store, &chat);
+                show_chat(&ui, &store, chat_rows(&store, &mut service), &chat);
             }
             Request::Settings { profile, theme, dynamic_colors, main_enabled, tts_enabled, tts_mix, tts_speed, tts_engine, tts_moss_voice, tts_clarity } => {
                 let voice_id = ojp_core::tts::mix_string(&tts_mix);
@@ -1560,7 +1671,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 chat.refresh_title();
                 chat.touch();
                 let _ = store.save(&chat);
-                refresh_list(&ui, &store, &chat);
+                refresh_list(&ui, chat_rows(&store, &mut service), &chat);
                 set_state(&ui, false, None);
             }
             Request::Ask(text) => {
@@ -1640,12 +1751,19 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 });
                 chat.refresh_title();
                 chat.touch();
-                if let Err(e) = store.save(&chat) {
+                // ojpd keeps the chat when it can (for every device); otherwise this device does.
+                let synced = service.as_mut().filter(|s| s.synced).map(|s| s.take_opened());
+                if let Some(opened) = synced {
+                    if let Some(id) = opened {
+                        chat.id = id;
+                    }
+                    meta_note(&ui, meta);
+                } else if let Err(e) = store.save(&chat) {
                     meta_note(&ui, format!("{meta} · not saved: {e:#}"));
                 } else {
                     meta_note(&ui, meta);
                 }
-                refresh_list(&ui, &store, &chat);
+                refresh_list(&ui, chat_rows(&store, &mut service), &chat);
                 let status = service.as_mut().and_then(|s| s.status());
                 set_state(&ui, false, status);
                 let _ = ojp_core::platform::call("busy", "0");
@@ -1709,8 +1827,7 @@ fn meta_note(ui: &slint::Weak<AppWindow>, meta: String) {
     edit_last(ui, move |m| m.meta = meta.into());
 }
 
-fn refresh_list(ui: &slint::Weak<AppWindow>, store: &ChatStore, chat: &StoredChat) {
-    let list: Vec<(String, String)> = store.list().into_iter().map(|c| (c.id, c.title)).collect();
+fn refresh_list(ui: &slint::Weak<AppWindow>, list: Vec<(String, String)>, chat: &StoredChat) {
     let id = chat.id.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
         let c = ui.global::<Chat>();
