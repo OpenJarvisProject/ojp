@@ -765,21 +765,35 @@ impl Incoming {
     }
 }
 
-fn read_msg(reader: &mut BufReader<UnixStream>) -> Result<Option<DaemonMsg>> {
-    let mut line = String::new();
+/// The next message from the daemon. A line this client doesn't understand (a kind of message from a
+/// newer ojpd) is skipped: ending the connection over it would make the client reconnect, get the same
+/// line and lose the connection again, over and over.
+fn read_msg(reader: &mut impl BufRead) -> Result<Option<DaemonMsg>> {
+    let mut line = Vec::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if reader.read_until(b'\n', &mut line)? == 0 {
             return Ok(None);
         }
-        if !line.trim().is_empty() {
-            return Ok(Some(serde_json::from_str(line.trim())?));
+        if let Ok(msg) = serde_json::from_slice::<DaemonMsg>(line.trim_ascii()) {
+            return Ok(Some(msg));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn messages_from_a_newer_daemon_are_skipped() {
+        let lines = "{\"type\":\"hello\",\"name\":\"J\",\"version\":\"9\",\"new_field\":1}\n\
+                     {\"type\":\"chat_list\",\"chats\":[]}\n\nnot json\n{\"type\":\"done\",\"text\":\"hi\"}\n";
+        let mut r = std::io::Cursor::new(lines.as_bytes());
+        assert!(matches!(read_msg(&mut r).unwrap(), Some(DaemonMsg::Hello { .. })), "unknown fields are fine");
+        assert_eq!(read_msg(&mut r).unwrap(), Some(DaemonMsg::Done { text: "hi".into() }));
+        assert_eq!(read_msg(&mut r).unwrap(), None);
+    }
+
 
     #[test]
     fn bad_and_overlong_lines_are_answered_not_fatal() {
