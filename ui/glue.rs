@@ -15,6 +15,8 @@ use ojp_core::{Config, Engine, Event};
 use slint::{ComponentHandle, Model, ModelRc, StyledText, VecModel};
 
 mod service;
+#[cfg(target_os = "android")]
+pub(crate) use service::report;
 use service::Service;
 
 use crate::{AppWindow, Block, Chat, ChatSummary, Device, Message, Settings};
@@ -1452,6 +1454,8 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 if ojp_core::platform::available() {
                     let text = ojp_core::tools_android::shizuku_text();
                     let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_shizuku_text(text.into()));
+                    let push = ojp_core::platform::call("push_status", "").unwrap_or_else(|e| format!("{e:#}"));
+                    let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_push_text(push.into()));
                 }
                 if let Some(link) = engine.as_ref().and_then(|e| e.link()) {
                     let rows = device_rows(link);
@@ -1767,8 +1771,8 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 let status = service.as_mut().and_then(|s| s.status());
                 set_state(&ui, false, status);
                 let _ = ojp_core::platform::call("busy", "0");
-                if let Some(reply) = chat.messages.last().filter(|m| !m.from_user && !m.text.is_empty()) {
-                    // A notification if the app isn't in front (Android only).
+                if let Some(reply) = chat.messages.last().filter(|m| !m.from_user && !m.text.is_empty() && !service::pushing()) {
+                    // A notification if the app isn't in front (Android only), unless the computer sends them.
                     let _ = ojp_core::platform::call("notify_reply", &reply.text);
                 }
                 if setup.config.tts.enabled {

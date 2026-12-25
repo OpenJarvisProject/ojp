@@ -130,6 +130,8 @@ export global Settings {
     // Android only: optional Shizuku support (see ojp-core::platform).
     in-out property <bool> shizuku-supported: false;
     in-out property <string> shizuku-text;
+    // How notifications from the paired computer reach this phone (its UnifiedPush app).
+    in-out property <string> push-text;
     callback shizuku-action();
     // Try every phone ability and put the report in the chat; true also switches Wi-Fi, Bluetooth and airplane mode off and on.
     callback phone-check(bool);
@@ -1332,6 +1334,13 @@ component SettingsPage inherits Rectangle {
                         description: "Leaving the app with Back keeps it, and the loaded model, running behind one quiet notification. You get a notification when a reply finishes while you are away.";
                         checked <=> Settings.keep-alive;
                         toggled => { Settings.keep-alive-changed(); }
+                    }
+                    Text { text: "Notifications from your computer: " + Settings.push-text; wrap: word-wrap; }
+                    Text {
+                        text: "When you aren't looking at the app, your computer sends replies, questions that need your yes or no, finished tasks and problems as notifications, through a UnifiedPush app of your choice (Undertow, ntfy, …), so this app doesn't need to keep running. They are encrypted for this phone: the push service can't read them.";
+                        wrap: word-wrap;
+                        font-size: 0.85rem;
+                        opacity: 0.65;
                     }
                     Text {
                         text: "Without anything extra, the assistant can set volume, alarms, timers and reminders, open apps, links and settings pages, use the flashlight, start a call or text to a contact, and look up your Wi-Fi, storage and battery. With Shizuku (a free helper app that gives other apps adb's rights once you start it), it can also switch Wi-Fi, Bluetooth and airplane mode on its own, take screenshots and run commands (it always asks before a command).";

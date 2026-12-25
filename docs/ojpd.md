@@ -225,6 +225,30 @@ phone, or the other way round. When a chat changes, every app showing it is told
   computer meanwhile can't come back from the phone. A chat both went on with separately is kept twice.
 - An app older than 0.1.0-dev.4 keeps its own chats, as before.
 
+### Notifications on the phone
+
+When nobody is looking at the app on a paired phone, ojpd tells it by notification: a reply that
+finished, a question waiting for your yes or no, a task done or failed, and a problem such as a
+mistake in config.toml. Nothing of OpenJarvis keeps running on the phone for this: it goes through a
+UnifiedPush app of your choice (for example [Undertow](https://github.com/Zexolver/undertow), which
+runs through Shizuku or root, or ntfy), which wakes the app just long enough to show it.
+
+- The phone makes its own keys and gives them to ojpd over the paired, encrypted link. Every
+  notification is encrypted for that phone alone (Web Push, RFC 8291), so the push service and the
+  UnifiedPush app only see unreadable bytes and when they were sent. One that doesn't decrypt with the
+  phone's keys is dropped.
+- ojpd needs to reach the push service (for Undertow's default, Mozilla's push servers on the
+  internet). A notification carries at most the first 600 characters of a reply; the whole reply is in
+  the chat.
+- Only paired devices get them: after `ojpd --unpair <name>` that device gets nothing more, and its
+  address is forgotten (`<link dir>/push.json`, readable by your user only).
+- Nothing is sent to a phone where the app is open, or while another client that asked is still there
+  (the desktop app, `ojpc`).
+- A reply in a kept chat goes on when the phone drops the connection (the app was closed, the network
+  went): it is saved, and the notification says it is ready.
+- Settings > Phone control shows which UnifiedPush app is used. With several installed, the first one
+  found is used.
+
 ## Tasks for later
 
 Give it a job to do on its own: `/task look through my Documents and put every deadline on my todo list`, or in
@@ -291,12 +315,14 @@ Client to daemon:
 | `rename` | `id`, `title` | empty title: back to the automatic one; answered with `done` |
 | `delete` | `id` | answered with `done` |
 | `import` | `chat` | a chat made while ojpd couldn't be reached; answered with `done` and the id it is kept under |
+| `presence` | `active` | whether someone is looking at the app (phones send it when the app goes to the background and comes back); not answered. A client that never sends it counts as looking while connected |
+| `push` | `endpoint`, `p256dh`, `auth` | where this paired device wants notifications: a Web Push address, its P-256 public key and 16-byte secret (base64url); an empty endpoint: none any more. Not answered; a problem comes back as an `event` of kind `problem` |
 
 Daemon to client:
 
 | type | fields | meaning |
 |---|---|---|
-| `hello` | `name`, `version` | first line on every connection |
+| `hello` | `name`, `version`, `features` | first line on every connection; `features` lists what this ojpd understands beyond the first version: `chats`, `push` |
 | `text` | `text` | reply text as it is written |
 | `notice` | `text` | a grey line: model loading, limits reached |
 | `tool` | `call` | a tool is running, e.g. `set_timer(minutes=5)` |
@@ -317,7 +343,8 @@ with `error`. Lines are limited to 16 MB.
 
 Each connection is its own conversation; the brain is shared, so a second client's request waits
 for the first one's (it gets a `notice` saying so). Anything other than `approve` sent while an `ask`
-is waiting counts as no. Closing the connection stops whatever it asked for.
+is waiting counts as no. Closing the connection stops whatever it asked for, except a reply in a kept
+chat (after `open`), which goes on and is saved.
 
 ```
 > {"type":"say","text":"set a 5 minute timer"}

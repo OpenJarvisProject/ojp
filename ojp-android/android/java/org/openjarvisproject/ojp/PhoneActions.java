@@ -54,7 +54,7 @@ public final class PhoneActions {
     public static void init(Activity a) {
         activity = a;
         a.getApplication().registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
-            public void onActivityResumed(Activity x) { visible = true; }
+            public void onActivityResumed(Activity x) { visible = true; Push.clearAsk(x); }
             public void onActivityPaused(Activity x) { visible = false; }
             public void onActivityCreated(Activity x, Bundle b) {}
             public void onActivityStarted(Activity x) {}
@@ -121,6 +121,14 @@ public final class PhoneActions {
 
     private static String dispatch(String method, String arg) throws Exception {
         switch (method) {
+            // Notifications from the computer (see Push): its address and keys, and how they get here.
+            case "push_info":
+                return Push.info(ctx());
+            case "push_status":
+                return Push.status(ctx());
+            // Whether someone is looking at the app (ojpd only sends notifications when nobody is).
+            case "visible":
+                return visible && ((android.os.PowerManager) ctx().getSystemService(Context.POWER_SERVICE)).isInteractive() ? "yes" : "no";
             case "volume": {
                 AudioManager am = (AudioManager) ctx().getSystemService(Context.AUDIO_SERVICE);
                 int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);

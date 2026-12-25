@@ -268,15 +268,18 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
         let (brain, config, clients, game) = (brain.clone(), config.clone(), clients.clone(), game.clone());
         std::thread::spawn(move || {
             if let Err(e) = session(stream, None, &config, &brain, &clients, &game) {
-                // A client that left while being answered (closed, lost its network) is normal.
-                let left = e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset));
-                if !left {
+                if !left(&e) {
                     eprintln!("ojpd: a client session ended with an error: {e:#}");
                 }
             }
         });
     }
     Ok(())
+}
+
+/// A client that left while being answered (closed, lost its network): normal, not worth a line in the log.
+fn left(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset))
 }
 
 /// Most remote clients connected at once.
@@ -312,7 +315,9 @@ fn accept_remote(listener: std::net::TcpListener, me: crate::link::Identity, bra
                 eprintln!("ojpd: {} disconnected", peer.name);
                 r
             })();
-            if let Err(e) = result {
+            if let Err(e) = result
+                && !left(&e)
+            {
                 eprintln!("ojpd: remote client: {e:#}");
             }
             live.fetch_sub(1, Ordering::SeqCst);

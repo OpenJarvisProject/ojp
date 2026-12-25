@@ -30,6 +30,10 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
         <package android:name="moe.shizuku.privileged.api" />
+        <!-- UnifiedPush distributors (Undertow, ntfy, ...), for notifications from the computer. -->
+        <intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        </intent>
     </queries>
 
     <application
@@ -84,6 +88,16 @@
                 android:value="Keeps the on-device assistant model loaded so it answers quickly" />
         </service>
         <receiver android:name=".ReminderReceiver" android:exported="false" />
+        <!-- Notifications from the computer, delivered by the user's UnifiedPush distributor. Exported so
+             the distributor can reach it; only broadcasts with this app's token that decrypt with its keys count. -->
+        <receiver android:name=".PushReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+            </intent-filter>
+        </receiver>
 
         <!-- Shizuku hands its binder to the app through this provider (Apache-2.0, from rikka.shizuku:provider). -->
         <provider

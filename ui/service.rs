@@ -16,6 +16,42 @@ static SENDER: Mutex<Option<UnixStream>> = Mutex::new(None);
 /// Where the answer to a question of this device's own goes (a tool ojpd wants used here that needs a yes).
 static HERE: Mutex<Option<mpsc::Sender<bool>>> = Mutex::new(None);
 static NEXT: AtomicU64 = AtomicU64::new(1);
+/// The connection that can take `presence` and `push` (a paired computer's ojpd that knows them); 0: none.
+static PUSHABLE: AtomicU64 = AtomicU64::new(0);
+/// What that connection was last told: its id, whether someone looks at the app, the push address sent.
+static TOLD: Mutex<(u64, Option<bool>, Option<String>)> = Mutex::new((0, None, None));
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// From the phone layer, every second or so: whether someone looks at the app, and the notification address
+/// and keys (JSON, see `ojp_core::push::Subscription`; empty until the phone's UnifiedPush app gave one).
+/// The paired computer is told when either changes, and once on every new connection.
+pub fn report(looking: bool, push: &str) {
+    let id = PUSHABLE.load(Ordering::Relaxed);
+    if id == 0 {
+        return;
+    }
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if told.0 != id {
+        *told = (id, None, None);
+    }
+    if told.1 != Some(looking) {
+        send_now(&ClientMsg::Presence { active: looking });
+        told.1 = Some(looking);
+    }
+    if !push.is_empty() && told.2.as_deref() != Some(push) {
+        if let Ok(sub) = ojp_core::serde_json::from_str::<ojp_core::push::Subscription>(push) {
+            send_now(&ClientMsg::Push { endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth });
+            told.2 = Some(push.to_string());
+        }
+    }
+}
+
+/// The computer sends this phone its notifications now (so the app doesn't show its own as well).
+pub fn pushing() -> bool {
+    let id = PUSHABLE.load(Ordering::Relaxed);
+    let told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    id != 0 && told.0 == id && told.2.is_some()
+}
 
 pub struct Service {
     conn: Connection,
@@ -110,12 +146,14 @@ impl Service {
             drop(replies_tx);
             let _ = tx.send(Request::ServiceGone(id));
         });
-        match replies.recv_timeout(Duration::from_secs(5)) {
-            Ok(DaemonMsg::Hello { .. }) => {}
+        let features = match replies.recv_timeout(Duration::from_secs(5)) {
+            Ok(DaemonMsg::Hello { features, .. }) => features,
             Ok(DaemonMsg::Error { text }) => anyhow::bail!(text),
             _ => anyhow::bail!("ojpd didn't answer"),
-        }
+        };
         *SENDER.lock().unwrap_or_else(|e| e.into_inner()) = conn.sender().ok();
+        // Only a paired computer sends notifications (this computer's own ojpd has nowhere to send them).
+        PUSHABLE.store(if !device.is_empty() && features.iter().any(|f| f == "push") { id } else { 0 }, Ordering::Relaxed);
         if ojp_core::tools::phone_mode() {
             conn.send(&ClientMsg::Tools { tools: ojp_core::tools::phone_schemas() })?;
         }
@@ -257,6 +295,7 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
+        let _ = PUSHABLE.compare_exchange(self.id, 0, Ordering::Relaxed, Ordering::Relaxed);
         // Also ends the reader thread.
         if let Some(out) = SENDER.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = out.shutdown(std::net::Shutdown::Both);

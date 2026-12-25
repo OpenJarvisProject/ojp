@@ -108,6 +108,20 @@ fn android_main(app: slint::android::AndroidApp) {
         .collect();
     if let Err(e) = install_phone_layer(&app) {
         eprintln!("phone layer unavailable: {e}");
+    } else {
+        // Tell the paired computer whether someone looks at the app, and where to send notifications when
+        // nobody does (see ui/service.rs, `report`). Cheap calls; the address is looked at less often.
+        std::thread::spawn(|| {
+            let mut push = String::new();
+            for tick in 0u64.. {
+                if tick % 15 == 0 {
+                    push = native_call("push_info", "").unwrap_or_default();
+                }
+                let looking = native_call("visible", "").is_ok_and(|v| v == "yes");
+                glue::report(looking, &push);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
     }
     slint::android::init(app).expect("slint android backend");
 
