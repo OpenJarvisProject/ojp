@@ -60,7 +60,23 @@ pub enum ClientMsg {
     /// A chat this device made while it couldn't reach ojpd, to keep with the others; answered with
     /// `done`, whose text is the id it is kept under.
     Import { chat: crate::chats::StoredChat },
+    /// Whether someone is looking at the app (sent by phones when it goes to the background and comes
+    /// back; a client that never sends it counts as looking while connected). Not answered.
+    Presence { active: bool },
+    /// Where this paired device wants notifications while nobody looks at its app: a Web Push address
+    /// and keys (see `push`); an empty endpoint: none any more. Not answered.
+    Push {
+        endpoint: String,
+        #[serde(default)]
+        p256dh: String,
+        #[serde(default)]
+        auth: String,
+    },
 }
+
+/// What this ojpd understands beyond the first version of the protocol, listed in `hello`: "chats"
+/// (`chat_list` and the rest), "push" (`presence` and `push`).
+pub const FEATURES: &[&str] = &["chats", "push"];
 
 /// One message of an earlier conversation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,8 +89,13 @@ pub struct Said {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonMsg {
-    /// First line on every connection.
-    Hello { name: String, version: String },
+    /// First line on every connection. `features`: see [`FEATURES`] (missing from older daemons).
+    Hello {
+        name: String,
+        version: String,
+        #[serde(default)]
+        features: Vec<String>,
+    },
     /// Reply text as it is written.
     Text { text: String },
     /// A grey line: model loading, limits, ...
@@ -121,6 +142,8 @@ struct Clients {
     /// Those that asked for the kept chats: only they are told when one changes (an older client
     /// wouldn't know the message).
     chats: Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>,
+    /// Connections from paired devices: the device's key and whether someone looks at its app.
+    devices: Arc<Mutex<Vec<(Arc<Mutex<UnixStream>>, String, Arc<AtomicBool>)>>>,
 }
 
 impl Clients {
@@ -138,6 +161,16 @@ impl Clients {
     fn remove(&self, out: &Arc<Mutex<UnixStream>>) {
         self.all.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !Arc::ptr_eq(c, out));
         self.chats.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !Arc::ptr_eq(c, out));
+        self.devices.lock().unwrap_or_else(|e| e.into_inner()).retain(|(c, ..)| !Arc::ptr_eq(c, out));
+    }
+
+    fn add_device(&self, out: &Arc<Mutex<UnixStream>>, peer: &str, active: &Arc<AtomicBool>) {
+        self.devices.lock().unwrap_or_else(|e| e.into_inner()).push((out.clone(), peer.to_string(), active.clone()));
+    }
+
+    /// The paired devices where someone looks at the app now: they see what happens without a notification.
+    fn attending(&self) -> Vec<String> {
+        self.devices.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, a)| a.load(Ordering::Relaxed)).map(|(_, p, _)| p.clone()).collect()
     }
 
     /// Send to every client; returns how many got it.
@@ -219,6 +252,9 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
         let (brain, clients, game) = (brain.clone(), clients.clone(), game.clone());
         std::thread::spawn(move || learn(&brain, &clients, &game));
     }
+    if reminders && let Some(problem) = PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        crate::push::notify(crate::push::Kind::Problem, &format!("{} needs a fix", title(&config)), &problem, None, &[]);
+    }
     let config = Arc::new(config);
     if config.daemon.remote {
         let (brain, config, clients, game) = (brain.clone(), config.clone(), clients.clone(), game.clone());
@@ -231,7 +267,7 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
         let Ok(stream) = stream else { continue };
         let (brain, config, clients, game) = (brain.clone(), config.clone(), clients.clone(), game.clone());
         std::thread::spawn(move || {
-            if let Err(e) = session(stream, &config, &brain, &clients, &game) {
+            if let Err(e) = session(stream, None, &config, &brain, &clients, &game) {
                 // A client that left while being answered (closed, lost its network) is normal.
                 let left = e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset));
                 if !left {
@@ -271,7 +307,7 @@ fn accept_remote(listener: std::net::TcpListener, me: crate::link::Identity, bra
                 ch.set_timeout(None)?;
                 let (local, bridge) = UnixStream::pair()?;
                 let relay = std::thread::spawn(move || bridge_channel(ch, bridge));
-                let r = session(local, &config, &brain, &clients, &game);
+                let r = session(local, Some(&peer.public), &config, &brain, &clients, &game);
                 let _ = relay.join();
                 eprintln!("ojpd: {} disconnected", peer.name);
                 r
@@ -442,6 +478,7 @@ fn work_on_tasks(config: &Config, brain: &Mutex<Brain>, clients: &Clients, game:
                 if clients.broadcast(&DaemonMsg::Event { kind: "task".into(), text: text.clone() }) == 0 {
                     crate::tasks::notify(&text);
                 }
+                crate::push::notify(crate::push::Kind::Task, &title(config), &text, None, &clients.attending());
             }
             Err(e) => eprintln!("ojpd: couldn't save task #{}: {e:#}", task.id),
         }
@@ -475,22 +512,36 @@ fn next_chat() -> u64 {
     NEXT.fetch_add(1, Ordering::SeqCst)
 }
 
-/// One client connection: its own conversation, sharing the one brain with other clients.
-fn session(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>) -> Result<()> {
+/// One client connection: its own conversation, sharing the one brain with other clients. `peer`: the
+/// paired device it comes from (its key), None for this computer.
+fn session(stream: UnixStream, peer: Option<&str>, config: &Config, brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>) -> Result<()> {
     let out = Arc::new(Mutex::new(stream.try_clone()?));
     clients.add(out.clone());
-    let result = session_loop(stream, config, brain, game, &out, clients);
+    let active = Arc::new(AtomicBool::new(true));
+    if let Some(peer) = peer {
+        clients.add_device(&out, peer, &active);
+    }
+    let result = session_loop(stream, peer, config, brain, game, &out, clients, &active);
     clients.remove(&out);
     result
 }
 
-fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game: &Mutex<Option<String>>, out: &Arc<Mutex<UnixStream>>, clients: &Clients) -> Result<()> {
+/// The notification title: the assistant's name.
+fn title(config: &Config) -> String {
+    if config.persona.name.trim().is_empty() { "OpenJarvis".into() } else { config.persona.name.clone() }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: &Mutex<Brain>, game: &Mutex<Option<String>>, out: &Arc<Mutex<UnixStream>>, clients: &Clients, active: &Arc<AtomicBool>) -> Result<()> {
     let out = out.clone();
     let stop = Arc::new(AtomicBool::new(false));
+    // A reply in a chat ojpd keeps goes on when the client goes away (a phone lost its network, the app
+    // was closed): it is saved, and the device told when it's done.
+    let keep = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<ClientMsg>();
     // Reads the client's lines; `stop` takes effect at once, even in the middle of a reply.
     {
-        let (stop, out) = (stop.clone(), out.clone());
+        let (stop, keep, active, out, peer) = (stop.clone(), keep.clone(), active.clone(), out.clone(), peer.map(str::to_string));
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stream);
             loop {
@@ -507,6 +558,18 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
                 }
                 match serde_json::from_str::<ClientMsg>(&line) {
                     Ok(ClientMsg::Stop) => stop.store(true, Ordering::Relaxed),
+                    // Handled here, so they never get in the way of a reply waiting for a yes or a phone tool.
+                    Ok(ClientMsg::Presence { active: on }) => active.store(on, Ordering::Relaxed),
+                    Ok(ClientMsg::Push { endpoint, p256dh, auth }) => {
+                        let sub = (!endpoint.is_empty()).then_some(crate::push::Subscription { endpoint, p256dh, auth });
+                        let done = match &peer {
+                            Some(peer) => crate::push::subscribe(peer, sub),
+                            None => Err(anyhow::anyhow!("only paired devices get notifications this way")),
+                        };
+                        if let Err(e) = done {
+                            let _ = send(&out, &DaemonMsg::Event { kind: "problem".into(), text: format!("Notifications on this device won't work: {e:#}") });
+                        }
+                    }
                     Ok(msg) => {
                         if tx.send(msg).is_err() {
                             break;
@@ -517,11 +580,14 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
                     }
                 }
             }
-            // The client went away: stop whatever it asked for.
-            stop.store(true, Ordering::Relaxed);
+            // The client went away: nobody looks there any more; stop whatever it asked for, unless it is kept.
+            active.store(false, Ordering::Relaxed);
+            if !keep.load(Ordering::Relaxed) {
+                stop.store(true, Ordering::Relaxed);
+            }
         });
     }
-    send(&out, &DaemonMsg::Hello { name: config.persona.name.clone(), version: env!("CARGO_PKG_VERSION").into() })?;
+    send(&out, &DaemonMsg::Hello { name: config.persona.name.clone(), version: env!("CARGO_PKG_VERSION").into(), features: FEATURES.iter().map(|f| f.to_string()).collect() })?;
     if config.daemon.tasks && let Some(news) = crate::tasks::news() {
         send(&out, &DaemonMsg::Event { kind: "task".into(), text: news })?;
     }
@@ -566,8 +632,19 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
                     saved.before_turn(&store, &mut agent);
                     saved.add(&store, &out, clients, vec![StoredMessage { from_user: true, text: text.clone(), meta: String::new() }]);
                 }
+                keep.store(saved.on, Ordering::Relaxed);
                 let mut meta = Vec::new();
-                let reply = run_turn(&mut agent, brain, &text, &stop, &out, &rx, &mut meta);
+                let mut client = SessionClient { out: &out, rx: &rx, stop: &stop, calls: 0, active, clients, title: title(config) };
+                let reply = run_turn(&mut agent, brain, &text, &stop, &keep, &mut client, &mut meta);
+                keep.store(false, Ordering::Relaxed);
+                // Told on the paired devices if nobody was looking here when it finished (and it wasn't stopped).
+                if !active.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                    let said = match &reply {
+                        Ok(text) => text.clone(),
+                        Err(e) => format!("That didn't work: {e:#}"),
+                    };
+                    crate::push::notify(crate::push::Kind::Reply, &title(config), &said, saved.id.as_deref(), &clients.attending());
+                }
                 if saved.on {
                     meta.push(if stop.load(Ordering::Relaxed) { "stopped".into() } else { String::new() });
                     if let Err(e) = &reply {
@@ -665,21 +742,23 @@ fn session_loop(stream: UnixStream, config: &Config, brain: &Mutex<Brain>, game:
                 brain.lock().unwrap_or_else(|e| e.into_inner()).unload();
                 send(&out, &DaemonMsg::Done { text: "unloaded".into() })?;
             }
-            ClientMsg::Stop => {}
+            // Handled by the reader.
+            ClientMsg::Stop | ClientMsg::Presence { .. } | ClientMsg::Push { .. } => {}
         }
     }
     chat.into_iter().for_each(crate::learn::ended);
     Ok(())
 }
 
-fn run_turn(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBool, out: &Mutex<UnixStream>, rx: &Receiver<ClientMsg>, meta: &mut Vec<String>) -> Result<String> {
+fn run_turn(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBool, keep: &AtomicBool, client: &mut SessionClient, meta: &mut Vec<String>) -> Result<String> {
     LAST_REQUEST.store(crate::reminders::now(), Ordering::Relaxed);
-    let reply = run_turn_locked(agent, brain, text, stop, out, rx, meta);
+    let reply = run_turn_locked(agent, brain, text, stop, keep, client, meta);
     LAST_REQUEST.store(crate::reminders::now(), Ordering::Relaxed);
     reply
 }
 
-fn run_turn_locked(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBool, out: &Mutex<UnixStream>, rx: &Receiver<ClientMsg>, meta: &mut Vec<String>) -> Result<String> {
+fn run_turn_locked(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &AtomicBool, keep: &AtomicBool, client: &mut SessionClient, meta: &mut Vec<String>) -> Result<String> {
+    let out = client.out;
     let mut guard = match brain.try_lock() {
         Ok(g) => g,
         Err(_) => {
@@ -705,11 +784,11 @@ fn run_turn_locked(agent: &mut Agent, brain: &Mutex<Brain>, text: &str, stop: &A
             AgentEvent::Tool(call) => DaemonMsg::Tool { call },
             AgentEvent::ToolResult { text, ok } => DaemonMsg::ToolResult { text, ok },
         };
-        if send(out, &msg).is_err() {
+        if send(out, &msg).is_err() && !keep.load(Ordering::Relaxed) {
             stop.store(true, Ordering::Relaxed); // nobody is listening any more
         }
     };
-    agent.turn(&mut guard, text, stop, &mut events, &mut SessionClient { out, rx, stop, calls: 0 })
+    agent.turn(&mut guard, text, stop, &mut events, client)
 }
 
 /// The longest line a client may send: enough for a long conversation's history.
@@ -807,6 +886,10 @@ struct SessionClient<'a> {
     rx: &'a Receiver<ClientMsg>,
     stop: &'a AtomicBool,
     calls: u64,
+    /// Whether someone looks at the app; if not, a question is also sent as a notification.
+    active: &'a AtomicBool,
+    clients: &'a Clients,
+    title: String,
 }
 
 impl SessionClient<'_> {
@@ -829,14 +912,28 @@ impl crate::agent::Client for SessionClient<'_> {
         if send(self.out, &DaemonMsg::Ask { question: question.to_string() }).is_err() {
             return false;
         }
-        // Anything else that arrives meanwhile counts as "no".
-        loop {
-            match self.next(Duration::from_secs(24 * 3600)) {
-                Some(ClientMsg::Result { .. }) => continue,
-                Some(ClientMsg::Approve { yes }) => return yes,
-                _ => return false,
+        // Anything else that arrives meanwhile counts as "no". Waits up to a day; if nobody is looking
+        // at the app (now or later), the question goes to the paired devices as a notification, once.
+        let until = std::time::Instant::now() + Duration::from_secs(24 * 3600);
+        let mut told = false;
+        while std::time::Instant::now() < until {
+            if !told && !self.active.load(Ordering::Relaxed) {
+                told = true;
+                crate::push::notify(crate::push::Kind::Ask, &format!("{} needs your OK", self.title), question, None, &self.clients.attending());
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            match self.rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ClientMsg::Result { .. }) => continue,
+                Ok(ClientMsg::Approve { yes }) => return yes,
+                Ok(_) => return false,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // The client is gone: nobody can say yes.
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             }
         }
+        false
     }
 
     fn call(&mut self, tool: &str, args: &serde_json::Value) -> Result<String> {
@@ -1093,6 +1190,105 @@ mod tests {
 
         conn.send(&ClientMsg::Status).unwrap();
         assert!(matches!(conn.recv().unwrap(), Some(DaemonMsg::Status { brain, .. }) if brain.contains("127.0.0.1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in push server: hands back each message's headers and body, answers 201.
+    fn fake_push() -> (String, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/wpush/v1/abc", listener.local_addr().unwrap().port());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                let _ = tx.send((head, body));
+            }
+        });
+        (url, rx)
+    }
+
+    #[test]
+    fn a_phone_not_looking_is_told_by_notification_and_one_looking_is_not() {
+        let _g = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("ojpd-push-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // SAFETY: every test that sets OJP_LINK_DIR holds TEST_ENV.
+        unsafe { std::env::set_var("OJP_LINK_DIR", &dir) };
+        let mut peers = crate::link::Peers::default();
+        let perms = crate::link::Perms { daemon: true, ..Default::default() };
+        peers.peers.push(crate::link::Peer { name: "phone".into(), kind: "phone".into(), public: "aa".into(), addrs: vec![], perms });
+        peers.save().unwrap();
+
+        let (port, _requests) = fake_model(vec![
+            sse_text("First answer."),
+            sse_text("Second answer."),
+            sse_tool("write_file", r#"{"path": "~/ojp-push-test-never-written.txt", "text": "x"}"#),
+        ]);
+        let (endpoint, pushes) = fake_push();
+        let mut config = Config::default();
+        config.persona.name = "Testy".into();
+        config.brain.url = Some(format!("http://127.0.0.1:{port}"));
+        config.brain.game_mode = false;
+        config.daemon.learn = false;
+        config.daemon.tasks = false;
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let (brain, game) = (Mutex::new(Brain::new(config.brain.clone())), Mutex::new(None));
+            let _ = session(theirs, Some("aa"), &config, &brain, &Clients::default(), &game);
+        });
+        let mut writer = ours.try_clone().unwrap();
+        let mut reader = BufReader::new(ours);
+        let mut until_done = |writer: &mut UnixStream| loop {
+            match read_msg(&mut reader).unwrap().expect("open") {
+                DaemonMsg::Done { text } => return text,
+                DaemonMsg::Ask { .. } => write_msg(writer, &ClientMsg::Approve { yes: false }).unwrap(),
+                DaemonMsg::Error { text } | DaemonMsg::Event { text, .. } => panic!("{text}"),
+                _ => {}
+            }
+        };
+        let sub = crate::push::tests::rfc_phone();
+        write_msg(&mut writer, &ClientMsg::Push { endpoint, p256dh: sub.p256dh, auth: sub.auth }).unwrap();
+        write_msg(&mut writer, &ClientMsg::Presence { active: false }).unwrap();
+        write_msg(&mut writer, &ClientMsg::Say { text: "hi".into() }).unwrap();
+        assert_eq!(until_done(&mut writer), "First answer.");
+        let (head, body) = pushes.recv_timeout(Duration::from_secs(10)).expect("a notification");
+        assert!(head.to_ascii_lowercase().contains("content-encoding: aes128gcm"), "{head}");
+        assert!(!body.windows(5).any(|w| w == b"First"), "the push server can't read it");
+        let said: serde_json::Value = serde_json::from_slice(&crate::push::tests::rfc_phone_reads(&body)).unwrap();
+        assert_eq!((said["kind"].as_str(), said["title"].as_str(), said["text"].as_str()), (Some("reply"), Some("Testy"), Some("First answer.")));
+
+        // Someone looks at the app: no notification.
+        write_msg(&mut writer, &ClientMsg::Presence { active: true }).unwrap();
+        write_msg(&mut writer, &ClientMsg::Say { text: "again".into() }).unwrap();
+        assert_eq!(until_done(&mut writer), "Second answer.");
+        assert!(pushes.recv_timeout(Duration::from_millis(500)).is_err());
+
+        // Away again: the question comes as a notification too (and the answer, after "no").
+        write_msg(&mut writer, &ClientMsg::Presence { active: false }).unwrap();
+        write_msg(&mut writer, &ClientMsg::Say { text: "write x".into() }).unwrap();
+        let answer = until_done(&mut writer);
+        let kinds: Vec<serde_json::Value> = (0..2).map(|_| serde_json::from_slice(&crate::push::tests::rfc_phone_reads(&pushes.recv_timeout(Duration::from_secs(10)).unwrap().1)).unwrap()).collect();
+        assert_eq!(kinds[0]["kind"], "ask");
+        assert!(kinds[0]["text"].as_str().unwrap().contains("ojp-push-test-never-written.txt"));
+        assert_eq!(kinds[1]["kind"], "reply");
+        assert_eq!(kinds[1]["text"].as_str(), Some(answer.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

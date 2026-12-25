@@ -36,6 +36,11 @@ spake2 = "0.4.0"
 mdns-sd = "0.21.6"
 if-addrs = "0.15.0"
 getrandom = "0.4.3"
+# Notifications to phones: Web Push encryption (RFC 8291), pure Rust.
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "std"] }
+hkdf = "0.12"
+aes-gcm = "0.10"
+base64 = "0.22"
 
 [[example]]
 name = "tts_wav"
