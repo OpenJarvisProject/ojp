@@ -23,6 +23,8 @@ export struct Message {
     blocks: [Block],
     // Small grey line under a reply: route, timing, notices.
     meta: string,
+    // Its ||spoilers|| were tapped open.
+    revealed: bool,
 }
 
 // A task left for later (ojpd's /task), as shown in Settings.
@@ -70,6 +72,11 @@ export global Chat {
     // The message typed but not sent in this chat (kept between visits and restarts).
     in-out property <string> draft;
     callback draft-changed(string);
+    // What is being typed, formatted as it will show; only when it uses formatting (**bold**, > quote…).
+    in-out property <styled-text> draft-preview;
+    in-out property <bool> draft-formatted;
+    // A message with ||spoilers|| was tapped: show or hide them.
+    callback reveal(int);
     callback stop();
     callback rename-chat(string, string);
     // One-line status under the header (models loaded, errors).
@@ -444,6 +451,8 @@ component Bubble inherits Rectangle {
     in property <length> column;
     // Held down for half a second: the text is offered for selecting and copying.
     callback long-pressed(string);
+    // Tapped (spoilers open and close).
+    callback tapped();
     property <bool> fired;
     property <bool> down: press.pressed;
     changed down => { if (!self.down) { self.fired = false; } }
@@ -526,7 +535,9 @@ component Bubble inherits Rectangle {
         opacity: root.note ? 0.6 : 0.45;
         horizontal-alignment: root.note ? center : left;
     }
-    press := TouchArea { }
+    press := TouchArea {
+        clicked => { if (!root.fired) { root.tapped(); } }
+    }
 }
 
 component ChatPage inherits Rectangle {
@@ -635,7 +646,7 @@ component ChatPage inherits Rectangle {
                 padding-top: 4px;
                 padding-bottom: 4px;
                 alignment: start;
-                for message in Chat.messages: VerticalLayout {
+                for message[index] in Chat.messages: VerticalLayout {
                     // The assistant's empty bubble that waits for the first word is not drawn: the thinking
                     // indicator under the list stands in for it.
                     // One column, at most `Look.column` wide and centred, as in a document; the user's words
@@ -650,6 +661,7 @@ component ChatPage inherits Rectangle {
                             y: parent.top;
                             message: message;
                             long-pressed(text) => { root.show-text(text); }
+                            tapped => { Chat.reveal(index); }
                         }
                     }
                 }
@@ -847,6 +859,28 @@ component ChatPage inherits Rectangle {
                     }
                 }
                 TouchArea { clicked => { Chat.unqueue(i); } }
+            }
+        }
+
+        // The message being typed as it will look, when it uses formatting (as in Fluxer).
+        if Chat.draft-formatted: Rectangle {
+            height: min(preview.preferred-height, 160px) + 16px;
+            clip: true;
+            preview := StyledText {
+                x: root.side + 16px;
+                y: 8px;
+                width: parent.width - 2 * root.side - 32px;
+                text: Chat.draft-preview;
+                default-color: Palette.foreground;
+                link-color: Palette.accent-background;
+            }
+            Rectangle {
+                x: root.side;
+                width: 3px;
+                y: 8px;
+                height: parent.height - 16px;
+                background: Palette.accent-background;
+                border-radius: 2px;
             }
         }
 

@@ -388,10 +388,27 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
         move |id| send(Request::DeleteChat(id.into()))
     });
     // What is typed but not sent is kept (per chat) so it is there again after leaving the chat or the app.
+    chat.on_reveal({
+        let weak = ui.as_weak();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let messages = ui.global::<Chat>().get_messages();
+            let Some(mut m) = messages.row_data(index as usize).filter(|m| m.text.contains("||")) else { return };
+            m.revealed = !m.revealed;
+            messages.set_row_data(index as usize, shown(m));
+        }
+    });
     chat.on_draft_changed({
         let (weak, store) = (ui.as_weak(), ChatStore::new(&data_dir));
         move |text| {
             if let Some(ui) = weak.upgrade() {
+                // As in Fluxer: formatting shows while typing (here in a line above the box).
+                let formatted = ojp_core::chatmark::has_formatting(&text);
+                if formatted {
+                    let markdown = ojp_core::chatmark::to_slint(&text, true);
+                    ui.global::<Chat>().set_draft_preview(StyledText::from_markdown(&markdown).unwrap_or_else(|_| StyledText::from_plain_text(&text)));
+                }
+                ui.global::<Chat>().set_draft_formatted(formatted);
                 let id = ui.global::<Chat>().get_current_chat();
                 let _ = store.set_draft(if id.is_empty() { "new" } else { id.as_str() }, &text);
             }
@@ -737,20 +754,23 @@ fn ask_service(service: &mut Service, ui: &slint::Weak<AppWindow>, text: &str) -
     (result, meta)
 }
 
-/// Markdown for display, with LaTeX math turned into Unicode first.
-fn render(text: &str) -> StyledText {
-    let text = ojp_core::format::breakable(&ojp_core::format::simplify_markdown(&ojp_core::format::latex_to_unicode(text)));
-    StyledText::from_markdown(&text).unwrap_or_else(|_| StyledText::from_plain_text(&text))
+/// A message's formatting as Fluxer reads it (see `ojp_core::chatmark`), with LaTeX math turned into
+/// Unicode first. `reveal`: show what ||spoilers|| hide.
+fn render(text: &str, reveal: bool) -> StyledText {
+    let markdown = ojp_core::chatmark::to_slint(&ojp_core::format::latex_to_unicode(text), reveal);
+    StyledText::from_markdown(&markdown).unwrap_or_else(|_| StyledText::from_plain_text(&ojp_core::format::breakable(text)))
 }
 
 /// Fill in how a message is drawn from its text: replies as markdown, the user's own words as typed, and
 /// long words in both and in the grey line made breakable, so nothing is wider than the window.
 fn shown(mut m: Message) -> Message {
     if m.from_user {
-        m.rendered = StyledText::from_plain_text(&ojp_core::format::breakable(&m.text));
+        // The user's own words with their formatting, as in Fluxer; LaTeX stays as typed.
+        let markdown = ojp_core::chatmark::to_slint(&m.text, m.revealed);
+        m.rendered = StyledText::from_markdown(&markdown).unwrap_or_else(|_| StyledText::from_plain_text(&ojp_core::format::breakable(&m.text)));
     } else {
-        m.rendered = render(&m.text);
-        m.blocks = blocks(&m.text);
+        m.rendered = render(&m.text, m.revealed);
+        m.blocks = blocks(&m.text, m.revealed);
     }
     if m.meta.chars().count() >= 24 {
         m.meta = ojp_core::format::breakable(&m.meta).into();
@@ -779,7 +799,7 @@ fn formula_image(latex: &str) -> Option<slint::Image> {
 
 /// The pieces of a reply with typeset display math, or none if it has no
 /// (complete, valid) display math and `rendered` is all there is.
-fn blocks(text: &str) -> ModelRc<Block> {
+fn blocks(text: &str, reveal: bool) -> ModelRc<Block> {
     use ojp_core::math::Segment;
     let segments = ojp_core::math::split(text);
     let mut blocks = Vec::new();
@@ -787,10 +807,10 @@ fn blocks(text: &str) -> ModelRc<Block> {
     for segment in segments {
         match segment {
             Segment::Text(t) if t.trim().is_empty() => {}
-            Segment::Text(t) => blocks.push(Block { text: render(&t), image: Default::default(), is_math: false }),
+            Segment::Text(t) => blocks.push(Block { text: render(&t, reveal), image: Default::default(), is_math: false }),
             // A command or address in \[ ... \] (the model uses it for code) is not a formula.
             Segment::Display(latex) if latex.contains("://") || latex.contains('<') || latex.contains('>') => {
-                blocks.push(Block { text: render(&format!("`{}`", latex.trim())), image: Default::default(), is_math: false })
+                blocks.push(Block { text: render(&format!("`{}`", latex.trim()), reveal), image: Default::default(), is_math: false })
             }
             Segment::Display(latex) => match formula_image(&latex) {
                 Some(image) => {
@@ -799,7 +819,7 @@ fn blocks(text: &str) -> ModelRc<Block> {
                 }
                 // Didn't typeset: show the Unicode approximation instead.
                 None => blocks.push(Block {
-                    text: render(&format!("$${latex}$$")),
+                    text: render(&format!("$${latex}$$"), reveal),
                     image: Default::default(),
                     is_math: false,
                 }),
@@ -1904,4 +1924,33 @@ fn refresh_list(ui: &slint::Weak<AppWindow>, list: Vec<(String, String)>, chat: 
         c.set_chats(Rc::new(VecModel::from(list)).into());
         c.set_current_chat(id.into());
     });
+}
+
+#[cfg(test)]
+mod chatmark_in_slint {
+    /// What chatmark makes, Slint's own parser takes without an error (or the message falls back to plain text).
+    #[test]
+    fn slint_takes_every_kind_of_formatting() {
+        for text in [
+            "**bold** *it* __u__ ~~s~~ ||sp|| `c` [l](https://x.y) https://a.b ***bi***",
+            "# h\n## h2\n-# sub\n> q *i*\n>>> rest\nmore",
+            "- a\n* b\n+ c\n1. d\n  - e",
+            "```\ncode `with` ticks\n  indented\n```",
+            "<b>html</b> & <u>not ours</u> {} [x](y) ![img](https://i) 1) a",
+            "a * b ** c *** d _ e __ f ~~ g || h ` i",
+            "| t | a |\n|---|:-:|\n| 1 | 2 |",
+            "***",
+            "> ",
+            "text\n---\nmore",
+            "__*nested* **in** ~~u~~__ ||**bold spoiler**||",
+            "averyveryveryverylongwordwithoutanyspacesinitatall**bold**",
+        ] {
+            for reveal in [false, true] {
+                let md = ojp_core::chatmark::to_slint(text, reveal);
+                if let Err(e) = slint::StyledText::from_markdown(&md) {
+                    panic!("{text:?} became {md:?}: {e}");
+                }
+            }
+        }
+    }
 }

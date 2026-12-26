@@ -23,6 +23,7 @@ pub mod dsp;
 pub mod desktop;
 pub mod download;
 pub mod engine;
+pub mod chatmark;
 pub mod format;
 pub mod learn;
 pub mod link;
