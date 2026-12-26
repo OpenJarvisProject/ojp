@@ -162,6 +162,32 @@ impl Agent {
         (computer, names.filter(|n| if computer { tools::exists(n) } else { self.offers(n) }).collect())
     }
 
+    /// A switch the user didn't ask for ("turn bluetooth and caffeine off" turned Wi-Fi off too: the model
+    /// had no tool for caffeine), or one that would cut the phone off from the computer using it.
+    fn wrong_switch(&self, name: &str, args: &Value) -> Option<String> {
+        const SWITCHES: &[(&str, &[&str])] = &[
+            ("wifi", &["wifi", "wi", "wlan", "internet", "network", "online", "offline"]),
+            ("bluetooth", &["bluetooth", "bt", "headphones", "earbuds", "speaker"]),
+            ("airplane", &["airplane", "aeroplane", "flight", "plane"]),
+            ("flashlight", &["flashlight", "torch", "light"]),
+            ("volume", &["volume", "louder", "quieter", "sound", "loud", "quiet", "mute", "audio", "ringer"]),
+            ("brightness", &["brightness", "bright", "brighter", "dim", "dimmer", "screen", "display"]),
+        ];
+        let bare = name.trim_start_matches("phone_");
+        let (_, words) = SWITCHES.iter().find(|(t, _)| *t == bare)?;
+        let request = self.said.trim_end().lines().next_back().unwrap_or_default().to_lowercase();
+        let said: Vec<&str> = request.split(|c: char| !c.is_alphanumeric()).collect();
+        let names = |w: &[&str]| said.iter().any(|x| w.contains(x));
+        // "try again", "do it": a follow-up names no setting at all.
+        let names_any = SWITCHES.iter().any(|(_, w)| names(w));
+        if names_any && !names(words) {
+            return Some(format!("Error: not done: the user didn't ask about {bare}. Only do what they asked; if you have no tool for part of it, say that you can't do that part."));
+        }
+        let state = args["state"].as_str().unwrap_or_default();
+        (self.tools_lent && name.starts_with("phone_") && (bare == "wifi" && state == "off" || bare == "airplane" && state == "on"))
+            .then(|| "Error: not done: that would cut the phone off from this computer, so it couldn't be reached again. Tell the user to do it on the phone itself.".into())
+    }
+
     fn offers(&self, tool: &str) -> bool {
         self.offered.iter().any(|t| t["function"]["name"] == tool)
     }
@@ -228,7 +254,7 @@ impl Agent {
         } else { "- You control both devices. The phone_ tools are for the phone: its flashlight, battery, Wi-Fi, volume, alarms, calls, texts and apps. The other tools are for the computer.\n" };
         format!(
             "You are {name}, a personal assistant {place}\n\
-             Use the tools to look things up and to do things; answer directly when no tool is needed.\n\
+             Use the tools to look things up and to do things; answer directly when no tool is needed. If no tool does what the user asks, say so: never use a different tool instead.\n\
              Rules:\n\
              - General knowledge (who wrote a book, how something works): just answer from what you know. About the user, their files, this computer or anything recent, state only what a tool returned; if none did, say you don't know. Never invent file contents, numbers, names or results.\n\
              - Say what you actually did. Never claim something was done, noted, saved, deleted or changed unless a tool result shows it. If no tool can do it, say so; don't write a note about it instead.\n\
@@ -535,6 +561,9 @@ impl Agent {
             Ok(v @ Value::Object(_)) => v,
             _ => return format!("Error: the arguments must be a JSON object; got {raw_args:?}."),
         };
+        if let Some(refused) = self.wrong_switch(name, &args) {
+            return refused;
+        }
         if made.iter().any(|(n, a)| n == name && *a == args) {
             *repeats += 1;
             return "You already made exactly this call in this request; its result is above. Use it, or answer.".into();
@@ -1029,6 +1058,16 @@ mod tests {
         agent.say("turn my phone's volume down");
         run(&mut agent, "volume", r#"{"level": 20}"#, &mut phone);
         assert_eq!(phone.0[2], r#"phone_volume {"level":20}"#);
+        // No tool for caffeine: Wi-Fi isn't the next best thing.
+        agent.say("turn phone bluetooth off and caffeine off");
+        run(&mut agent, "phone_bluetooth", r#"{"state": "off"}"#, &mut phone);
+        assert!(run(&mut agent, "phone_wifi", r#"{"state": "off"}"#, &mut phone).contains("didn't ask about wifi"));
+        agent.say("try again");
+        assert_eq!(run(&mut agent, "phone_bluetooth", r#"{"state": "on"}"#, &mut phone), "Done.", "a follow-up names nothing");
+        // From the computer, the phone's Wi-Fi off would end the connection to it.
+        agent.say("turn my phone's wifi off");
+        assert!(run(&mut agent, "phone_wifi", r#"{"state": "off"}"#, &mut phone).contains("cut the phone off"));
+        assert_eq!(phone.0.len(), 5);
     }
 
     #[test]

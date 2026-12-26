@@ -61,8 +61,18 @@ fn has_shizuku() -> bool {
 pub fn brightness(level: u64) -> Result<String> {
     let level = level.min(100);
     if has_shizuku() {
-        // 0 = manual brightness; the value is 0-255.
-        shell(&format!("settings put system screen_brightness_mode 0 && settings put system screen_brightness {}", (level * 255).div_ceil(100)))?;
+        // Adaptive brightness would undo it at once: 0 = manual. Then the display itself (the setting alone
+        // doesn't change the screen on some phones), or the setting (0-255) where the command is missing.
+        let was_auto = shell("settings get system screen_brightness_mode").is_ok_and(|m| m.trim() == "1");
+        shell(&format!(
+            "settings put system screen_brightness_mode 0; cmd display set-brightness {:.2} 2>/dev/null || settings put system screen_brightness {}",
+            level as f64 / 100.0,
+            (level * 255).div_ceil(100)
+        ))?;
+        let now = shell("settings get system screen_brightness").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let read = now.map_or(String::new(), |v| format!(" (the phone reads {}%)", (v * 100 + 127) / 255));
+        let auto = if was_auto { " Adaptive brightness was on, so I turned it off." } else { "" };
+        return Ok(format!("Brightness set to {level}%{read}.{auto}"));
     } else {
         call("brightness", &level.to_string())?;
     }
@@ -585,8 +595,11 @@ mod tests {
         airplane(true).unwrap();
         let shells: Vec<String> = calls().into_iter().filter(|c| c.0 == "shell").map(|c| c.1).collect();
         assert_eq!(shells[0], "svc wifi disable");
-        assert!(shells[1].ends_with("screen_brightness 128"), "{}", shells[1]);
-        assert_eq!(shells[2], "cmd connectivity airplane-mode enable");
+        // Brightness: was adaptive on, set the display (or the setting), read back what the phone has.
+        assert_eq!(shells[1], "settings get system screen_brightness_mode");
+        assert!(shells[2].contains("cmd display set-brightness 0.50") && shells[2].ends_with("screen_brightness 128"), "{}", shells[2]);
+        assert_eq!(shells[3], "settings get system screen_brightness");
+        assert_eq!(shells[4], "cmd connectivity airplane-mode enable");
         *REPLY.lock().unwrap() = Some("exit=1\nSecurity exception".into());
         let err = adb_shell("settings put global x 1").unwrap_err();
         assert!(format!("{err}").contains("exit 1") && format!("{err}").contains("Security exception"));
