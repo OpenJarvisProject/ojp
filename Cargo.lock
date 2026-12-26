@@ -4602,7 +4602,7 @@ dependencies = [
 
 [[package]]
 name = "ojp"
-version = "0.1.0-dev.5"
+version = "0.1.0-dev.6"
 dependencies = [
  "anyhow",
  "fontique",
@@ -4615,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "ojp-android"
-version = "0.1.0-dev.5"
+version = "0.1.0-dev.6"
 dependencies = [
  "anyhow",
  "i-slint-backend-android-activity",
@@ -4627,7 +4627,7 @@ dependencies = [
 
 [[package]]
 name = "ojp-core"
-version = "0.1.0-dev.5"
+version = "0.1.0-dev.6"
 dependencies = [
  "aes-gcm",
  "anyhow",
