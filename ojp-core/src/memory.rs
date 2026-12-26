@@ -44,6 +44,28 @@ pub struct Memory {
     /// The memory this one took the place of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub was: Option<Box<Memory>>,
+    /// The conversation it came from (that conversation's number on the device that saved it; 0: not known).
+    /// What one conversation says about one thing goes into one memory.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub chat: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+thread_local! {
+    /// The conversation a turn on this thread belongs to, for what the model saves with `remember`.
+    static CHAT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What is saved on this thread from now on comes from conversation `chat` (0: none).
+pub fn set_chat(chat: u64) {
+    CHAT.with(|c| c.set(chat));
+}
+
+fn current_chat() -> u64 {
+    CHAT.with(|c| c.get())
 }
 
 /// Something the assistant wants to remember by itself.
@@ -54,6 +76,8 @@ pub struct NewMemory {
     pub tags: Vec<String>,
     /// The memory that is no longer true because of it.
     pub replaces: Option<u64>,
+    /// The conversation it came from (0: not known).
+    pub chat: u64,
 }
 
 impl Memory {
@@ -315,21 +339,95 @@ pub fn clean(text: &str) -> Result<String> {
     Ok(t.to_string())
 }
 
-/// Save a memory. Saying the same thing again does not add it twice.
+/// Save a memory. Saying the same thing again does not add it twice, and more about something already
+/// saved from the same conversation is added to that memory.
 pub fn add(text: &str) -> Result<Memory> {
     let text = clean(text)?;
+    let chat = current_chat();
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = read();
     let key = terms(&text);
-    if let Some(existing) = list.iter().find(|m| m.text.eq_ignore_ascii_case(&text) || (terms(&m.text) == key && !key.is_empty())) {
+    let words: HashSet<&String> = key.iter().collect();
+    if let Some(existing) = list.iter().find(|m| m.text.eq_ignore_ascii_case(&text) || (!key.is_empty() && words.is_subset(&terms(&m.text).iter().collect()))) {
         return Ok(existing.clone());
+    }
+    let created = now().max(list.iter().map(|m| m.created + 1).max().unwrap_or(0));
+    let mut tombs = read_tombstones();
+    if let Some(i) = same_talk(&list, &text, chat) {
+        let memory = join(&mut list, i, &text, created, &mut tombs);
+        write(&list)?;
+        write_tombstones(&tombs)?;
+        return Ok(memory);
     }
     let id = list.iter().map(|m| m.id).max().unwrap_or(0) + 1;
     let (tags, summary) = (auto_tags(&text), auto_summary(&text));
-    let memory = Memory { id, created: now(), text, summary, tags, ..Default::default() };
+    let memory = Memory { id, created, text, summary, tags, chat, ..Default::default() };
     list.push(memory.clone());
     write(&list)?;
     Ok(memory)
+}
+
+/// Words that say what a memory is about: not filler, not numbers ("trip", "biscuit", "rome").
+fn subject_words(text: &str) -> HashSet<String> {
+    const COMMON: &[&str] = &[
+        "like", "love", "want", "need", "really", "just", "also", "going", "think", "would", "will", "much", "very", "good", "thing",
+        "time", "year", "make", "user", "prefer", "alway", "never", "into", "been", "usually", "every", "should", "their", "there",
+        "these", "those", "some", "more", "most", "other", "only", "same", "still", "work", "called", "named",
+    ];
+    terms(text).into_iter().filter(|w| w.chars().count() >= 4 && !COMMON.contains(&w.as_str()) && !w.chars().all(|c| c.is_ascii_digit())).collect()
+}
+
+/// The latest memory from conversation `chat` that is about the same thing as `text`, if `text` still fits in it.
+fn same_talk(list: &[Memory], text: &str, chat: u64) -> Option<usize> {
+    if chat == 0 {
+        return None;
+    }
+    let words = subject_words(text);
+    list.iter().rposition(|m| {
+        m.chat == chat && m.text.chars().count() + text.chars().count() + 2 <= MAX_LEN && subject_words(&m.text).intersection(&words).next().is_some()
+    })
+}
+
+/// Add `text` to memory `i`: what it was comes back with `/undo`, and other devices drop the old one.
+fn join(list: &mut [Memory], i: usize, text: &str, created: u64, tombs: &mut Vec<Tombstone>) -> Memory {
+    let m = &mut list[i];
+    // Added to twice in one go: `/undo` goes back to what it was before both.
+    if m.created != created {
+        let mut old = m.clone();
+        old.was = None;
+        tombs.retain(|t| t.key != key_of(&old.text));
+        tombs.push(Tombstone { key: key_of(&old.text), at: created });
+        m.was = Some(Box::new(old));
+    }
+    m.text = format!("{}. {text}", m.text.trim_end_matches(['.', '!']));
+    m.summary = auto_summary(&m.text);
+    for t in auto_tags(text) {
+        if t != OTHER && !m.tags.contains(&t) && m.tags.len() < 3 {
+            m.tags.retain(|x| x != OTHER);
+            m.tags.push(t);
+        }
+    }
+    m.created = created;
+    m.reviewed = false;
+    m.clone()
+}
+
+/// Something that only mattered when it was said, however it is worded: a setting that was just changed
+/// ("Phone brightness set to 0%"), what was asked for, what is going on right now. Not worth keeping.
+pub fn fleeting(text: &str) -> bool {
+    let t = text.to_lowercase().replace('’', "'");
+    let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric() && c != '%' && c != '\'' && c != '-').filter(|w| !w.is_empty()).collect();
+    let has = |w: &str| words.contains(&w);
+    let says = |p: &[&str]| p.iter().any(|p| t.contains(p));
+    // About the conversation or the assistant, not about the user.
+    let about_talk = says(&["user asked", "user wants", "user requested", "user wanted", "asked me to", "asked you to", "asked the assistant", "asked jarvis", "i asked", "this conversation", "the assistant", "requested to"]);
+    let now = says(&["right now", "just now", "at the moment", "for now", "this minute", "tonight"]);
+    let lasting = ["always", "usually", "prefer", "prefers", "every", "never", "like", "likes", "love", "loves", "hate", "hates", "favorite", "favourite"].iter().any(|w| has(w)) || says(&["can't stand", "don't like", "doesn't like"]);
+    let setting = ["brightness", "volume", "wifi", "wi-fi", "bluetooth", "flashlight", "torch", "airplane", "caffeine", "screenshot", "timer", "dnd", "hotspot", "nfc", "ringer", "mute", "muted", "unmute", "unmuted"].iter().any(|w| has(w))
+        || says(&["do not disturb", "screen timeout", "dark mode", "light mode"]);
+    let changed = says(&["set to", "set it", "set my", "set the", "turned on", "turned off", "turn on", "turn off", "switched on", "switched off", "changed to", "lowered", "raised", "dimmed", "was set", "is set"])
+        || words.iter().any(|w| w.len() > 1 && w.ends_with('%') && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit()));
+    about_talk || now || (!lasting && (setting || changed))
 }
 
 /// Save what the assistant picked out of a conversation. Leaves out what is already known, and what the user
@@ -346,9 +444,24 @@ pub fn learn(new: Vec<NewMemory>) -> Result<Vec<Memory>> {
         let words: HashSet<String> = terms(&text).into_iter().collect();
         let known = |m: &Memory| {
             let w: HashSet<String> = terms(&m.text).into_iter().collect();
-            !words.is_empty() && words.intersection(&w).count() * 10 >= words.union(&w).count() * 8
+            !words.is_empty() && (words.intersection(&w).count() * 10 >= words.union(&w).count() * 8 || words.is_subset(&w))
         };
-        if list.iter().any(known) || tombs.iter().any(|t| t.key == key_of(&text)) {
+        if list.iter().any(known) || tombs.iter().any(|t| t.key == key_of(&text)) || fleeting(&text) {
+            continue;
+        }
+        if n.replaces.is_none() && let Some(i) = same_talk(&list, &text, n.chat) {
+            let mut tombs = read_tombstones();
+            let memory = join(&mut list, i, &text, created, &mut tombs);
+            let _ = write_tombstones(&tombs);
+            let mut memory = memory;
+            memory.auto = true;
+            list[i].auto = true;
+            if !n.quote.is_empty() {
+                list[i].quote = clip_quote(&format!("{} … {}", list[i].quote, n.quote));
+                memory.quote = list[i].quote.clone();
+            }
+            made.retain(|m: &Memory| m.id != memory.id);
+            made.push(memory);
             continue;
         }
         let mut tags: Vec<String> = n.tags.into_iter().filter(|t| vocab.contains(t)).collect();
@@ -363,7 +476,14 @@ pub fn learn(new: Vec<NewMemory>) -> Result<Vec<Memory>> {
             old.was = None;
             Box::new(old)
         });
-        let memory = Memory { id, created, summary: auto_summary(&text), text, tags, auto: true, quote: clip_quote(&n.quote), reviewed: false, was };
+        if let Some(old) = &was {
+            // Other devices still have the old one; it is no longer true.
+            let mut tombs = read_tombstones();
+            tombs.retain(|t| t.key != key_of(&old.text));
+            tombs.push(Tombstone { key: key_of(&old.text), at: created });
+            let _ = write_tombstones(&tombs);
+        }
+        let memory = Memory { id, created, summary: auto_summary(&text), text, tags, auto: true, quote: clip_quote(&n.quote), reviewed: false, was, chat: n.chat };
         list.push(memory.clone());
         made.push(memory);
     }
@@ -387,7 +507,10 @@ pub fn undo() -> Result<Vec<String>> {
     for m in &gone {
         tombs.retain(|t| t.key != key_of(&m.text));
         tombs.push(Tombstone { key: key_of(&m.text), at: now().max(m.created) });
-        kept.extend(m.was.as_deref().cloned());
+        if let Some(was) = m.was.as_deref() {
+            tombs.retain(|t| t.key != key_of(&was.text));
+            kept.extend(Some(was.clone()));
+        }
     }
     kept.sort_by_key(|m| m.id);
     write(&kept)?;
@@ -586,6 +709,121 @@ pub fn forget(query: &str) -> Result<Vec<Memory>> {
     Ok(matches)
 }
 
+// --- tidying up ---------------------------------------------------------------
+
+/// The memories in groups that were most likely said in one conversation: the same conversation number, or
+/// (saved before those were kept) saved within half an hour of each other. Oldest first.
+pub fn conversations() -> Vec<Vec<Memory>> {
+    let mut all = list();
+    all.sort_by_key(|m| (m.created, m.id));
+    let mut groups: Vec<Vec<Memory>> = Vec::new();
+    for m in all {
+        let joins = |g: &Vec<Memory>| {
+            let last = g.last().expect("never empty");
+            if m.chat != 0 || last.chat != 0 { g.iter().any(|x| x.chat == m.chat && m.chat != 0) } else { m.created.saturating_sub(last.created) <= 1800 }
+        };
+        match groups.iter_mut().rev().find(|g| joins(g)) {
+            Some(g) => g.push(m),
+            None => groups.push(vec![m]),
+        }
+    }
+    groups
+}
+
+/// A clean-up: memories to remove, and groups to make into one memory with a new text.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Tidy {
+    pub drop: Vec<u64>,
+    pub merge: Vec<(Vec<u64>, String)>,
+}
+
+fn before_tidy_path() -> PathBuf {
+    path().with_file_name("memory-before-tidy.json")
+}
+
+/// The memories as they were before a clean-up, and when it was done.
+#[derive(Serialize, Deserialize)]
+struct BeforeTidy {
+    at: u64,
+    memories: Vec<Memory>,
+}
+
+/// Carry out a clean-up. What was there before is kept aside, for [`untidy`]. Returns how many memories
+/// there were and are.
+pub fn apply_tidy(plan: &Tidy) -> Result<(usize, usize)> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let list = read();
+    let before = list.len();
+    let at = now().max(list.iter().map(|m| m.created + 1).max().unwrap_or(0));
+    write_private(&before_tidy_path(), &serde_json::to_vec(&BeforeTidy { at, memories: list.clone() })?)?;
+    let mut tombs = read_tombstones();
+    let gone: HashSet<u64> = plan.drop.iter().chain(plan.merge.iter().flat_map(|(ids, _)| ids)).copied().collect();
+    let mut kept: Vec<Memory> = Vec::new();
+    for m in &list {
+        if gone.contains(&m.id) {
+            tombs.retain(|t| t.key != key_of(&m.text));
+            tombs.push(Tombstone { key: key_of(&m.text), at });
+        } else {
+            kept.push(m.clone());
+        }
+    }
+    for (ids, text) in &plan.merge {
+        let parts: Vec<&Memory> = list.iter().filter(|m| ids.contains(&m.id)).collect();
+        let Some(first) = parts.first() else { continue };
+        let Ok(text) = clean(text) else { continue };
+        let mut tags: Vec<String> = Vec::new();
+        for t in parts.iter().flat_map(|m| m.tags.iter()) {
+            if t != OTHER && !tags.contains(t) && tags.len() < 3 {
+                tags.push(t.clone());
+            }
+        }
+        if tags.is_empty() {
+            tags = auto_tags(&text);
+        }
+        let quote: Vec<&str> = parts.iter().map(|m| m.quote.as_str()).filter(|q| !q.is_empty()).collect();
+        kept.push(Memory {
+            id: first.id,
+            created: at,
+            summary: auto_summary(&text),
+            text,
+            tags,
+            auto: parts.iter().all(|m| m.auto),
+            quote: clip_quote(&quote.join(" … ")),
+            reviewed: parts.iter().all(|m| m.reviewed || !m.auto),
+            was: None,
+            chat: first.chat,
+        });
+    }
+    kept.sort_by_key(|m| m.id);
+    let after = kept.len();
+    write(&kept)?;
+    write_tombstones(&tombs)?;
+    Ok((before, after))
+}
+
+/// Put back the memories as they were before the last clean-up. Returns how many there are again.
+pub fn untidy() -> Result<usize> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = before_tidy_path();
+    let bytes = std::fs::read(&path).context("there is no clean-up to take back")?;
+    let BeforeTidy { at, memories } = serde_json::from_slice(&bytes).context("the copy from before the clean-up can't be read")?;
+    let mut tombs = read_tombstones();
+    tombs.retain(|t| !memories.iter().any(|m| key_of(&m.text) == t.key));
+    // Saved since the clean-up: still there.
+    let mut all = memories;
+    for m in read() {
+        if m.created > at && !all.iter().any(|x| key_of(&x.text) == key_of(&m.text)) {
+            let id = all.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+            all.push(Memory { id, ..m });
+        }
+    }
+    let n = all.len();
+    write(&all)?;
+    write_tombstones(&tombs)?;
+    let _ = std::fs::remove_file(&path);
+    Ok(n)
+}
+
 // --- sharing memories between paired devices ---------------------------------
 
 /// A memory that was forgotten, identified by its words (ids differ per device).
@@ -693,7 +931,7 @@ mod tests {
     #[test]
     fn what_it_learns_can_be_replaced_taken_back_and_reviewed() {
         let (_g, dir) = fresh();
-        let new = |text: &str, tag: &str, replaces| NewMemory { text: text.into(), quote: format!("well, {text}"), tags: vec![tag.into(), "made-up".into()], replaces };
+        let new = |text: &str, tag: &str, replaces| NewMemory { text: text.into(), quote: format!("well, {text}"), tags: vec![tag.into(), "made-up".into()], replaces, chat: 0 };
         let job = add("I work at Initech").unwrap();
         let made = learn(vec![new("I work at Hooli", "work", Some(job.id)), new("I want to learn the guitar", "plans", None), new("I want to learn the guitar!", "plans", None)]).unwrap();
         assert_eq!(made.len(), 2, "the repeat is left out");
@@ -903,5 +1141,75 @@ mod tests {
         assert_eq!(tag_for_word("grilling").as_deref(), Some("cooking"));
         assert!(add_vocabulary("two words", &[]).is_err() && add_vocabulary("", &[]).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_only_mattered_then_is_not_kept() {
+        for t in ["Phone brightness is set to 0%", "The user asked to set the brightness to minimum", "User wants wifi turned off", "I set my volume to 40", "I'm cooking pasta right now", "Brightness is 50%"] {
+            assert!(fleeting(t), "{t}");
+        }
+        for t in ["I prefer the brightness on automatic", "My cat Biscuit is 4 years old", "I work at Hooli", "My trip ends March 10", "I always mute my phone at night", "I currently live in Oslo", "I'm allergic to penicillin"] {
+            assert!(!fleeting(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn one_conversation_about_one_thing_is_one_memory() {
+        let (_g, dir) = fresh();
+        set_chat(7);
+        let a = add("My trip to Rome ends March 10").unwrap();
+        let b = add("My trip budget is 900 euros").unwrap();
+        let c = add("I'm allergic to penicillin").unwrap();
+        set_chat(8);
+        let d = add("My trip to Oslo is in May").unwrap();
+        set_chat(0);
+        assert_eq!(a.id, b.id, "the same trip, the same conversation");
+        assert_eq!(b.text, "My trip to Rome ends March 10. My trip budget is 900 euros");
+        assert_ne!(c.id, a.id, "something else");
+        assert_ne!(d.id, a.id, "another conversation");
+        assert_eq!(list().len(), 3);
+        assert_eq!(add("My trip budget is 900 euros").unwrap().id, a.id, "said again: nothing new");
+        // Other devices drop the old version; /undo brings it back.
+        assert!(read_tombstones().iter().any(|t| t.key == key_of("My trip to Rome ends March 10")));
+        let gone = undo().unwrap();
+        assert_eq!(gone, ["My trip to Oslo is in May"]);
+        undo().unwrap();
+        undo().unwrap();
+        let texts: Vec<String> = list().into_iter().map(|m| m.text).collect();
+        assert_eq!(texts, ["My trip to Rome ends March 10"]);
+        assert!(!read_tombstones().iter().any(|t| t.key == key_of("My trip to Rome ends March 10")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_it_learns_in_one_conversation_goes_together() {
+        let (_g, dir) = fresh();
+        let new = |text: &str, chat| NewMemory { text: text.into(), quote: text.into(), tags: vec!["pets".into()], replaces: None, chat };
+        learn(vec![new("My cat is called Biscuit", 3)]).unwrap();
+        let made = learn(vec![new("My cat Biscuit is 4 years old", 3), new("Phone brightness is set to 0%", 3), new("My cat Biscuit hates the vacuum", 4)]).unwrap();
+        let texts: Vec<String> = list().into_iter().map(|m| m.text).collect();
+        assert_eq!(texts, ["My cat is called Biscuit. My cat Biscuit is 4 years old", "My cat Biscuit hates the vacuum"]);
+        assert_eq!(made.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_clean_up_can_be_taken_back() {
+        let (_g, dir) = fresh();
+        let at = |text: &str, created, chat| Memory { id: 0, created, text: text.into(), chat, ..Default::default() };
+        let all = [at("My trip ends March 10", 1000, 0), at("My trip budget is 900 euros", 1500, 0), at("I like jazz", 9000, 0), at("Brightness 0%", 20_000, 5), at("I have a dog", 30_000, 5)];
+        write(&all.iter().enumerate().map(|(i, m)| Memory { id: i as u64 + 1, ..m.clone() }).collect::<Vec<_>>()).unwrap();
+        let groups: Vec<Vec<u64>> = conversations().iter().map(|g| g.iter().map(|m| m.id).collect()).collect();
+        assert_eq!(groups, [vec![1, 2], vec![3], vec![4, 5]]);
+        let plan = Tidy { drop: vec![4], merge: vec![(vec![1, 2], "My trip ends March 10 and my budget is 900 euros".into())] };
+        assert_eq!(apply_tidy(&plan).unwrap(), (5, 3));
+        let texts: Vec<String> = list().into_iter().map(|m| m.text).collect();
+        assert_eq!(texts, ["My trip ends March 10 and my budget is 900 euros", "I like jazz", "I have a dog"]);
+        add("My sister is called Mia").unwrap();
+        assert_eq!(untidy().unwrap(), 6, "what was saved since stays");
+        let texts: Vec<String> = list().into_iter().map(|m| m.text).collect();
+        assert_eq!(texts[..5], ["My trip ends March 10", "My trip budget is 900 euros", "I like jazz", "Brightness 0%", "I have a dog"]);
+        assert!(untidy().is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

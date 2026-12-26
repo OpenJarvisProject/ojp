@@ -759,6 +759,26 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                     Err(e) => send(&out, &DaemonMsg::Error { text: format!("couldn't summarize: {e:#}") })?,
                 }
             }
+            ClientMsg::Say { text } if text.trim() == "/tidy" => {
+                stop.store(false, Ordering::Relaxed);
+                let gaming = game.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                let mut guard = brain.lock().unwrap_or_else(|e| e.into_inner());
+                // Not beside a game: the plain rules alone then.
+                let model = !gaming && guard.good_model() && !crate::memory::list().is_empty();
+                let ready = if model {
+                    guard.ensure(&mut |n| {
+                        let _ = send(&out, &DaemonMsg::Notice { text: n });
+                    })
+                } else {
+                    Ok(())
+                };
+                let answer = ready.and_then(|()| crate::learn::plan_tidy(model.then_some(&mut *guard), &stop));
+                drop(guard);
+                match answer {
+                    Ok(text) => send(&out, &DaemonMsg::Done { text })?,
+                    Err(e) => send(&out, &DaemonMsg::Error { text: format!("couldn't look over the memories: {e:#}") })?,
+                }
+            }
             ClientMsg::Say { text } if text.trim() == "/private" => {
                 if let Some(chat) = chat.take() {
                     crate::learn::drop_chat(chat);
@@ -798,7 +818,9 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                     agent.tools_lent = !borrow.is_empty();
                 }
                 let mut client = SessionClient { out: &out, rx: &rx, stop: &stop, calls: 0, active, clients, title: title(config), borrow };
+                crate::memory::set_chat(chat.unwrap_or(0));
                 let reply = run_turn(&mut agent, brain, &text, &stop, &keep, &mut client, &mut meta);
+                crate::memory::set_chat(0);
                 keep.store(false, Ordering::Relaxed);
                 // Told on the paired devices if nobody was looking here when it finished (and it wasn't stopped).
                 if !active.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {

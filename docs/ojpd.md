@@ -152,7 +152,14 @@ messages, must quote your exact words for each memory, and the quote and the fac
 before anything is saved. It waits while a game runs or when only the CPU model fits. Passwords, card
 numbers and the like are only saved if you ask. A newer fact can replace an older one.
 
-These commands work in `ojpc` and the app, and don't use the model:
+What one conversation says about one thing goes into one memory ("My trip to Rome ends March 10. My trip
+budget is 900 euros"), not a line each; each memory knows the conversation it came from. What only mattered
+at the time is never saved, whether the model looks back or calls `remember` in the middle of a request: a
+setting that was just changed ("Phone brightness set to 0%"), what you asked for, what is going on right now.
+Asked in so many words ("remember that ..."), it is saved anyway.
+
+These commands work in `ojpc` and the app, and don't use the model (except `/tidy` and `/compact`). In the
+app, typing `/` lists them: tap one, or on a computer pick with the arrow keys and Tab.
 
 | Command | What it does |
 |---|---|
@@ -161,6 +168,7 @@ These commands work in `ojpc` and the app, and don't use the model:
 | `/add plans learn Russian` | save something yourself |
 | `/review`, `/review ok` | what was remembered by itself lately, with your own words |
 | `/undo`, `/forget #12` | take back the last ones, or remove one |
+| `/tidy` | look over all memories for ones not worth keeping and ones that belong together (with the model when no game runs, else by the plain rules); nothing changes until `/tidy ok`, `/tidy no` drops the plan, `/tidy undo` puts everything back afterwards |
 | `/tag add games steam,minecraft` | a new tag and the words that mean it |
 | `/private` | remember nothing from this conversation |
 | `/compact` | summarize the conversation so far and go on from the summary; it also happens by itself when a conversation gets long (the summary is kept with a saved chat) |

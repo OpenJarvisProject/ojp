@@ -114,7 +114,7 @@ pub fn look_back(brain: &mut Brain, stop: &AtomicBool) -> Result<Vec<Memory>> {
         }
         list.retain(|x| !x.said.is_empty());
     });
-    memory::learn(accept(&answer?, &said, &known))
+    memory::learn(accept(&answer?, &said, &known).into_iter().map(|n| NewMemory { chat: p.chat, ..n }).collect())
 }
 
 fn schema() -> Value {
@@ -141,8 +141,10 @@ fn prompt(said: &[&str], known: &[Memory]) -> Vec<Value> {
         Remarks made beside a request count too: \"my brother Sam is deaf btw, find films with subtitles\" gives \"My brother Sam is deaf\", and \"ugh, I can't stand jazz\" gives \"I can't stand jazz\".\n\
         Most conversations have nothing worth keeping; then return an empty list. Never keep:\n\
         - questions, requests and commands (\"what's the weather\", \"set a timer\", \"look up ...\"), or guesses about the user from them; \"find me a soup recipe\" doesn't mean \"I need a soup recipe\"\n\
-        - things that only matter right now (what they are doing this minute, a passing mood)\n\
+        - things that only matter right now (what they are doing this minute, a passing mood, a setting they just had changed: \"set my brightness to 0\" gives nothing)\n\
+        - what they asked you to do, or what you did for them\n\
         - anything already known\n\
+        Several things about one subject (a trip, a person, a project) make one memory, not several: \"My trip to Rome is March 3-10 and my budget is 900 euros\".\n\
         For each memory:\n\
         - quote: the user's exact words that say it, copied letter for letter\n\
         - fact: one short sentence in the user's own voice, starting with \"I\" or \"My\", that makes sense by itself (say who \"he\", \"she\" or \"it\" is) and adds nothing to what they said\n\
@@ -196,7 +198,7 @@ fn accept(answer: &str, said: &[&str], known: &[Memory]) -> Vec<NewMemory> {
         let by_words = memory::auto_tags(fact);
         tags.retain(|t| std::mem::take(&mut first) || by_words.contains(t));
         from = at;
-        out.push(NewMemory { text: fact.to_string(), quote: quote.to_string(), tags, replaces });
+        out.push(NewMemory { text: fact.to_string(), quote: quote.to_string(), tags, replaces, chat: 0 });
     }
     out
 }
@@ -293,6 +295,20 @@ pub fn command(line: &str) -> Option<Result<String>> {
         "forget" if rest.is_empty() => Ok("Forget what? For example: /forget #12".into()),
         "forget" => run("forget", json!({"query": rest})),
         "undo" => memory::undo().map(|gone| if gone.is_empty() { "There is nothing to take back.".into() } else { format!("Taken back: {}", gone.join("; ")) }),
+        "tidy" if rest == "ok" => {
+            let plan: memory::Tidy = match std::fs::read(tidy_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+                Some(plan) => plan,
+                None => return Some(Ok("There's no clean-up waiting; /tidy looks for one.".into())),
+            };
+            let _ = std::fs::remove_file(tidy_path());
+            memory::apply_tidy(&plan).map(|(before, after)| format!("Tidied up: {before} memories are now {after}. /tidy undo puts them back as they were."))
+        }
+        "tidy" if rest == "no" => {
+            let _ = std::fs::remove_file(tidy_path());
+            Ok("Left as they are.".into())
+        }
+        "tidy" if rest == "undo" => memory::untidy().map(|n| format!("Put back as before the clean-up: {n} memories.")),
+        "tidy" => plan_tidy(None, &AtomicBool::new(false)),
         "review" if rest == "ok" => memory::mark_reviewed().map(|n| format!("{n} marked as looked at.")),
         "review" => {
             let new: Vec<Memory> = memory::list().into_iter().filter(|m| m.auto && !m.reviewed).collect();
@@ -316,11 +332,164 @@ const HELP: &str = "
 /find health allergy   search, in a tag or everywhere; /find #12 shows one in full
 /add plans text        save something yourself
 /forget #12            remove one
+/tidy                  find memories not worth keeping, and ones that belong together; nothing changes until /tidy ok
 /undo                  take back what was saved last
 /review                what was remembered by itself lately, with your own words
 /tag add name words    a new tag and the words that mean it
 /private               don't remember anything from this conversation
 /compact               summarize the conversation so far and go on from the summary (it also happens by itself when a conversation gets long)";
+
+fn tidy_path() -> PathBuf {
+    memory::file("memory-tidy.json")
+}
+
+/// Look over all memories for ones not worth keeping and ones that belong together. Nothing changes yet: the
+/// plan waits for `/tidy ok`. Without a model only the plain rules are used.
+pub fn plan_tidy(brain: Option<&mut Brain>, stop: &AtomicBool) -> Result<String> {
+    let groups = memory::conversations();
+    let all: Vec<Memory> = groups.iter().flatten().cloned().collect();
+    if all.is_empty() {
+        return Ok("There are no memories to tidy up.".into());
+    }
+    let mut plan = memory::Tidy { drop: all.iter().filter(|m| memory::fleeting(&m.text)).map(|m| m.id).collect(), merge: Vec::new() };
+    let looked = brain.is_some();
+    if let Some(brain) = brain {
+        // Whole conversations at a time, so what belongs together is seen together.
+        let mut batch: Vec<&Vec<Memory>> = Vec::new();
+        let mut chars = 0;
+        for g in &groups {
+            let len: usize = g.iter().map(|m| m.text.len() + 8).sum();
+            if !batch.is_empty() && chars + len > 3000 {
+                ask_tidy(brain, &batch, &mut plan, stop)?;
+                batch.clear();
+                chars = 0;
+            }
+            batch.push(g);
+            chars += len;
+        }
+        if !batch.is_empty() {
+            ask_tidy(brain, &batch, &mut plan, stop)?;
+        }
+    }
+    if plan.drop.is_empty() && plan.merge.is_empty() {
+        let _ = std::fs::remove_file(tidy_path());
+        return Ok(format!("Your {} memories look tidy: nothing to remove or put together.{}", all.len(), if looked { "" } else { " (Only the plain rules looked; the model can look closer once no game is running.)" }));
+    }
+    memory::write_private(&tidy_path(), &serde_json::to_vec(&plan)?)?;
+    let text = |id: &u64| all.iter().find(|m| m.id == *id).map_or(String::new(), |m| m.text.clone());
+    let mut out = format!("Tidying up would leave {} memories of {}:\n", all.len() - plan.drop.len() - plan.merge.iter().map(|(ids, _)| ids.len() - 1).sum::<usize>(), all.len());
+    if !plan.drop.is_empty() {
+        out.push_str("\nRemove (only mattered at the time, or said twice):\n");
+        for id in &plan.drop {
+            out.push_str(&format!("  #{id} {}\n", text(id)));
+        }
+    }
+    for (ids, merged) in &plan.merge {
+        out.push_str(&format!("\nMake into one ({}):\n", ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(" + ")));
+        for id in ids {
+            out.push_str(&format!("  - {}\n", text(id)));
+        }
+        out.push_str(&format!("  → {merged}\n"));
+    }
+    if !looked {
+        out.push_str("\n(Only the plain rules looked; the model can find more once no game is running.)\n");
+    }
+    out.push_str("\n/tidy ok does it (/tidy undo puts everything back afterwards); /tidy no leaves them as they are.");
+    Ok(out)
+}
+
+fn ask_tidy(brain: &mut Brain, batch: &[&Vec<Memory>], plan: &mut memory::Tidy, stop: &AtomicBool) -> Result<()> {
+    let listed: Vec<String> = batch
+        .iter()
+        .enumerate()
+        .map(|(i, g)| format!("Conversation {}:\n{}", i + 1, g.iter().map(|m| format!("#{}: {}", m.id, m.text)).collect::<Vec<_>>().join("\n")))
+        .collect();
+    let system = "You tidy a personal assistant's memory of its user. You get the memories, grouped by the conversation they came from.\n\
+        drop: the numbers of memories not worth keeping a month from now: something only true for a moment (a setting that was just changed, like \"Phone brightness is 0%\", what they were doing, a passing mood), a request or question rather than a fact about the user, something about the assistant, or the same thing as another memory said again (keep the fullest one).\n\
+        merge: memories about the same subject (one trip, one person, one pet, one project) that belong together. Give their numbers and one text that says all of them, in the user's voice (\"I\", \"My\"), adding nothing. When a newer memory corrects an older one, the merged text says only the newer fact.\n\
+        Leave everything else alone. When in doubt, leave it. Often there is nothing to do: then both lists are empty.";
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "drop": {"type": "array", "items": {"type": "integer"}},
+            "merge": {"type": "array", "items": {"type": "object", "properties": {"ids": {"type": "array", "minItems": 2, "items": {"type": "integer"}}, "text": {"type": "string"}}, "required": ["ids", "text"]}},
+        },
+        "required": ["drop", "merge"],
+    });
+    let messages = [json!({"role": "system", "content": system}), json!({"role": "user", "content": listed.join("\n\n")})];
+    let answer = brain.json(&messages, &schema, stop)?;
+    let mine: Vec<&Memory> = batch.iter().flat_map(|g| g.iter()).collect();
+    accept_tidy(&answer, &mine, plan);
+    Ok(())
+}
+
+/// What in the model's clean-up holds up: numbers it was shown, each used once, and merged texts the memories bear out.
+fn accept_tidy(answer: &str, mine: &[&Memory], plan: &mut memory::Tidy) {
+    let Ok(answer) = serde_json::from_str::<Value>(answer) else { return };
+    let ids = |v: &Value| -> Vec<u64> { v.as_array().into_iter().flatten().filter_map(Value::as_u64).collect() };
+    let used = |plan: &memory::Tidy, id: u64| plan.drop.contains(&id) || plan.merge.iter().any(|(ids, _)| ids.contains(&id));
+    let shown = |id: u64| mine.iter().any(|m| m.id == id);
+    for item in answer["merge"].as_array().into_iter().flatten() {
+        let mut group = ids(&item["ids"]);
+        group.dedup();
+        let text = item["text"].as_str().unwrap_or("").trim();
+        if group.len() < 2 || group.iter().any(|id| !shown(*id) || used(plan, *id)) || memory::clean(text).is_err() {
+            continue;
+        }
+        let basis: Vec<&str> = mine.iter().filter(|m| group.contains(&m.id)).map(|m| m.text.as_str()).collect();
+        // Every part has to be in it with something of its own, unless a newer part corrects it.
+        if !supported(text, &basis.join(". ")) || memory::fleeting(text) {
+            continue;
+        }
+        plan.merge.push((group, text.to_string()));
+    }
+    for id in ids(&answer["drop"]) {
+        if shown(id) && !used(plan, id) {
+            plan.drop.push(id);
+        }
+    }
+}
+
+/// The commands, for suggesting them while one is typed: what to fill in (a trailing space when more has to
+/// follow) and what it does.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/help", "all the commands"),
+    ("/memories", "everything remembered"),
+    ("/review", "what was remembered by itself lately"),
+    ("/review ok", "mark those as looked at"),
+    ("/find ", "search the memories (/find #12 shows one)"),
+    ("/add ", "save something yourself"),
+    ("/forget ", "remove a memory (/forget #12)"),
+    ("/undo", "take back what was saved last"),
+    ("/tidy", "find memories not worth keeping, and ones that belong together"),
+    ("/tidy ok", "do the clean-up /tidy found"),
+    ("/tidy no", "leave the memories as they are"),
+    ("/tidy undo", "put them back as before the clean-up"),
+    ("/tags", "the tags memories are filed under"),
+    ("/tag add ", "a new tag and the words that mean it"),
+    ("/private", "remember nothing from this conversation"),
+    ("/compact", "summarize the conversation and go on from the summary"),
+    ("/task ", "a job to do in the background"),
+    ("/tasks", "the tasks and how they're going"),
+    ("/approve ", "OK what a task waits for"),
+    ("/deny ", "say no to what a task waits for"),
+    ("/cancel ", "stop a task"),
+];
+
+/// The commands that fit what is typed so far ("/ti" gives /tidy and the rest), the one typed exactly first.
+/// Nothing when it isn't the start of a command, or nothing more is left to choose.
+pub fn suggest(typed: &str) -> Vec<(&'static str, &'static str)> {
+    let lower = typed.trim_start().to_lowercase();
+    if !lower.starts_with('/') || lower.contains('\n') {
+        return Vec::new();
+    }
+    let mut found: Vec<(&str, &str)> = COMMANDS.iter().copied().filter(|(c, _)| c.starts_with(lower.as_str()) || c.trim_end() == lower.trim_end()).collect();
+    found.sort_by_key(|(c, _)| c.trim_end() != lower.trim_end());
+    if found.len() == 1 && found[0].0.trim_end() == lower.trim_end() {
+        return Vec::new();
+    }
+    found
+}
 
 /// Read the model's answer out of a ```json block, if it wrote one.
 pub fn bare_json(text: &str) -> Result<String> {
@@ -437,6 +606,43 @@ mod tests {
             extra += kept.iter().filter(|k| want.is_empty() || k.text.starts_with("I need")).count();
         }
         println!("\nmissed {missed} of {}, kept {extra} that weren't worth it", cases.iter().map(|c| c.1.len()).sum::<usize>());
+    }
+
+    #[test]
+    fn commands_are_suggested_while_typed() {
+        let names = |t: &str| suggest(t).into_iter().map(|(c, _)| c).collect::<Vec<_>>();
+        assert_eq!(names("/ti"), ["/tidy", "/tidy ok", "/tidy no", "/tidy undo"]);
+        assert_eq!(names("/tidy"), ["/tidy", "/tidy ok", "/tidy no", "/tidy undo"], "typed exactly: first");
+        assert_eq!(names("/tidy u"), ["/tidy undo"]);
+        assert!(names("/tidy undo").is_empty(), "nothing left to choose");
+        assert!(names("/find ").is_empty() && names("/find").is_empty());
+        assert!(names("/find hea").is_empty() && names("hello /t").is_empty() && names("/zzz").is_empty());
+        assert_eq!(names("/").len(), COMMANDS.len());
+        // Everything in the help is offered.
+        for line in HELP.lines().chain(crate::tasks::HELP.lines()).filter(|l| l.starts_with('/')) {
+            let name = line.split([' ', ',']).next().unwrap();
+            assert!(COMMANDS.iter().any(|(c, _)| c.split(' ').next() == Some(name)) || name == "/health", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_clean_up_only_uses_what_it_was_shown() {
+        let m = |id, text: &str| Memory { id, text: text.into(), ..Default::default() };
+        let mine = [m(1, "My trip to Rome ends March 10"), m(2, "My trip budget is 900 euros"), m(3, "Phone brightness is 0%"), m(4, "I like jazz")];
+        let mine: Vec<&Memory> = mine.iter().collect();
+        let answer = json!({"drop": [3, 9, 3], "merge": [
+            {"ids": [1, 2], "text": "My trip to Rome ends March 10 and my budget is 900 euros"},
+            {"ids": [4, 1], "text": "I like jazz"},
+            {"ids": [4, 8], "text": "I like jazz"},
+            {"ids": [4], "text": "I like jazz"},
+        ]});
+        let mut plan = memory::Tidy::default();
+        accept_tidy(&answer.to_string(), &mine, &mut plan);
+        assert_eq!(plan.drop, [3]);
+        assert_eq!(plan.merge, [(vec![1, 2], "My trip to Rome ends March 10 and my budget is 900 euros".to_string())]);
+        let mut plan = memory::Tidy::default();
+        accept_tidy(&json!({"drop": [], "merge": [{"ids": [1, 2], "text": "My trip to Paris costs 2000 euros"}]}).to_string(), &mine, &mut plan);
+        assert!(plan.merge.is_empty(), "made up");
     }
 
     #[test]

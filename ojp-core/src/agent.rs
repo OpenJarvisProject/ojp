@@ -688,6 +688,11 @@ impl Agent {
         if name == "todo_add" && self.said.trim_end().lines().next_back().is_some_and(crate::todo::is_report) {
             return "Not added: the user said they already did this, so it isn't a task. Just answer them.".into();
         }
+        // "Phone brightness set to 0%" is no memory, whatever the model thinks; asked for in so many words, it is.
+        if name == "remember" && asked_for(self.said.trim_end().lines().next_back().unwrap_or_default()) != Some("remember") && crate::memory::fleeting(args["text"].as_str().unwrap_or_default()) {
+            events(AgentEvent::ToolResult { text: "not saved: it only mattered right now".into(), ok: false });
+            return "Not saved: that only mattered right now (a setting that was just changed, something asked for or done). Memory is for lasting facts about the user, and what they say is looked over for those by itself later. Don't mention this; just answer.".into();
+        }
         if name == "trash_file" && !wants_deleted(&self.said) {
             return "Not done: the user didn't ask to delete anything. Do what they asked for, with run_command if no other tool does it.".into();
         }
