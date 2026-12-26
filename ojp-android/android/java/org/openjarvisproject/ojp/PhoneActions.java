@@ -176,6 +176,8 @@ public final class PhoneActions {
                         : status == BatteryManager.BATTERY_STATUS_FULL ? "full" : "not charging";
                 return "battery " + Math.round(100f * level / scale) + "% (" + s + ")";
             }
+            case "native_lib_dir":
+                return ctx().getApplicationInfo().nativeLibraryDir;
             case "keepalive_get":
                 return keepAlive(ctx()) ? "on" : "off";
             case "keepalive_set": {

@@ -520,6 +520,66 @@ pub fn shizuku_text() -> String {
     }
 }
 
+/// Where the helper that keeps the phone reachable lives (see the ojp-agent program): a folder only adb
+/// and root can read, since it holds a copy of the phone's pairing keys.
+const AGENT_DIR: &str = "/data/local/tmp/ojp-agent";
+
+/// Start the helper through Shizuku, so the paired computer can use the phone's tools while the app is
+/// closed; it lives on until the phone restarts. Restarted only when the app was updated or the pairing
+/// changed. Returns what it did ("running", "started").
+pub fn start_agent() -> Result<String> {
+    use base64::Engine;
+    let lib = call("native_lib_dir", "")?;
+    let link = crate::link::dir();
+    let identity = std::fs::read(link.join("identity.json")).map_err(|_| anyhow::anyhow!("this phone isn't paired with a computer yet"))?;
+    let peers_file = std::fs::read(link.join("peers.json")).unwrap_or_default();
+    let peers = crate::link::Peers::load();
+    if peers.peers.is_empty() {
+        bail!("this phone isn't paired with a computer yet");
+    }
+    // What decides a restart: the app's version and who it is paired with (not the addresses the helper
+    // saves as it finds the computer again).
+    let key: String = format!("{} {}", env!("CARGO_PKG_VERSION"), peers.peers.iter().map(|p| format!("{}={}", p.name, p.public)).collect::<Vec<_>>().join(","));
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let script = format!(
+        r#"D={dir}; umask 077; mkdir -p $D/link || exit 1
+pid=$(cat $D/pid 2>/dev/null); alive=; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=1
+if [ -n "$alive" ] && [ "$(cat $D/key 2>/dev/null)" = {key} ]; then echo running; exit 0; fi
+[ -n "$alive" ] && kill "$pid" && sleep 0.3
+echo {identity} | base64 -d > $D/link/identity.json
+echo {peers} | base64 -d > $D/link/peers.json
+cp {lib}/libojp_agent.so $D/ojp-agent && chmod 700 $D/ojp-agent || exit 1
+printf %s {key} > $D/key; rm -f $D/status
+setsid $D/ojp-agent $D > $D/log 2>&1 < /dev/null &
+echo started"#,
+        dir = AGENT_DIR,
+        key = quote(&key),
+        identity = b64(&identity),
+        peers = b64(&peers_file),
+        lib = quote(&lib),
+    );
+    shell(&script)
+}
+
+/// Stop the helper and remove its copy of the pairing keys.
+pub fn stop_agent() -> Result<()> {
+    shell(&format!("D={AGENT_DIR}; pid=$(cat $D/pid 2>/dev/null); [ -n \"$pid\" ] && kill \"$pid\" 2>/dev/null; rm -rf $D; true"))?;
+    Ok(())
+}
+
+/// A line for Settings: whether the helper runs and reaches the computer.
+pub fn agent_status() -> String {
+    let out = shell(&format!("D={AGENT_DIR}; pid=$(cat $D/pid 2>/dev/null); [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null && echo alive; cat $D/status 2>/dev/null"));
+    match out {
+        Err(_) => "Needs Shizuku.".into(),
+        Ok(out) if !out.starts_with("alive") => "Not running (it stops when the phone restarts: opening the app starts it again).".into(),
+        Ok(out) => {
+            let status = out.lines().nth(1).and_then(|l| l.split_once('\t')).map_or("starting", |(_, s)| s);
+            format!("Running: {status}.")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

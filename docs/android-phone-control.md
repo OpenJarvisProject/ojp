@@ -68,3 +68,21 @@ How it is wired: `ojp_core::platform` holds one `(method, argument) -> text` fun
 Not done / not tested on a device yet: file tools on Android, clipboard (Android blocks background reads),
 reading the screen and tapping (a UI-automation tool set), the tool-choice probe knows only the desktop tool
 names (new phone tools are chosen by the planner, slower), alarms don't survive a reboot.
+
+## The computer using the phone, also with the app closed
+
+A phone paired with a computer's `ojpd` lends it the phone's tools (`tools` with `lend`): asked on the
+computer ("set my phone's brightness to 30%"), the computer's assistant uses them.
+
+While the app runs, the app lends them. With Shizuku, a helper does it also while the app is closed:
+`ojp-agent`, a small program shipped in the APK as `libojp_agent.so`. The app starts it through Shizuku with
+adb's rights, in a session of its own, so it lives on when Android closes the app, until the phone restarts
+(opening the app starts it again). It copies itself and the phone's pairing files to
+`/data/local/tmp/ojp-agent` (0700: only adb and root can read it) and writes `status` there. It is only
+restarted when the app's version or the pairing changed. It lends what works from a shell: brightness,
+Wi-Fi, Bluetooth, airplane mode, volume, media keys, apps, alarms, screenshots, look-ups. Not the flashlight
+(no shell command), calls and texts (they need a yes from someone holding the phone) or reminders (they live
+in the app). Settings > Phone control > "Computer can use this phone when the app is closed" switches it off,
+which also deletes the copy of the keys.
+
+From the computer, turning the phone's Wi-Fi off or airplane mode on is refused: it would cut the phone off.

@@ -1,0 +1,13 @@
+[package]
+name = "ojp-agent"
+description = "Runs on a phone with adb's rights (started through Shizuku), apart from the app: keeps the phone reachable by the paired computer's assistant and does what it asks with the phone's tools, also while the app is closed."
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ojp-agent"
+path = "src/main.rs"
+
+[dependencies]
+ojp-core.workspace = true
+anyhow.workspace = true

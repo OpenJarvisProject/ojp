@@ -130,6 +130,9 @@ export global Settings {
     // Android only: optional Shizuku support (see ojp-core::platform).
     in-out property <bool> shizuku-supported: false;
     in-out property <string> shizuku-text;
+    in-out property <bool> phone-agent: true;
+    in-out property <string> phone-agent-text;
+    callback phone-agent-changed();
     // What the Shizuku button says for the state it is in; empty when there is nothing to do.
     in-out property <string> shizuku-button: "Allow with Shizuku";
     // How notifications from the paired computer reach this phone (its UnifiedPush app).
@@ -1354,6 +1357,12 @@ component SettingsPage inherits Rectangle {
                     if Settings.shizuku-button != "": AppButton {
                         text: Settings.shizuku-button;
                         clicked => { Settings.shizuku-action(); }
+                    }
+                    SettingRow {
+                        title: "Computer can use this phone when the app is closed";
+                        description: "With Shizuku, a small helper keeps the phone reachable by your computer, so asking there (\"set my phone's brightness to 30%\") works without this app running. It stops when the phone restarts; opening the app starts it again. " + Settings.phone-agent-text;
+                        checked <=> Settings.phone-agent;
+                        toggled => { Settings.phone-agent-changed(); }
                     }
                     AppButton {
                         text: "Check what works";

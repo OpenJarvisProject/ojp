@@ -169,6 +169,36 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
     settings.set_dynamic_colors_supported(setup.set_dynamic_colors.is_some());
     settings.set_shizuku_supported(ojp_core::platform::available());
     settings.set_keep_alive(ojp_core::platform::call("keepalive_get", "").is_ok_and(|on| on == "on"));
+    settings.set_phone_agent(setup.config.link.phone_agent);
+    PHONE_AGENT.store(setup.config.link.phone_agent, std::sync::atomic::Ordering::Relaxed);
+    if ojp_core::platform::available() && setup.config.link.phone_agent {
+        // Off the UI thread: it goes through Shizuku. Nothing happens without Shizuku or a paired computer.
+        std::thread::spawn(|| {
+            if ojp_core::platform::shizuku() == ojp_core::platform::Shizuku::Ready {
+                let _ = ojp_core::tools_android::start_agent();
+            }
+        });
+    }
+    settings.on_phone_agent_changed({
+        let (weak, path) = (ui.as_weak(), setup.config_path.clone());
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let on = ui.global::<Settings>().get_phone_agent();
+                PHONE_AGENT.store(on, std::sync::atomic::Ordering::Relaxed);
+                let _ = storage::set_bool(&path, "link", "phone_agent", on);
+                let weak = weak.clone();
+                std::thread::spawn(move || {
+                    let done = if on { ojp_core::tools_android::start_agent().map(|_| ()) } else { ojp_core::tools_android::stop_agent() };
+                    let text = match done {
+                        Ok(()) if on => ojp_core::tools_android::agent_status(),
+                        Ok(()) => String::new(),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    let _ = weak.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_phone_agent_text(text.into()));
+                });
+            }
+        }
+    });
     settings.on_keep_alive_changed({
         let weak = ui.as_weak();
         move || {
@@ -578,6 +608,9 @@ fn start_service(setup: &Setup, ui: &slint::Weak<AppWindow>, tx: &mpsc::Sender<R
 
 /// Settings while ojpd on this computer answers: its model, the models it can use, and the tasks.
 /// With None (or ojpd on another device) the app's own model choice shows again.
+/// Whether the helper that lets the computer use the phone while the app is closed should run (Settings).
+static PHONE_AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 fn show_service(ui: &slint::Weak<AppWindow>, setup: &Setup, service: Option<&mut Service>) {
     let Some(service) = service.filter(|s| s.device.is_empty()) else {
         let _ = ui.upgrade_in_event_loop(|ui| {
@@ -1477,6 +1510,18 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
             Request::Devices => {
                 show_service(&ui, &setup, service.as_mut());
                 if ojp_core::platform::available() {
+                    // Settings is open: the helper started (Shizuku may have been allowed or started since), and how it is.
+                    let agent = if !PHONE_AGENT.load(std::sync::atomic::Ordering::Relaxed) {
+                        String::new()
+                    } else if ojp_core::platform::shizuku() == ojp_core::platform::Shizuku::Ready {
+                        match ojp_core::tools_android::start_agent() {
+                            Ok(_) => ojp_core::tools_android::agent_status(),
+                            Err(e) => format!("{e:#}."),
+                        }
+                    } else {
+                        "Needs Shizuku.".into()
+                    };
+                    let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_phone_agent_text(agent.into()));
                     let (text, button) = (ojp_core::tools_android::shizuku_text(), ojp_core::tools_android::shizuku_button());
                     let _ = ui.upgrade_in_event_loop(move |ui| {
                         ui.global::<Settings>().set_shizuku_text(text.into());

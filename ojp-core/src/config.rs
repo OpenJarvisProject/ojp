@@ -294,11 +294,14 @@ pub struct Link {
     pub enabled: bool,
     /// "auto", "local" or "remote" (see DEFAULT_CONFIG).
     pub brain: String,
+    /// On a phone with Shizuku: keep a helper running apart from the app, so the paired computer can use
+    /// the phone's tools while the app is closed.
+    pub phone_agent: bool,
 }
 
 impl Default for Link {
     fn default() -> Self {
-        Link { enabled: true, brain: "local".into() }
+        Link { enabled: true, brain: "local".into(), phone_agent: true }
     }
 }
 

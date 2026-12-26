@@ -4614,6 +4614,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojp-agent"
+version = "0.1.0-dev.8"
+dependencies = [
+ "anyhow",
+ "ojp-core",
+]
+
+[[package]]
 name = "ojp-android"
 version = "0.1.0-dev.8"
 dependencies = [

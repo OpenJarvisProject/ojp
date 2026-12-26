@@ -42,6 +42,19 @@ targets=()
 for abi in $ABIS; do targets+=(-t "$abi"); done
 rm -rf "$OUT-jni"
 cargo ndk "${targets[@]}" -P 26 -o "$OUT-jni" build --release -p ojp-android
+# The helper Shizuku starts apart from the app (see ojp-agent): a program, shipped as a library so Android
+# unpacks it next to the app's own and it can be run from there.
+# The C++ runtime linked in (cc's default for Android is the shared one, which the APK doesn't carry).
+CXXSTDLIB=c++_static cargo ndk "${targets[@]}" -P 26 build --release -p ojp-agent
+for abi in $ABIS; do
+    case $abi in
+        arm64-v8a) triple=aarch64-linux-android ;;
+        x86_64) triple=x86_64-linux-android ;;
+        armeabi-v7a) triple=armv7-linux-androideabi ;;
+        x86) triple=i686-linux-android ;;
+    esac
+    cp "target/$triple/release/ojp-agent" "$OUT-jni/$abi/libojp_agent.so"
+done
 
 rm -rf "$OUT" && mkdir -p "$OUT"/{classes,dex}
 cp -r "$SRC/res" "$OUT/res"
