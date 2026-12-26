@@ -352,6 +352,17 @@ pub fn plan_tidy(brain: Option<&mut Brain>, stop: &AtomicBool) -> Result<String>
         return Ok("There are no memories to tidy up.".into());
     }
     let mut plan = memory::Tidy { drop: all.iter().filter(|m| memory::fleeting(&m.text)).map(|m| m.id).collect(), merge: Vec::new() };
+    // Said again with more: "I want to learn Russian" when "I want to learn Russian this year" is kept (the newer, of two the same).
+    for m in &all {
+        let words: std::collections::HashSet<String> = memory::terms(&m.text).into_iter().collect();
+        let fuller = all.iter().any(|o| {
+            let theirs: std::collections::HashSet<String> = memory::terms(&o.text).into_iter().collect();
+            o.id != m.id && !plan.drop.contains(&o.id) && !words.is_empty() && words.is_subset(&theirs) && (words.len() < theirs.len() || o.created > m.created || (o.created == m.created && o.id > m.id))
+        });
+        if fuller && !plan.drop.contains(&m.id) {
+            plan.drop.push(m.id);
+        }
+    }
     let looked = brain.is_some();
     if let Some(brain) = brain {
         // Whole conversations at a time, so what belongs together is seen together.
@@ -404,23 +415,35 @@ fn ask_tidy(brain: &mut Brain, batch: &[&Vec<Memory>], plan: &mut memory::Tidy, 
         .enumerate()
         .map(|(i, g)| format!("Conversation {}:\n{}", i + 1, g.iter().map(|m| format!("#{}: {}", m.id, m.text)).collect::<Vec<_>>().join("\n")))
         .collect();
-    let system = "You tidy a personal assistant's memory of its user. You get the memories, grouped by the conversation they came from.\n\
-        drop: the numbers of memories not worth keeping a month from now: something only true for a moment (a setting that was just changed, like \"Phone brightness is 0%\", what they were doing, a passing mood), a request or question rather than a fact about the user, something about the assistant, or the same thing as another memory said again (keep the fullest one).\n\
-        merge: memories about the same subject (one trip, one person, one pet, one project) that belong together. Give their numbers and one text that says all of them, in the user's voice (\"I\", \"My\"), adding nothing. When a newer memory corrects an older one, the merged text says only the newer fact.\n\
-        Leave everything else alone. When in doubt, leave it. Often there is nothing to do: then both lists are empty.";
+    let system = "You tidy a personal assistant's memory of its user. You get the memories, grouped by the conversation they came from. Most of them are worth keeping: facts about the user, their people and pets, likes, work, plans.\n\
+        verdicts: one for every memory, by its number:\n\
+        - keep: a fact about the user that may still matter in a month, also plans and wishes (\"I want to learn Russian\"); most memories\n\
+        - moment: only true for a moment, like a setting that was just changed (\"Phone brightness is 0%\") or what they were doing\n\
+        - request: what they asked for or asked about, not a fact about them\n\
+        - repeat: says nothing that another memory doesn't; same_as is the number of that other, fuller memory\n\
+        merge: memories about the same subject (one trip, one person, one pet, one project) that belong together as one. Give their numbers and one text that says all of them, in the user's voice (\"I\", \"My\"), adding nothing. When a newer memory corrects an older one, the text says only the newer fact. Memories that are merged get the verdict keep.\n\
+        When in doubt: keep, and don't merge.";
     let schema = json!({
         "type": "object",
         "properties": {
-            "drop": {"type": "array", "items": {"type": "integer"}},
+            "verdicts": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "integer"}, "verdict": {"enum": ["keep", "moment", "request", "repeat"]}, "same_as": {"type": "integer"}}, "required": ["id", "verdict", "same_as"]}},
             "merge": {"type": "array", "items": {"type": "object", "properties": {"ids": {"type": "array", "minItems": 2, "items": {"type": "integer"}}, "text": {"type": "string"}}, "required": ["ids", "text"]}},
         },
-        "required": ["drop", "merge"],
+        "required": ["verdicts", "merge"],
     });
     let messages = [json!({"role": "system", "content": system}), json!({"role": "user", "content": listed.join("\n\n")})];
     let answer = brain.json(&messages, &schema, stop)?;
+    if std::env::var_os("OJP_SHOW_TIDY").is_some() {
+        eprintln!("{answer}");
+    }
     let mine: Vec<&Memory> = batch.iter().flat_map(|g| g.iter()).collect();
     accept_tidy(&answer, &mine, plan);
     Ok(())
+}
+
+fn says(text: &str, any: &[&str]) -> bool {
+    let t = text.to_lowercase();
+    any.iter().any(|p| t.contains(p))
 }
 
 /// What in the model's clean-up holds up: numbers it was shown, each used once, and merged texts the memories bear out.
@@ -443,11 +466,32 @@ fn accept_tidy(answer: &str, mine: &[&Memory], plan: &mut memory::Tidy) {
         }
         plan.merge.push((group, text.to_string()));
     }
-    for id in ids(&answer["drop"]) {
-        if shown(id) && !used(plan, id) {
+    let text = |id: u64| mine.iter().find(|m| m.id == id).map_or("", |m| m.text.as_str());
+    // The fuller memory a repeat is dropped for stays, whatever else is said of it.
+    let mut fuller: Vec<u64> = Vec::new();
+    for v in answer["verdicts"].as_array().into_iter().flatten() {
+        let Some(id) = v["id"].as_u64().filter(|id| shown(*id) && !used(plan, *id)) else { continue };
+        let drop = match v["verdict"].as_str().unwrap_or("keep") {
+            // A small model takes "I want to learn Russian" for a request: the words have to bear it out.
+            "moment" => memory::fleeting(text(id)) || says(text(id), &["today", "this morning", "this afternoon", "this evening", "right now", "currently doing", "at the moment", "just now"]),
+            "request" => memory::fleeting(text(id)) || says(text(id), &["asked", "ask about", "requested", "looked up", "look up", "searched", "wanted to know", "wants to know", "question", "?"]),
+            // Only when the other one really says it all: every word of substance of this one is in it.
+            "repeat" => v["same_as"].as_u64().filter(|other| *other != id && shown(*other) && !plan.drop.contains(other)).is_some_and(|other| {
+                let theirs = memory::terms(text(other));
+                let mine = memory::terms(text(id));
+                let says_it = !mine.is_empty() && mine.iter().filter(|w| theirs.contains(w)).count() * 10 >= mine.len() * 8;
+                if says_it {
+                    fuller.push(other);
+                }
+                says_it
+            }),
+            _ => false,
+        };
+        if drop && !fuller.contains(&id) {
             plan.drop.push(id);
         }
     }
+    plan.drop.retain(|id| !fuller.contains(id));
 }
 
 /// The commands, for suggesting them while one is typed: what to fill in (a trailing space when more has to
@@ -630,7 +674,8 @@ mod tests {
         let m = |id, text: &str| Memory { id, text: text.into(), ..Default::default() };
         let mine = [m(1, "My trip to Rome ends March 10"), m(2, "My trip budget is 900 euros"), m(3, "Phone brightness is 0%"), m(4, "I like jazz")];
         let mine: Vec<&Memory> = mine.iter().collect();
-        let answer = json!({"drop": [3, 9, 3], "merge": [
+        let verdict = |id: u64, v: &str, same: u64| json!({"id": id, "verdict": v, "same_as": same});
+        let answer = json!({"verdicts": [verdict(3, "moment", 0), verdict(9, "moment", 0), verdict(3, "moment", 0), verdict(4, "repeat", 3), verdict(1, "request", 0)], "merge": [
             {"ids": [1, 2], "text": "My trip to Rome ends March 10 and my budget is 900 euros"},
             {"ids": [4, 1], "text": "I like jazz"},
             {"ids": [4, 8], "text": "I like jazz"},
@@ -641,8 +686,39 @@ mod tests {
         assert_eq!(plan.drop, [3]);
         assert_eq!(plan.merge, [(vec![1, 2], "My trip to Rome ends March 10 and my budget is 900 euros".to_string())]);
         let mut plan = memory::Tidy::default();
-        accept_tidy(&json!({"drop": [], "merge": [{"ids": [1, 2], "text": "My trip to Paris costs 2000 euros"}]}).to_string(), &mine, &mut plan);
+        accept_tidy(&json!({"verdicts": [], "merge": [{"ids": [1, 2], "text": "My trip to Paris costs 2000 euros"}]}).to_string(), &mine, &mut plan);
         assert!(plan.merge.is_empty(), "made up");
+        let mine = [m(1, "I want to learn Russian"), m(2, "I want to learn Russian this year"), m(3, "I like jazz")];
+        let mine: Vec<&Memory> = mine.iter().collect();
+        let mut plan = memory::Tidy::default();
+        accept_tidy(&json!({"verdicts": [verdict(1, "repeat", 2), verdict(3, "repeat", 2), verdict(2, "moment", 0)], "merge": []}).to_string(), &mine, &mut plan);
+        assert_eq!(plan.drop, [1], "jazz isn't in the other one");
+    }
+
+    /// How a real model tidies up: `LEARN_URL=http://... cargo test -- --ignored --nocapture live_tidy`.
+    /// Everything here is made up; it runs on a memory file of its own.
+    #[test]
+    #[ignore]
+    fn live_tidy() {
+        let dir = std::env::temp_dir().join(format!("ojp-live-tidy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("OJP_MEMORY_FILE", dir.join("memory.jsonl")) };
+        let said: &[(u64, &str)] = &[
+            (1, "Phone brightness is set to 0%"), (1, "I want my phone brightness on auto"),
+            (2, "My trip to Rome starts March 3"), (2, "My trip to Rome ends March 10"), (2, "My budget for the Rome trip is 900 euros"),
+            (3, "My cat is called Biscuit"), (3, "Biscuit is 4 years old"),
+            (4, "I like jazz"), (4, "I work at Hooli as a baker"),
+            (5, "I want to learn Russian"), (5, "I want to learn Russian this year"),
+            (6, "I asked about the weather in Oslo"),
+        ];
+        let lines: String = said.iter().enumerate().map(|(i, (chat, t))| serde_json::to_string(&Memory { id: i as u64 + 1, created: 1000 + i as u64, text: t.to_string(), chat: *chat, ..Default::default() }).unwrap() + "\n").collect();
+        std::fs::write(dir.join("memory.jsonl"), lines).unwrap();
+        let mut config = crate::config::Brain::default();
+        config.url = Some(std::env::var("LEARN_URL").unwrap());
+        let mut brain = Brain::new(config);
+        let started = std::time::Instant::now();
+        println!("{}\n({:.1} s)", plan_tidy(Some(&mut brain), &AtomicBool::new(false)).unwrap(), started.elapsed().as_secs_f32());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
