@@ -1561,7 +1561,7 @@ mod tests {
         assert_eq!(until_done(&mut r), "It was 40%.");
         let sent = requests.recv_timeout(Duration::from_secs(5)).unwrap();
         let sent_text = sent.to_string();
-        assert!(sent_text.contains("summarized:]") && sent_text.contains("Phone brightness was 40%"), "{sent_text}");
+        assert!(sent_text.contains("<notes>") && sent_text.contains("Phone brightness was 40%"), "{sent_text}");
         assert!(!sent_text.contains("Hello!"), "what the summary covers isn't sent again");
         // Kept with the chat: opened again (on another device), it goes on from the summary too.
         let store = crate::chats::ChatStore::new(&crate::tools::data_dir());
@@ -1576,7 +1576,7 @@ mod tests {
         write_msg(&mut w, &ClientMsg::Say { text: format!("3 {long}") }).unwrap();
         assert_eq!(until_done(&mut r), "ok 3");
         let summarize = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
-        assert!(summarize.contains("Summary of what came before") && summarize.contains("User: what was it before?"), "the old summary is summarized again with what followed");
+        assert!(summarize.contains("Your notes on what came before") && summarize.contains("User: what was it before?"), "the old summary is summarized again with what followed");
         let sent = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
         assert!(sent.contains("Then long messages") && !sent.contains("what was it before?") && sent.contains("1 word") && sent.contains("3 word"), "the last requests stay");
         let chat = store.load(&id).unwrap();

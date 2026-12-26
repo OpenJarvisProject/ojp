@@ -266,11 +266,15 @@ impl Agent {
 
     /// What the model is sent: the instructions, the summary of the earlier conversation, then the rest.
     fn messages(&self, system: &str) -> Vec<Value> {
+        // In the instructions: as a message of its own, models look things up instead of reading it. It changes
+        // only when the conversation is compacted, so the cached start of the prompt stays valid until then.
+        let system = match &self.summary {
+            Some(notes) => format!(
+                "{system}\n\nThe start of this conversation was shortened to your notes below. What they say was said and done: answer from them before you look anything up or call recall.\n<notes>\n{notes}\n</notes>"
+            ),
+            None => system.to_string(),
+        };
         let mut messages = vec![json!({"role": "system", "content": system})];
-        if let Some(summary) = &self.summary {
-            messages.push(json!({"role": "user", "content": format!("[What we talked about earlier in this conversation, summarized:]\n{summary}")}));
-            messages.push(json!({"role": "assistant", "content": "Understood: I'll go on from there."}));
-        }
         messages.extend(self.history.iter().cloned());
         messages
     }
@@ -285,7 +289,7 @@ impl Agent {
         let cut = if keep == 0 { self.history.len() } else { users[users.len() - keep] };
         let mut transcript = String::new();
         if let Some(summary) = &self.summary {
-            transcript.push_str(&format!("(Summary of what came before:)\n{summary}\n\n"));
+            transcript.push_str(&format!("(Your notes on what came before:)\n{summary}\n\n"));
         }
         for m in &self.history[..cut] {
             let content = m["content"].as_str().unwrap_or_default();
@@ -304,13 +308,18 @@ impl Agent {
                 _ => {}
             }
         }
+        // Asked for "a summary", an 8B leaves out what was saved with remember and repeats the assistant's
+        // confusion; asked for notes under headings, it keeps every fact (measured on Qwen3 8B).
         let ask = format!(
-            "Summarize this conversation between the user and you, their assistant, so it can go on from your summary alone. \
-             Keep: what the user asked for and wants, facts and numbers found, everything you changed and what it was before \
-             (\"phone brightness was 40% before, set to 0%\"), decisions, preferences the user stated, and what is unfinished. \
-             Short bullet points, at most 200 words, nothing else.\n\n<conversation>\n{transcript}</conversation>"
+            "Write notes on the conversation below, so that you can go on with it later from your notes alone, without the conversation.\n\
+             Under these headings, as short bullet points:\n\
+             Facts the user told: every name, number, date, plan and preference the user said, as last corrected (\"trip: March 5th, not March 3rd\"). Keep them all, also those saved with remember.\n\
+             Done: what you did, with values before and after (\"phone brightness: was 40%, set to 0%\").\n\
+             Found: facts you looked up or found out, with numbers.\n\
+             Open: what is unfinished or was asked last.\n\
+             Only what the conversation says; write nothing else, at most 250 words.\n\n<conversation>\n{transcript}</conversation>"
         );
-        let messages = [json!({"role": "system", "content": "You write short, exact summaries of conversations."}), json!({"role": "user", "content": ask})];
+        let messages = [json!({"role": "system", "content": "You write short, exact notes."}), json!({"role": "user", "content": ask})];
         let reply = brain.chat(&messages, &[], stop, &mut |_| {})?;
         let summary = strip_thinking(&reply.content).trim().to_string();
         if summary.is_empty() {
