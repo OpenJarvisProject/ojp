@@ -68,6 +68,14 @@ pub struct Agent {
     offered: Vec<Value>,
     /// The latest request speaks of the computer, not the phone it was written on.
     about_computer: bool,
+    /// The latest request speaks of the phone (the user's own words often name both: "the phone, not the computer").
+    about_phone: bool,
+    /// The latest request is about the screen's brightness, not the sound.
+    wants_brightness: bool,
+    /// The phone tools are lent by a connected phone: the user is at the computer (the daemon sets this).
+    pub tools_lent: bool,
+    /// Why the phone can't be reached, when no phone tools are offered (the daemon sets this).
+    pub phone_away: Option<String>,
     /// Web addresses the tools gave in this conversation, newest last.
     links: Vec<String>,
     /// What the user said no to in this request.
@@ -76,7 +84,7 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(config: &Config) -> Agent {
-        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), deferred: None, game: None, private: false, said: String::new(), offered: Vec::new(), about_computer: false, links: Vec::new(), declined: Vec::new() }
+        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), deferred: None, game: None, private: false, said: String::new(), offered: Vec::new(), about_computer: false, about_phone: false, wants_brightness: false, tools_lent: false, phone_away: None, links: Vec::new(), declined: Vec::new() }
     }
 
     /// Forget the conversation (a new chat).
@@ -142,7 +150,9 @@ impl Agent {
         if self.offered.is_empty() {
             return (false, Vec::new());
         }
-        let computer = means_computer(request);
+        // At the computer, the phone only when it is named; on the phone, the computer only when it is.
+        let phone = means_phone(request);
+        let computer = if self.tools_lent { !phone } else { means_computer(request) && !phone };
         let text = request.to_lowercase().replace("wi-fi", "wifi");
         let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
         // "Open that page" isn't about an app.
@@ -179,7 +189,15 @@ impl Agent {
     }
 
     fn say(&mut self, text: &str) {
-        self.about_computer = means_computer(text);
+        // "now set it to minimum" names neither: still the device of the request before.
+        let (computer, phone) = (means_computer(text), means_phone(text));
+        if computer || phone {
+            (self.about_computer, self.about_phone) = (computer, phone);
+        }
+        // "now set it to minimum" after asking about brightness is still about brightness.
+        if let Some(b) = means_brightness(text) {
+            self.wants_brightness = b;
+        }
         self.said.push_str(text);
         self.said.push('\n');
     }
@@ -194,14 +212,20 @@ impl Agent {
     /// user's message instead, or every request would re-read the whole tool list.
     fn system_prompt(&self) -> String {
         // Told only that it runs on a computer, a 4B says it can't reach the phone, whatever tools it has.
-        let place = if !self.offered.is_empty() {
+        let place = if !self.offered.is_empty() && self.tools_lent {
+            "on the user's computer and their phone, not in the cloud. The user is talking to you on the computer."
+        } else if !self.offered.is_empty() {
             "on the user's phone and their computer, not in the cloud. The user is talking to you on the phone."
         } else if tools::phone_mode() {
             "running on the user's own phone, not in the cloud."
         } else {
             "running on the user's own computer, not in the cloud."
         };
-        let both = if self.offered.is_empty() { "" } else { "- You control both devices. The phone_ tools are for the phone: its flashlight, battery, Wi-Fi, volume, alarms, calls, texts and apps. The other tools are for the computer.\n" };
+        let both = if self.offered.is_empty() {
+            ""
+        } else if self.tools_lent {
+            "- You control both devices. The phone_ tools are for the user's phone (its brightness, flashlight, Wi-Fi, Bluetooth, volume, alarms, calls, texts and apps); use them only when the user speaks of the phone. The other tools are for this computer.\n"
+        } else { "- You control both devices. The phone_ tools are for the phone: its flashlight, battery, Wi-Fi, volume, alarms, calls, texts and apps. The other tools are for the computer.\n" };
         format!(
             "You are {name}, a personal assistant {place}\n\
              Use the tools to look things up and to do things; answer directly when no tool is needed.\n\
@@ -263,6 +287,9 @@ impl Agent {
         }
         if self.offered.is_empty() && tools::exists("check_command") && let Some(hint) = crate::commands::hint(request) {
             s.push_str(&format!("\n\n{hint}"));
+        }
+        if self.offered.is_empty() && self.about_phone && let Some(why) = &self.phone_away {
+            s.push_str(&format!("\n\n[This is about the user's phone, and you can't reach it now: {why}. Tell the user that, with what to do, and don't do it on the computer instead.]"));
         }
         let (computer, hints) = self.hints(request);
         if !hints.is_empty() {
@@ -477,13 +504,29 @@ impl Agent {
         approve: Approve,
     ) -> String {
         // A tool both devices have, used from the phone: the phone's, unless the user speaks of the computer.
+        // From the computer (the phone lends its tools): the computer's, unless the user speaks of the phone.
         let theirs = format!("phone_{name}");
+        let for_phone = if self.tools_lent { self.about_phone && !self.about_computer } else { !self.about_computer };
         let name = match name.strip_prefix("phone_") {
             _ if self.offered.is_empty() => name,
-            Some(ours) if self.offers(name) && tools::exists(ours) && self.about_computer => ours,
-            None if self.offers(&theirs) && !self.about_computer => theirs.as_str(),
+            Some(ours) if self.offers(name) && tools::exists(ours) && self.about_computer && !self.about_phone => ours,
+            // The phone is named: its tool, whatever else the request says.
+            None if self.offers(&theirs) && self.about_phone => theirs.as_str(),
+            None if self.offers(&theirs) && for_phone => theirs.as_str(),
             _ => name,
         };
+        // The user means the phone, which can't be reached: never do it on the computer instead.
+        if self.offered.is_empty() && self.about_phone && (PHONE_SETTINGS.contains(&name) || name.starts_with("phone_")) {
+            let why = self.phone_away.as_deref().unwrap_or("this computer can't control the phone");
+            return format!("Error: this is about the phone, and {why}. Nothing was changed on the computer. Tell the user exactly this.");
+        }
+        // A model with no brightness tool reaches for the volume one.
+        if self.wants_brightness && name.trim_start_matches("phone_") == "volume" {
+            return format!(
+                "Error: the user asked about the screen brightness, and {name} sets the sound volume. Nothing was changed. {}",
+                if self.offers("phone_brightness") { "Use phone_brightness for the phone's screen." } else { "There is no tool for this computer's screen brightness: say so." }
+            );
+        }
         let offered = self.offers(name);
         if !offered && !tools::exists(name) {
             return format!("Error: there is no tool called {name:?}.");
@@ -597,6 +640,40 @@ impl Agent {
             }
         }
     }
+}
+
+/// Computer tools that do the same as a phone tool: when the user means the phone, never use them instead.
+const PHONE_SETTINGS: &[&str] = &["volume", "brightness", "media", "open_app", "set_timer", "system_status", "wifi", "bluetooth", "screenshot", "flashlight"];
+
+/// Some(true): about the screen's brightness, Some(false): about the sound, None: neither.
+fn means_brightness(said: &str) -> Option<bool> {
+    const SOUND: &[&str] = &["volume", "sound", "loud", "louder", "quiet", "quieter", "mute", "unmute", "audio", "music", "speaker"];
+    const SCREEN: &[&str] = &["brightness", "bright", "brighter", "dim", "dimmer", "brightest", "screen", "display"];
+    let lower = said.to_lowercase();
+    let (mut screen, mut sound) = (None, None);
+    // After "not" in the same part of a sentence ("NOT THE COMPUTER VOLUME. Turn the brightness down",
+    // "the brightness, not the volume") is what the user doesn't mean.
+    for part in lower.split(['.', '!', '?', ';', ',', '\n']) {
+        let mut yes = true;
+        for w in part.split(|c: char| !c.is_alphanumeric()) {
+            if matches!(w, "not" | "no" | "nor") {
+                yes = false;
+            } else if SCREEN.contains(&w) {
+                screen = Some(screen.unwrap_or(false) || yes);
+            } else if SOUND.contains(&w) {
+                sound = Some(sound.unwrap_or(false) || yes);
+            }
+        }
+    }
+    match (screen, sound) {
+        (Some(true), Some(true)) | (None, None) => None,
+        (Some(true), _) | (_, Some(false)) => Some(true),
+        (_, Some(true)) | (Some(false), _) => Some(false),
+    }
+}
+
+fn means_phone(said: &str) -> bool {
+    said.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "phone" | "phones" | "mobile" | "android" | "cellphone" | "smartphone"))
 }
 
 fn means_computer(said: &str) -> bool {
@@ -895,6 +972,63 @@ mod tests {
         assert!(!agent.private && agent.history().is_empty());
         agent.game = Some("Foo".into());
         assert!(agent.user_message("hi").contains("playing the game \"Foo\""));
+    }
+
+    #[test]
+    fn the_phone_from_the_computer() {
+        struct Phone(Vec<String>);
+        impl Client for Phone {
+            fn approve(&mut self, _: &str) -> bool {
+                false
+            }
+            fn call(&mut self, tool: &str, args: &Value) -> Result<String> {
+                self.0.push(format!("{tool} {args}"));
+                Ok("Done.".into())
+            }
+        }
+        let run = |agent: &mut Agent, name: &str, args: &str, phone: &mut Phone| agent.run_one(name, args, &mut Vec::new(), &mut 0, &mut false, &mut |_| {}, phone);
+        let mut phone = Phone(Vec::new());
+
+        // No phone connected: what the user means for the phone is never done to the computer instead.
+        let mut agent = Agent::new(&Config::default());
+        agent.phone_away = Some("the phone (pixel) isn't connected right now".into());
+        agent.say("set brightness on my phone to max");
+        assert!(agent.user_message("set brightness on my phone to max").contains("you can't reach it now"));
+        let said = run(&mut agent, "volume", r#"{"level": 100}"#, &mut phone);
+        assert!(said.contains("isn't connected") && said.contains("Nothing was changed"), "{said}");
+        agent.say("NOT THE COMPUTER VOLUME. TURN THE PHONE BRIGHTNESS TO MINIMUM");
+        assert!(run(&mut agent, "volume", r#"{"level": 0}"#, &mut phone).contains("Nothing was changed"), "naming both still means the phone");
+        agent.say("now the other way");
+        assert!(run(&mut agent, "volume", r#"{"level": 50}"#, &mut phone).contains("Nothing was changed"), "a follow-up naming neither is still about the phone");
+        // Asked for brightness, the volume tool is the wrong one even for the computer.
+        agent.say("make my computer screen brighter");
+        assert!(run(&mut agent, "volume", r#"{"level": 90}"#, &mut phone).contains("screen brightness"));
+
+        // The user's own words from a conversation that went wrong.
+        assert_eq!(means_brightness("i meant the phone brightness not computer volume"), Some(true));
+        assert_eq!(means_brightness("NOT THE FUCKING COMPUTER VOLUME. TURN THE PHONE BRIGHTNESS TO MINIMUM"), Some(true));
+        assert_eq!(means_brightness("the volume, not the brightness"), Some(false));
+        assert_eq!(means_brightness("now set it to minimum"), None);
+
+        // A phone lends its tools: the phone's when the phone is named, the computer's otherwise.
+        let mut agent = Agent::new(&Config::default());
+        agent.set_offered(tools::phone_schemas());
+        agent.tools_lent = true;
+        assert!(agent.system_prompt().contains("talking to you on the computer"));
+        agent.say("set brightness on my phone to max");
+        run(&mut agent, "brightness", r#"{"level": 100}"#, &mut phone);
+        assert_eq!(phone.0, [r#"phone_brightness {"level":100}"#]);
+        agent.say("now set it to minimum");
+        run(&mut agent, "volume", r#"{"level": 0}"#, &mut phone);
+        assert_eq!(phone.0.len(), 1, "brightness was asked for, not the volume");
+        run(&mut agent, "brightness", r#"{"level": 0}"#, &mut phone);
+        assert_eq!(phone.0[1], r#"phone_brightness {"level":0}"#, "still the phone");
+        agent.say("turn the volume down");
+        assert_eq!(agent.hints("turn the volume down").1, ["volume"], "at the computer, the computer's");
+        assert_eq!(agent.hints("turn my phone's volume down").1, ["phone_volume"]);
+        agent.say("turn my phone's volume down");
+        run(&mut agent, "volume", r#"{"level": 20}"#, &mut phone);
+        assert_eq!(phone.0[2], r#"phone_volume {"level":20}"#);
     }
 
     #[test]

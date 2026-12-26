@@ -314,7 +314,7 @@ Client to daemon:
 |---|---|---|
 | `say` | `text` | something the user said |
 | `approve` | `yes` | the answer to the last `ask` |
-| `tools` | `tools` | tools on the client's own device (OpenAI function schemas, names starting with `phone_`) that may be used in this conversation |
+| `tools` | `tools`, `lend` | tools on the client's own device (OpenAI function schemas, names starting with `phone_`) that may be used in this conversation. With `lend`, a paired device's tools may also be used by conversations on other devices without tools of their own ("set my phone's brightness" typed on the computer) while it stays connected: those `call`s have ids from 2^48 up and come at any time, also while idle. What needs a yes (calls, texts) is refused for them |
 | `result` | `id`, `text`, `ok` | what the `call` with this number gave |
 | `stop` | | stop the current reply now |
 | `new` | | start a new conversation (answered with `done`) |

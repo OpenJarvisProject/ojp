@@ -35,8 +35,14 @@ pub enum ClientMsg {
     /// Continue an earlier conversation that the client kept (empty: a new one).
     History { messages: Vec<Said> },
     /// Tools that run on the client's own device, a phone (OpenAI function schemas, names `phone_...`).
-    /// The model may use them in this conversation; each use arrives as `call`.
-    Tools { tools: Vec<serde_json::Value> },
+    /// The model may use them in this conversation; each use arrives as `call`. `lend`: conversations on
+    /// other devices (the computer's own app, `ojpc`) may use them too while this one is connected; those
+    /// calls have numbers from [`BORROWED`] up and come at any time, also while this client is idle.
+    Tools {
+        tools: Vec<serde_json::Value>,
+        #[serde(default)]
+        lend: bool,
+    },
     /// What the `call` with this number gave.
     Result { id: u64, text: String, ok: bool },
     /// What is loaded and how much graphics memory is free.
@@ -139,9 +145,25 @@ pub fn report_problem(text: impl Into<String>) {
     *PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.into());
 }
 
+/// Numbers of calls to a device's tools made for a conversation on another device ("set my phone's
+/// brightness" typed on the computer): from here up, so they can't be taken for the device's own.
+pub const BORROWED: u64 = 1 << 48;
+
+/// A connected device that lends its tools to the other conversations.
+#[derive(Clone)]
+struct Lender {
+    out: Arc<Mutex<UnixStream>>,
+    name: String,
+    tools: Vec<serde_json::Value>,
+}
+
 /// Every connected client's sending half, for events that go to all of them.
 #[derive(Clone, Default)]
 struct Clients {
+    /// Devices whose tools any conversation may use, newest last.
+    lenders: Arc<Mutex<Vec<Lender>>>,
+    /// Borrowed calls waiting for their device's answer.
+    waiting: Arc<Mutex<Vec<(u64, mpsc::Sender<(String, bool)>)>>>,
     all: Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>,
     /// Those that asked for the kept chats: only they are told when one changes (an older client
     /// wouldn't know the message).
@@ -166,6 +188,54 @@ impl Clients {
         self.all.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !Arc::ptr_eq(c, out));
         self.chats.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !Arc::ptr_eq(c, out));
         self.devices.lock().unwrap_or_else(|e| e.into_inner()).retain(|(c, ..)| !Arc::ptr_eq(c, out));
+        self.lenders.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| !Arc::ptr_eq(&l.out, out));
+    }
+
+    fn lend(&self, out: &Arc<Mutex<UnixStream>>, name: String, tools: Vec<serde_json::Value>) {
+        let mut list = self.lenders.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|l| !Arc::ptr_eq(&l.out, out));
+        if !tools.is_empty() {
+            list.push(Lender { out: out.clone(), name, tools });
+        }
+    }
+
+    /// The device whose tools a conversation without its own may use: the one that connected last.
+    fn lender(&self) -> Option<Lender> {
+        self.lenders.lock().unwrap_or_else(|e| e.into_inner()).last().cloned()
+    }
+
+    /// A device answered a borrowed call; false if nothing waits for it any more.
+    fn answer(&self, id: u64, text: String, ok: bool) -> bool {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        match waiting.iter().position(|(i, _)| *i == id) {
+            Some(at) => waiting.remove(at).1.send((text, ok)).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Use a lent tool and wait for what it gives (or the request is stopped, or the device is gone).
+    fn borrow(&self, lender: &Lender, tool: &str, args: &serde_json::Value, stop: &AtomicBool) -> Result<String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BORROWED);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push((id, tx));
+        let forget = || self.waiting.lock().unwrap_or_else(|e| e.into_inner()).retain(|(i, _)| *i != id);
+        if send(&lender.out, &DaemonMsg::Call { id, tool: tool.into(), args: args.clone() }).is_err() {
+            forget();
+            anyhow::bail!("the {} isn't connected any more", lender.name);
+        }
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((text, true)) => return Ok(text),
+                Ok((text, false)) => anyhow::bail!(text),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        forget();
+        let still = self.lenders.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| Arc::ptr_eq(&l.out, &lender.out));
+        anyhow::bail!(if still { format!("the {} didn't answer", lender.name) } else { format!("the {} disconnected", lender.name) })
     }
 
     fn add_device(&self, out: &Arc<Mutex<UnixStream>>, peer: &str, active: &Arc<AtomicBool>) {
@@ -535,6 +605,24 @@ fn session(stream: UnixStream, peer: Option<&str>, config: &Config, brain: &Mute
     result
 }
 
+/// What a paired device is called, from its key.
+fn device_name(peer: &str) -> String {
+    crate::link::Peers::load().peers.into_iter().find(|p| p.public == peer).map_or_else(|| "phone".into(), |p| p.name)
+}
+
+/// Why no phone's tools can be used, for the model to pass on.
+fn why_no_phone() -> String {
+    let phones: Vec<String> = crate::link::Peers::load().peers.into_iter().filter(|p| p.kind == "phone").map(|p| p.name).collect();
+    if phones.is_empty() {
+        "no phone is paired with this computer (pair one with `ojpd --pair` and the OpenJarvis app)".into()
+    } else {
+        format!(
+            "the phone ({}) isn't connected right now. Open OpenJarvis on it, or turn on \"Keep running in the background\" in its Settings, and ask again (an app older than 0.1.0-dev.8 can't be controlled from the computer)",
+            phones.join(", ")
+        )
+    }
+}
+
 /// The notification title: the assistant's name.
 fn title(config: &Config) -> String {
     if config.persona.name.trim().is_empty() { "OpenJarvis".into() } else { config.persona.name.clone() }
@@ -550,7 +638,7 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
     let (tx, rx) = mpsc::channel::<ClientMsg>();
     // Reads the client's lines; `stop` takes effect at once, even in the middle of a reply.
     {
-        let (stop, keep, active, out, peer) = (stop.clone(), keep.clone(), active.clone(), out.clone(), peer.map(str::to_string));
+        let (stop, keep, active, out, peer, clients) = (stop.clone(), keep.clone(), active.clone(), out.clone(), peer.map(str::to_string), clients.clone());
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stream);
             loop {
@@ -567,6 +655,10 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                 }
                 match serde_json::from_str::<ClientMsg>(&line) {
                     Ok(ClientMsg::Stop) => stop.store(true, Ordering::Relaxed),
+                    // What this device's tools gave a conversation on another device.
+                    Ok(ClientMsg::Result { id, text, ok }) if id >= BORROWED => {
+                        clients.answer(id, text, ok);
+                    }
                     // Handled here, so they never get in the way of a reply waiting for a yes or a phone tool.
                     Ok(ClientMsg::Presence { active: on }) => active.store(on, Ordering::Relaxed),
                     Ok(ClientMsg::Push { endpoint, p256dh, auth }) => {
@@ -605,6 +697,8 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
         send(&out, &DaemonMsg::Event { kind: "problem".into(), text })?;
     }
     let mut agent = Agent::new(config);
+    // This client's device offered tools of its own (a phone); without them, a connected phone's are borrowed.
+    let mut own_tools = false;
     // For making memories: this conversation's number, or None when the user doesn't want any from it.
     let mut chat = Some(next_chat());
     // The saved chat this connection is in, once the client asked ojpd to keep its chats (`open`).
@@ -643,7 +737,13 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                 }
                 keep.store(saved.on, Ordering::Relaxed);
                 let mut meta = Vec::new();
-                let mut client = SessionClient { out: &out, rx: &rx, stop: &stop, calls: 0, active, clients, title: title(config) };
+                let borrow = if own_tools { None } else { clients.lender() };
+                if !own_tools {
+                    agent.set_offered(borrow.as_ref().map(|l| l.tools.clone()).unwrap_or_default());
+                    agent.phone_away = if borrow.is_some() { None } else { Some(why_no_phone()) };
+                    agent.tools_lent = borrow.is_some();
+                }
+                let mut client = SessionClient { out: &out, rx: &rx, stop: &stop, calls: 0, active, clients, title: title(config), borrow };
                 let reply = run_turn(&mut agent, brain, &text, &stop, &keep, &mut client, &mut meta);
                 keep.store(false, Ordering::Relaxed);
                 // Told on the paired devices if nobody was looking here when it finished (and it wasn't stopped).
@@ -729,7 +829,13 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                 agent.note(messages.into_iter().map(|m| (m.from_user, m.text)));
                 send(&out, &DaemonMsg::Done { text: saved.id.clone().unwrap_or_default() })?;
             }
-            ClientMsg::Tools { tools } => agent.set_offered(tools),
+            ClientMsg::Tools { tools, lend } => {
+                own_tools = !tools.is_empty();
+                if lend && let Some(peer) = peer {
+                    clients.lend(&out, device_name(peer), tools.clone());
+                }
+                agent.set_offered(tools);
+            }
             // The answer to a call that isn't waited for any more.
             ClientMsg::Result { .. } => {}
             ClientMsg::Approve { .. } => send(&out, &DaemonMsg::Error { text: "nothing is waiting for a yes or no".into() })?,
@@ -908,6 +1014,8 @@ struct SessionClient<'a> {
     active: &'a AtomicBool,
     clients: &'a Clients,
     title: String,
+    /// The connected device whose tools this conversation uses, when its own device has none.
+    borrow: Option<Lender>,
 }
 
 impl SessionClient<'_> {
@@ -955,6 +1063,9 @@ impl crate::agent::Client for SessionClient<'_> {
     }
 
     fn call(&mut self, tool: &str, args: &serde_json::Value) -> Result<String> {
+        if let Some(lender) = &self.borrow {
+            return self.clients.borrow(lender, tool, args, self.stop);
+        }
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.calls = CALLS.fetch_add(1, Ordering::Relaxed);
         send(self.out, &DaemonMsg::Call { id: self.calls, tool: tool.into(), args: args.clone() })?;
@@ -1240,6 +1351,70 @@ mod tests {
             }
         });
         (url, rx)
+    }
+
+    #[test]
+    fn the_computer_uses_a_connected_phones_tools() {
+        let _g = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("ojpd-lend-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // SAFETY: every test that sets OJP_LINK_DIR holds TEST_ENV.
+        unsafe { std::env::set_var("OJP_LINK_DIR", &dir) };
+        let mut peers = crate::link::Peers::default();
+        let perms = crate::link::Perms { daemon: true, ..Default::default() };
+        peers.peers.push(crate::link::Peer { name: "pixel".into(), kind: "phone".into(), public: "aa".into(), addrs: vec![], perms });
+        peers.save().unwrap();
+        let (port, requests) = fake_model(vec![
+            sse_text("Your phone isn't connected."),
+            sse_tool("phone_brightness", r#"{"level": 100}"#),
+            sse_text("The phone's brightness is at maximum."),
+        ]);
+        let mut config = Config::default();
+        config.brain.url = Some(format!("http://127.0.0.1:{port}"));
+        config.brain.game_mode = false;
+        config.daemon.learn = false;
+        config.daemon.tasks = false;
+        let (brain, game, clients) = (Arc::new(Mutex::new(Brain::new(config.brain.clone()))), Arc::new(Mutex::new(None)), Clients::default());
+        let open = |peer: Option<&'static str>| {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (config, brain, game, clients) = (config.clone(), brain.clone(), game.clone(), clients.clone());
+            std::thread::spawn(move || {
+                let _ = session(theirs, peer, &config, &brain, &clients, &game);
+            });
+            (ours.try_clone().unwrap(), BufReader::new(ours))
+        };
+        let until_done = |reader: &mut BufReader<UnixStream>| loop {
+            match read_msg(reader).unwrap().expect("open") {
+                DaemonMsg::Done { text } => return text,
+                DaemonMsg::Error { text } => panic!("{text}"),
+                _ => {}
+            }
+        };
+        let (mut computer, mut computer_in) = open(None);
+        // No phone yet: the model is told why, so it can say so.
+        write_msg(&mut computer, &ClientMsg::Say { text: "set brightness on my phone to max".into() }).unwrap();
+        assert_eq!(until_done(&mut computer_in), "Your phone isn't connected.");
+        let asked = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
+        assert!(!asked.contains("phone_brightness"), "no phone tools without a phone");
+
+        let (mut phone, mut phone_in) = open(Some("aa"));
+        assert!(matches!(read_msg(&mut phone_in).unwrap(), Some(DaemonMsg::Hello { .. })));
+        write_msg(&mut phone, &ClientMsg::Tools { tools: crate::tools::phone_schemas(), lend: true }).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        write_msg(&mut computer, &ClientMsg::Say { text: "try again".into() }).unwrap();
+        // The phone, idle, is asked to use its tool, and answers.
+        let call = loop {
+            if let Some(DaemonMsg::Call { id, tool, args }) = read_msg(&mut phone_in).unwrap() {
+                break (id, tool, args);
+            }
+        };
+        assert!(call.0 >= BORROWED && call.1 == "phone_brightness" && call.2["level"] == 100, "{call:?}");
+        write_msg(&mut phone, &ClientMsg::Result { id: call.0, text: "Brightness set to 100%.".into(), ok: true }).unwrap();
+        assert_eq!(until_done(&mut computer_in), "The phone's brightness is at maximum.");
+        let asked = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
+        assert!(asked.contains("talking to you on the computer"), "{asked}");
+        let _ = requests.recv_timeout(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

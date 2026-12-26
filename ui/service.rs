@@ -111,6 +111,17 @@ fn run_here(tool: &str, args: &ojp_core::serde_json::Value, on: &mut dyn FnMut(D
     tools::run_call(&call).map(|o| o.text)
 }
 
+/// Use a tool of this phone for a conversation on the computer. What needs a yes (a call, a text) is
+/// only done when asked on the phone itself: nobody may be holding it to say yes.
+fn run_lent(tool: &str, args: &ojp_core::serde_json::Value) -> anyhow::Result<String> {
+    use ojp_core::tools;
+    let call = tools::phone_call(tool, args).with_context(|| format!("this phone doesn't have {tool}"))?;
+    if tools::needs_confirmation(&call).is_some() {
+        anyhow::bail!("this needs a yes on the phone itself: ask for it in the OpenJarvis app on the phone");
+    }
+    tools::run_call(&call).map(|o| o.text)
+}
+
 impl Service {
     /// Connect to ojpd: the one here, or with `remote` the first paired device that lets this one use its
     /// assistant. Events (a reminder is due, game mode) and the end of the
@@ -139,6 +150,17 @@ impl Service {
                 let sent = match msg {
                     DaemonMsg::Event { kind, text } => tx.send(Request::ServiceEvent { kind, text }).is_ok(),
                     DaemonMsg::ChatChanged { id, messages, deleted, .. } => tx.send(Request::ChatChanged { id, messages, deleted }).is_ok(),
+                    // A conversation on the computer uses this phone ("set my phone's brightness"): at any time.
+                    DaemonMsg::Call { id, tool, args } if id >= ojp_core::daemon::BORROWED => {
+                        std::thread::spawn(move || {
+                            let (text, ok) = match run_lent(&tool, &args) {
+                                Ok(text) => (text, true),
+                                Err(e) => (format!("{e:#}"), false),
+                            };
+                            send_now(&ClientMsg::Result { id, text, ok });
+                        });
+                        true
+                    }
                     msg => replies_tx.send(msg).is_ok(),
                 };
                 if !sent {
@@ -157,7 +179,7 @@ impl Service {
         // Only a paired computer sends notifications (this computer's own ojpd has nowhere to send them).
         PUSHABLE.store(if !device.is_empty() && features.iter().any(|f| f == "push") { id } else { 0 }, Ordering::Relaxed);
         if ojp_core::tools::phone_mode() {
-            conn.send(&ClientMsg::Tools { tools: ojp_core::tools::phone_schemas() })?;
+            conn.send(&ClientMsg::Tools { tools: ojp_core::tools::phone_schemas(), lend: true })?;
         }
         let notes = features.iter().any(|f| f == "notes");
         let mut service = Service { conn, replies, id, device, synced: false, opened: None, notes };
