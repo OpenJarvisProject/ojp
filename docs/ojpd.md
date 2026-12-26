@@ -328,12 +328,13 @@ Client to daemon:
 | `import` | `chat` | a chat made while ojpd couldn't be reached; answered with `done` and the id it is kept under |
 | `presence` | `active` | whether someone is looking at the app (phones send it when the app goes to the background and comes back); not answered. A client that never sends it counts as looking while connected |
 | `push` | `endpoint`, `p256dh`, `auth` | where this paired device wants notifications: a Web Push address, its P-256 public key and 16-byte secret (base64url); an empty endpoint: none any more. Not answered; a problem comes back as an `event` of kind `problem` |
+| `note` | `messages` (`from_user`, `text`, `meta`) | something the client did by itself (the phone's check of what it can do), added to the chat being written in as if said, so every device and the model see it; answered with `done`, whose text is the chat's id (empty when chats aren't kept) |
 
 Daemon to client:
 
 | type | fields | meaning |
 |---|---|---|
-| `hello` | `name`, `version`, `features` | first line on every connection; `features` lists what this ojpd understands beyond the first version: `chats`, `push` |
+| `hello` | `name`, `version`, `features` | first line on every connection; `features` lists what this ojpd understands beyond the first version: `chats`, `push`, `notes` |
 | `text` | `text` | reply text as it is written |
 | `notice` | `text` | a grey line: model loading, limits reached |
 | `tool` | `call` | a tool is running, e.g. `set_timer(minutes=5)` |

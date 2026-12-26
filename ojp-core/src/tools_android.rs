@@ -486,6 +486,16 @@ pub fn self_check(switches: bool, shizuku_only: bool) -> String {
     out.join("\n\n")
 }
 
+/// What the button beside [`shizuku_text`] says; empty when there is nothing to do.
+pub fn shizuku_button() -> &'static str {
+    match platform::shizuku() {
+        platform::Shizuku::Ready => "",
+        platform::Shizuku::NeedsPermission => "Allow with Shizuku",
+        platform::Shizuku::Unavailable if platform::shizuku_manager().is_none() => "",
+        _ => "Open Shizuku",
+    }
+}
+
 /// Words for the Shizuku state, shown in Settings.
 pub fn shizuku_text() -> String {
     let manager = platform::shizuku_manager();

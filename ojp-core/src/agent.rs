@@ -100,6 +100,18 @@ impl Agent {
         }
     }
 
+    /// Add what happened on the client to the conversation, as if said. It can hold the device's details,
+    /// so the conversation counts as private afterwards.
+    pub fn note(&mut self, messages: impl IntoIterator<Item = (bool, String)>) {
+        for (user, text) in messages {
+            if user {
+                self.say(&text);
+            }
+            self.history.push(json!({"role": if user { "user" } else { "assistant" }, "content": text}));
+            self.private = true;
+        }
+    }
+
     /// The client's device has tools of its own: `[{"type": "function", "function": {...}}]`, every name
     /// starting with `phone_` (others, and ones that aren't plain schemas, are left out).
     pub fn set_offered(&mut self, tools: Vec<Value>) {

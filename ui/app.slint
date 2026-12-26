@@ -130,6 +130,8 @@ export global Settings {
     // Android only: optional Shizuku support (see ojp-core::platform).
     in-out property <bool> shizuku-supported: false;
     in-out property <string> shizuku-text;
+    // What the Shizuku button says for the state it is in; empty when there is nothing to do.
+    in-out property <string> shizuku-button: "Allow with Shizuku";
     // How notifications from the paired computer reach this phone (its UnifiedPush app).
     in-out property <string> push-text;
     callback shizuku-action();
@@ -1349,8 +1351,8 @@ component SettingsPage inherits Rectangle {
                         opacity: 0.65;
                     }
                     Text { text: Settings.shizuku-text; wrap: word-wrap; }
-                    AppButton {
-                        text: "Allow with Shizuku";
+                    if Settings.shizuku-button != "": AppButton {
+                        text: Settings.shizuku-button;
                         clicked => { Settings.shizuku-action(); }
                     }
                     AppButton {

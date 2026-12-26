@@ -880,6 +880,31 @@ fn chat_rows(store: &ChatStore, service: &mut Option<Service>) -> Vec<(String, S
     }
 }
 
+/// Keep a request this device answered by itself, and the answer, in the chat. A chat ojpd keeps gets them
+/// there, or they would be gone the next time the chat is shown from ojpd's copy (and the model wouldn't
+/// know of them).
+fn keep_said(chat: &mut StoredChat, store: &ChatStore, service: &mut Option<Service>, asked: String, answer: String, meta: &str) {
+    let said = vec![StoredMessage { from_user: true, text: asked, meta: String::new() }, StoredMessage { from_user: false, text: answer, meta: meta.into() }];
+    chat.messages.extend(said.iter().cloned());
+    chat.refresh_title();
+    chat.touch();
+    let kept = match service.as_mut().filter(|s| s.synced) {
+        Some(s) => {
+            let noted = s.note(said);
+            if let Some(id) = s.take_opened().filter(|_| noted) {
+                chat.id = id;
+            }
+            noted
+        }
+        None => false,
+    };
+    // Not synced, the connection dropped (the full check switches Wi-Fi off), or this ojpd can't take notes:
+    // kept here, and a synced chat is handed over with the other chats made offline when the app connects again.
+    if !kept {
+        let _ = store.save(chat);
+    }
+}
+
 fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, list: Vec<(String, String)>, chat: &StoredChat) {
     let messages: Vec<StoredMessage> = chat.messages.clone();
     let id = if chat.messages.is_empty() { String::new() } else { chat.id.clone() };
@@ -1452,8 +1477,11 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
             Request::Devices => {
                 show_service(&ui, &setup, service.as_mut());
                 if ojp_core::platform::available() {
-                    let text = ojp_core::tools_android::shizuku_text();
-                    let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_shizuku_text(text.into()));
+                    let (text, button) = (ojp_core::tools_android::shizuku_text(), ojp_core::tools_android::shizuku_button());
+                    let _ = ui.upgrade_in_event_loop(move |ui| {
+                        ui.global::<Settings>().set_shizuku_text(text.into());
+                        ui.global::<Settings>().set_shizuku_button(button.into());
+                    });
                     let push = ojp_core::platform::call("push_status", "").unwrap_or_else(|e| format!("{e:#}"));
                     let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Settings>().set_push_text(push.into()));
                 }
@@ -1530,13 +1558,8 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
             Request::PhoneCheck(full) => {
                 set_state(&ui, true, Some("Checking what the phone lets me do…".into()));
                 let report = ojp_core::tools_android::self_check(full, false);
-                chat.messages.push(StoredMessage { from_user: true, text: if full { "Run the full phone check".into() } else { "Run the phone check".into() }, meta: String::new() });
-                chat.messages.push(StoredMessage { from_user: false, text: report, meta: "phone check".into() });
-                chat.refresh_title();
-                chat.touch();
-                if !service.as_ref().is_some_and(|s| s.synced) {
-                    let _ = store.save(&chat);
-                }
+                let asked = if full { "Run the full phone check" } else { "Run the phone check" };
+                keep_said(&mut chat, &store, &mut service, asked.into(), report, "phone check");
                 show_chat(&ui, &store, chat_rows(&store, &mut service), &chat);
                 set_state(&ui, false, Some(String::new()));
             }
@@ -1670,11 +1693,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                     m.text = shown.into();
                     m.meta = "phone check".into();
                 });
-                chat.messages.push(StoredMessage { from_user: true, text, meta: String::new() });
-                chat.messages.push(StoredMessage { from_user: false, text: report, meta: "phone check".into() });
-                chat.refresh_title();
-                chat.touch();
-                let _ = store.save(&chat);
+                keep_said(&mut chat, &store, &mut service, text, report, "phone check");
                 refresh_list(&ui, chat_rows(&store, &mut service), &chat);
                 set_state(&ui, false, None);
             }

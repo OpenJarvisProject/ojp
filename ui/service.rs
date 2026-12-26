@@ -64,6 +64,8 @@ pub struct Service {
     pub synced: bool,
     /// The id ojpd gave the chat being written in, when its first message was saved.
     opened: Option<String>,
+    /// It takes notes into the chat (what the phone check found); an older ojpd doesn't.
+    notes: bool,
 }
 
 fn send_now(msg: &ClientMsg) {
@@ -157,7 +159,8 @@ impl Service {
         if ojp_core::tools::phone_mode() {
             conn.send(&ClientMsg::Tools { tools: ojp_core::tools::phone_schemas() })?;
         }
-        let mut service = Service { conn, replies, id, device, synced: false, opened: None };
+        let notes = features.iter().any(|f| f == "notes");
+        let mut service = Service { conn, replies, id, device, synced: false, opened: None, notes };
         service.synced = service.chat_list().is_some();
         Ok(service)
     }
@@ -208,6 +211,23 @@ impl Service {
     /// Hand over a chat made while ojpd couldn't be reached; returns the id it is kept under.
     pub fn import(&mut self, chat: StoredChat) -> anyhow::Result<String> {
         self.call(ClientMsg::Import { chat })
+    }
+
+    /// Add what happened on this device to the chat being written in, for every device and the model.
+    /// False when this ojpd can't, or it failed: then the app shows it by itself.
+    pub fn note(&mut self, messages: Vec<StoredMessage>) -> bool {
+        if !self.notes {
+            return false;
+        }
+        match self.call(ClientMsg::Note { messages }) {
+            Ok(id) => {
+                if !id.is_empty() {
+                    self.opened = Some(id);
+                }
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// The id the chat being written in got from ojpd, once.

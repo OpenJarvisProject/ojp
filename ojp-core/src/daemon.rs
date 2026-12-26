@@ -60,6 +60,10 @@ pub enum ClientMsg {
     /// A chat this device made while it couldn't reach ojpd, to keep with the others; answered with
     /// `done`, whose text is the id it is kept under.
     Import { chat: crate::chats::StoredChat },
+    /// Something that happened on the client, to add to the chat being written in as if it had been said
+    /// (the phone's own check of what it can do, say), so every device and the model see it; answered
+    /// with `done`, whose text is the chat's id (empty when chats aren't kept).
+    Note { messages: Vec<crate::chats::StoredMessage> },
     /// Whether someone is looking at the app (sent by phones when it goes to the background and comes
     /// back; a client that never sends it counts as looking while connected). Not answered.
     Presence { active: bool },
@@ -76,7 +80,7 @@ pub enum ClientMsg {
 
 /// What this ojpd understands beyond the first version of the protocol, listed in `hello`: "chats"
 /// (`chat_list` and the rest), "push" (`presence` and `push`).
-pub const FEATURES: &[&str] = &["chats", "push"];
+pub const FEATURES: &[&str] = &["chats", "push", "notes"];
 
 /// One message of an earlier conversation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -716,6 +720,15 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                 }
                 Err(e) => send(&out, &DaemonMsg::Error { text: format!("couldn't keep that chat: {e:#}") })?,
             },
+            ClientMsg::Note { messages } => {
+                let messages: Vec<StoredMessage> = messages.into_iter().filter(|m| !m.text.trim().is_empty()).take(4).collect();
+                if saved.on {
+                    saved.before_turn(&store, &mut agent);
+                    saved.add(&store, &out, clients, messages.clone());
+                }
+                agent.note(messages.into_iter().map(|m| (m.from_user, m.text)));
+                send(&out, &DaemonMsg::Done { text: saved.id.clone().unwrap_or_default() })?;
+            }
             ClientMsg::Tools { tools } => agent.set_offered(tools),
             // The answer to a call that isn't waited for any more.
             ClientMsg::Result { .. } => {}
@@ -1230,6 +1243,39 @@ mod tests {
     }
 
     #[test]
+    fn what_a_phone_found_by_itself_becomes_part_of_the_conversation() {
+        let _g = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (port, requests) = fake_model(vec![sse_text("The flashlight worked.")]);
+        let mut config = Config::default();
+        config.brain.url = Some(format!("http://127.0.0.1:{port}"));
+        config.brain.game_mode = false;
+        config.daemon.learn = false;
+        config.daemon.tasks = false;
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let (brain, game) = (Mutex::new(Brain::new(config.brain.clone())), Mutex::new(None));
+            let _ = session(theirs, None, &config, &brain, &Clients::default(), &game);
+        });
+        let mut writer = ours.try_clone().unwrap();
+        let mut reader = BufReader::new(ours);
+        let mut until_done = || loop {
+            match read_msg(&mut reader).unwrap().expect("open") {
+                DaemonMsg::Done { text } => return text,
+                DaemonMsg::Error { text } => panic!("{text}"),
+                _ => {}
+            }
+        };
+        let said = |user: bool, text: &str| StoredMessage { from_user: user, text: text.into(), meta: String::new() };
+        write_msg(&mut writer, &ClientMsg::Note { messages: vec![said(true, "Run the phone check"), said(false, "Phone check: OK flashlight: turned on, then off")] }).unwrap();
+        // Chats aren't kept on this connection, so there is no chat id.
+        assert_eq!(until_done(), "");
+        write_msg(&mut writer, &ClientMsg::Say { text: "what worked in the check?".into() }).unwrap();
+        assert_eq!(until_done(), "The flashlight worked.");
+        let asked = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
+        assert!(asked.contains("OK flashlight: turned on, then off") && asked.contains("Run the phone check"), "{asked}");
+    }
+
+    #[test]
     fn a_phone_not_looking_is_told_by_notification_and_one_looking_is_not() {
         let _g = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("ojpd-push-test-{}", std::process::id()));
@@ -1289,7 +1335,9 @@ mod tests {
         write_msg(&mut writer, &ClientMsg::Presence { active: false }).unwrap();
         write_msg(&mut writer, &ClientMsg::Say { text: "write x".into() }).unwrap();
         let answer = until_done(&mut writer);
-        let kinds: Vec<serde_json::Value> = (0..2).map(|_| serde_json::from_slice(&crate::push::tests::rfc_phone_reads(&pushes.recv_timeout(Duration::from_secs(10)).unwrap().1)).unwrap()).collect();
+        let mut kinds: Vec<serde_json::Value> = (0..2).map(|_| serde_json::from_slice(&crate::push::tests::rfc_phone_reads(&pushes.recv_timeout(Duration::from_secs(10)).unwrap().1)).unwrap()).collect();
+        // Each is sent on a thread of its own, so they may arrive either way round.
+        kinds.sort_by_key(|k| k["kind"] != "ask");
         assert_eq!(kinds[0]["kind"], "ask");
         assert!(kinds[0]["text"].as_str().unwrap().contains("ojp-push-test-never-written.txt"));
         assert_eq!(kinds[1]["kind"], "reply");
