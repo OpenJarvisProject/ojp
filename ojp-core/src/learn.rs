@@ -319,7 +319,8 @@ const HELP: &str = "
 /undo                  take back what was saved last
 /review                what was remembered by itself lately, with your own words
 /tag add name words    a new tag and the words that mean it
-/private               don't remember anything from this conversation";
+/private               don't remember anything from this conversation
+/compact               summarize the conversation so far and go on from the summary (it also happens by itself when a conversation gets long)";
 
 /// Read the model's answer out of a ```json block, if it wrote one.
 pub fn bare_json(text: &str) -> Result<String> {

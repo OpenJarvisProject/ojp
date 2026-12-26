@@ -163,6 +163,7 @@ These commands work in `ojpc` and the app, and don't use the model:
 | `/undo`, `/forget #12` | take back the last ones, or remove one |
 | `/tag add games steam,minecraft` | a new tag and the words that mean it |
 | `/private` | remember nothing from this conversation |
+| `/compact` | summarize the conversation so far and go on from the summary; it also happens by itself when a conversation gets long (the summary is kept with a saved chat) |
 
 It is all in `~/.local/share/ojp/memory.jsonl`, one JSON object per line. Switch the learning off with
 `[daemon] learn = false`.

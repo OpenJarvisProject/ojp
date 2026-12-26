@@ -26,6 +26,16 @@ pub struct StoredChat {
     /// The user chose the title, so it isn't rebuilt from the first message.
     #[serde(default)]
     pub renamed: bool,
+    /// The model's summary of the first `summary_covers` messages, once the chat was compacted (`/compact`,
+    /// or by itself when it grew too long): the assistant goes on from the summary and the messages after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub summary_covers: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A line of the chat list.
@@ -46,7 +56,7 @@ impl StoredChat {
         let mut r = [0u8; 3];
         let _ = getrandom::fill(&mut r);
         let id = format!("{}{:02x}{:02x}{:02x}", now.as_millis(), r[0], r[1], r[2]);
-        StoredChat { id, title: String::new(), updated: now.as_secs(), messages: Vec::new(), renamed: false }
+        StoredChat { id, title: String::new(), updated: now.as_secs(), messages: Vec::new(), renamed: false, summary: None, summary_covers: 0 }
     }
 
     /// Title from the first user message, shortened at a word boundary.

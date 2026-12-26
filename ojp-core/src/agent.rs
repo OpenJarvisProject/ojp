@@ -78,6 +78,9 @@ pub struct Agent {
     pub phone_away: Option<String>,
     /// The phones whose tools are lent, the main one first (the daemon sets this).
     pub phones: Vec<String>,
+    /// What the conversation before `history` was about, in the model's own summary (`/compact`, or made
+    /// by itself when the conversation outgrows the room).
+    summary: Option<String>,
     /// Web addresses the tools gave in this conversation, newest last.
     links: Vec<String>,
     /// What the user said no to in this request.
@@ -86,12 +89,13 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(config: &Config) -> Agent {
-        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), deferred: None, game: None, private: false, said: String::new(), offered: Vec::new(), about_computer: false, about_phone: false, wants_brightness: false, tools_lent: false, phone_away: None, phones: Vec::new(), links: Vec::new(), declined: Vec::new() }
+        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), deferred: None, game: None, private: false, said: String::new(), offered: Vec::new(), about_computer: false, about_phone: false, wants_brightness: false, tools_lent: false, phone_away: None, phones: Vec::new(), summary: None, links: Vec::new(), declined: Vec::new() }
     }
 
     /// Forget the conversation (a new chat).
     pub fn clear(&mut self) {
         self.history.clear();
+        self.summary = None;
         self.private = false;
         self.said.clear();
         self.links.clear();
@@ -245,6 +249,78 @@ impl Agent {
         &self.history
     }
 
+    /// The summary of the conversation before `history`, if it was compacted.
+    pub fn summary(&self) -> Option<&str> {
+        self.summary.as_deref()
+    }
+
+    /// How many of the user's requests `history` still holds word for word.
+    pub fn turns_kept(&self) -> usize {
+        user_turns(&self.history)
+    }
+
+    /// Go on with a compacted conversation: its summary, and what was said after it.
+    pub fn set_summary(&mut self, summary: Option<String>) {
+        self.summary = summary.filter(|s| !s.trim().is_empty());
+    }
+
+    /// What the model is sent: the instructions, the summary of the earlier conversation, then the rest.
+    fn messages(&self, system: &str) -> Vec<Value> {
+        let mut messages = vec![json!({"role": "system", "content": system})];
+        if let Some(summary) = &self.summary {
+            messages.push(json!({"role": "user", "content": format!("[What we talked about earlier in this conversation, summarized:]\n{summary}")}));
+            messages.push(json!({"role": "assistant", "content": "Understood: I'll go on from there."}));
+        }
+        messages.extend(self.history.iter().cloned());
+        messages
+    }
+
+    /// Replace the conversation, except its last `keep` requests (with what followed them), by a summary the
+    /// model writes. `keep` 0: all of it (`/compact`). Returns the summary; None when there was nothing to do.
+    pub fn compact(&mut self, brain: &mut Brain, keep: usize, stop: &AtomicBool) -> Result<Option<String>> {
+        let users: Vec<usize> = self.history.iter().enumerate().filter(|(_, m)| m["role"] == "user").map(|(i, _)| i).collect();
+        if users.len() <= keep {
+            return Ok(None);
+        }
+        let cut = if keep == 0 { self.history.len() } else { users[users.len() - keep] };
+        let mut transcript = String::new();
+        if let Some(summary) = &self.summary {
+            transcript.push_str(&format!("(Summary of what came before:)\n{summary}\n\n"));
+        }
+        for m in &self.history[..cut] {
+            let content = m["content"].as_str().unwrap_or_default();
+            match m["role"].as_str() {
+                // The user's words without what was added to them for the model (time, hints, memories).
+                Some("user") => transcript.push_str(&format!("User: {}\n", tools::clip(said_part(content), 1500))),
+                Some("assistant") => {
+                    if !content.trim().is_empty() {
+                        transcript.push_str(&format!("Assistant: {}\n", tools::clip(content, 1500)));
+                    }
+                    for call in m["tool_calls"].as_array().into_iter().flatten() {
+                        transcript.push_str(&format!("Assistant used {}({})\n", call["function"]["name"].as_str().unwrap_or("?"), tools::clip(call["function"]["arguments"].as_str().unwrap_or_default(), 200)));
+                    }
+                }
+                Some("tool") => transcript.push_str(&format!("Result: {}\n", tools::clip(content, 500))),
+                _ => {}
+            }
+        }
+        let ask = format!(
+            "Summarize this conversation between the user and you, their assistant, so it can go on from your summary alone. \
+             Keep: what the user asked for and wants, facts and numbers found, everything you changed and what it was before \
+             (\"phone brightness was 40% before, set to 0%\"), decisions, preferences the user stated, and what is unfinished. \
+             Short bullet points, at most 200 words, nothing else.\n\n<conversation>\n{transcript}</conversation>"
+        );
+        let messages = [json!({"role": "system", "content": "You write short, exact summaries of conversations."}), json!({"role": "user", "content": ask})];
+        let reply = brain.chat(&messages, &[], stop, &mut |_| {})?;
+        let summary = strip_thinking(&reply.content).trim().to_string();
+        if summary.is_empty() {
+            anyhow::bail!("the model wrote no summary");
+        }
+        self.history.drain(..cut);
+        self.summary = Some(summary.clone());
+        Ok(Some(summary))
+    }
+
     /// The system prompt. It never changes between requests: the model server caches the start of the
     /// prompt (this, then the tool list), so anything that changes (the time, memories) goes into the
     /// user's message instead, or every request would re-read the whole tool list.
@@ -361,6 +437,16 @@ impl Agent {
         // In characters. The instructions are plain English and JSON (3.8 characters a token, measured); what
         // people write and web pages hold can be denser.
         let room = context.saturating_sub(RESERVED_TOKENS + fixed * 10 / 36).max(1000) * 3;
+        // Getting long: the older part becomes a summary, as with /compact, instead of being cut off
+        // message by message. The last exchanges and this request stay as they are.
+        if history_chars(&self.history) + self.summary.as_ref().map_or(0, String::len) > room * 7 / 10 && user_turns(&self.history) > AUTO_KEEP + 1 {
+            events(AgentEvent::Notice("summarized the earlier conversation to make room".into()));
+            let before = self.history.len();
+            if let Err(e) = self.compact(brain, AUTO_KEEP + 1, stop) {
+                events(AgentEvent::Notice(format!("couldn't summarize the conversation: {e:#}")));
+            }
+            start -= before - self.history.len();
+        }
         // Calls already made in this turn, to catch a model that repeats itself instead of answering.
         let mut made: Vec<(String, Value)> = Vec::new();
         let mut repeats = 0;
@@ -386,8 +472,7 @@ impl Agent {
                 break;
             }
             start = fit_history(&mut self.history, start, room);
-            let mut messages = vec![json!({"role": "system", "content": system})];
-            messages.extend(self.history.iter().cloned());
+            let messages = self.messages(&system);
             let mut reply = brain.chat(&messages, &schemas, stop, &mut |t| events(AgentEvent::Text(t.to_string())))?;
             reply.content = strip_thinking(&reply.content);
             // Or as JSON, the way they were taught to: then it is the call.
@@ -527,8 +612,7 @@ impl Agent {
         }
         fit_history(&mut self.history, start, room);
         self.history.push(json!({"role": "user", "content": "[Stop using tools now. Tell me briefly what you did and found so far, and what is still left to do.]"}));
-        let mut messages = vec![json!({"role": "system", "content": system})];
-        messages.extend(self.history.iter().cloned());
+        let messages = self.messages(&system);
         let reply = brain.chat(&messages, &[], stop, &mut |t| events(AgentEvent::Text(t.to_string())))?;
         let text = strip_thinking(&reply.content).trim().to_string();
         self.history.push(reply.to_message());
@@ -958,6 +1042,23 @@ fn names_a_call<'a>(text: &str, schemas: &'a [Value]) -> Option<&'a str> {
 /// shorten what tools returned earlier in the current turn (from `current` on). The kept part always
 /// starts at a user message, so a tool result is never left without the call that asked for it. Returns
 /// where the current turn starts now.
+/// The user's own words in a message sent to the model: without "[Now: ...]" before them and the hints after.
+fn said_part(content: &str) -> &str {
+    let rest = if content.starts_with("[Now:") { content.split_once("]\n\n").map_or(content, |(_, r)| r) } else { content };
+    rest.split("\n\n[").next().unwrap_or(rest).trim()
+}
+
+/// Requests kept word for word when the conversation compacts itself (with the current one on top).
+const AUTO_KEEP: usize = 2;
+
+fn history_chars(history: &[Value]) -> usize {
+    history.iter().map(|m| m.to_string().len()).sum()
+}
+
+fn user_turns(history: &[Value]) -> usize {
+    history.iter().filter(|m| m["role"] == "user").count()
+}
+
 fn fit_history(history: &mut Vec<Value>, current: usize, max_chars: usize) -> usize {
     let size = |h: &[Value]| h.iter().map(|m| m.to_string().len()).sum::<usize>();
     if size(history) <= max_chars {

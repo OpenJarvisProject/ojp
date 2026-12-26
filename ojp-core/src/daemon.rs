@@ -738,6 +738,27 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
     let store = crate::chats::ChatStore::new(&crate::tools::data_dir());
     while let Ok(msg) = rx.recv() {
         match msg {
+            ClientMsg::Say { text } if text.trim() == "/compact" => {
+                stop.store(false, Ordering::Relaxed);
+                if saved.on {
+                    saved.before_turn(&store, &mut agent);
+                }
+                let mut guard = brain.lock().unwrap_or_else(|e| e.into_inner());
+                let answer = guard
+                    .ensure(&mut |n| {
+                        let _ = send(&out, &DaemonMsg::Notice { text: n });
+                    })
+                    .and_then(|()| agent.compact(&mut guard, 0, &stop));
+                drop(guard);
+                match answer {
+                    Ok(Some(summary)) => {
+                        saved.keep_summary(&store, &agent);
+                        send(&out, &DaemonMsg::Done { text: format!("I summarized our conversation and go on from this:\n\n{summary}") })?;
+                    }
+                    Ok(None) => send(&out, &DaemonMsg::Done { text: "There's nothing to summarize yet.".into() })?,
+                    Err(e) => send(&out, &DaemonMsg::Error { text: format!("couldn't summarize: {e:#}") })?,
+                }
+            }
             ClientMsg::Say { text } if text.trim() == "/private" => {
                 if let Some(chat) = chat.take() {
                     crate::learn::drop_chat(chat);
@@ -796,6 +817,7 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                     let meta = meta.into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · ");
                     let text = reply.as_ref().map_or(String::new(), |t| t.clone());
                     saved.add(&store, &out, clients, vec![StoredMessage { from_user: false, text, meta }]);
+                    saved.keep_summary(&store, &agent);
                 }
                 match reply {
                     Ok(text) => send(&out, &DaemonMsg::Done { text })?,
@@ -820,7 +842,7 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                 };
                 chat.into_iter().for_each(crate::learn::ended);
                 chat = Some(next_chat());
-                agent.set_history(loaded.messages.iter().map(|m| (m.from_user, m.text.clone())));
+                restore(&mut agent, &loaded);
                 saved = Saved { on: true, id: (!loaded.id.is_empty()).then(|| loaded.id.clone()), seen: loaded.messages.len() };
                 send(&out, &DaemonMsg::Chat { chat: fit(loaded) })?;
             }
@@ -993,12 +1015,36 @@ struct Saved {
     seen: usize,
 }
 
+/// Go on with a saved chat: from its summary, if it was compacted, and the messages after it.
+fn restore(agent: &mut Agent, chat: &crate::chats::StoredChat) {
+    let from = if chat.summary.is_some() { chat.summary_covers.min(chat.messages.len()) } else { 0 };
+    agent.set_history(chat.messages[from..].iter().map(|m| (m.from_user, m.text.clone())));
+    if from > 0 {
+        agent.set_summary(chat.summary.clone());
+    }
+}
+
 impl Saved {
+    /// The conversation was compacted: keep its summary with the chat, and which messages it covers (all
+    /// but those of the requests the agent still has word for word).
+    fn keep_summary(&mut self, store: &crate::chats::ChatStore, agent: &Agent) {
+        let Some(mut chat) = self.id.as_deref().and_then(|id| store.load(id).ok()) else { return };
+        let Some(summary) = agent.summary() else { return };
+        if chat.summary.as_deref() == Some(summary) {
+            return;
+        }
+        let users: Vec<usize> = chat.messages.iter().enumerate().filter(|(_, m)| m.from_user).map(|(i, _)| i).collect();
+        let kept = agent.turns_kept();
+        chat.summary_covers = if kept == 0 { chat.messages.len() } else { users.get(users.len().saturating_sub(kept)).copied().unwrap_or(0) };
+        chat.summary = Some(summary.to_string());
+        let _ = store.save(&chat);
+    }
+
     /// Take in what other devices added to the chat since this connection last looked.
     fn before_turn(&mut self, store: &crate::chats::ChatStore, agent: &mut Agent) {
         let Some(chat) = self.id.as_deref().and_then(|id| store.load(id).ok()) else { return };
         if chat.messages.len() != self.seen {
-            agent.set_history(chat.messages.iter().map(|m| (m.from_user, m.text.clone())));
+            restore(agent, &chat);
             self.seen = chat.messages.len();
         }
     }
@@ -1462,6 +1508,84 @@ mod tests {
         assert!(asked.contains("talking to you on the computer"), "{asked}");
         let _ = requests.recv_timeout(Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_compacted_chat_goes_on_from_its_summary() {
+        let (_guard, home) = crate::tools_ext::tests::fake_home();
+        let data = std::env::var_os("XDG_DATA_HOME");
+        unsafe { std::env::set_var("XDG_DATA_HOME", home.join(".local/share")) };
+        let long = "word ".repeat(700);
+        let (port, requests) = fake_model(vec![
+            sse_text("Hello!"),
+            sse_text("- The user greeted me.\n- Phone brightness was 40%, set to 0%."),
+            sse_text("It was 40%."),
+            // Long requests: the conversation summarizes itself before the third.
+            sse_text("ok 1"),
+            sse_text("ok 2"),
+            sse_text("- Earlier: brightness 40%. Then long messages."),
+            sse_text("ok 3"),
+        ]);
+        let mut config = Config::default();
+        config.brain.url = Some(format!("http://127.0.0.1:{port}"));
+        config.brain.game_mode = false;
+        config.daemon.learn = false;
+        config.daemon.tasks = false;
+        let (brain, game, clients) = (Arc::new(Mutex::new(Brain::new(config.brain.clone()))), Arc::new(Mutex::new(None)), Clients::default());
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let _ = session(theirs, None, &config, &brain, &clients, &game);
+        });
+        let (mut w, mut r) = (ours.try_clone().unwrap(), BufReader::new(ours));
+        assert!(matches!(read_msg(&mut r).unwrap(), Some(DaemonMsg::Hello { .. })));
+        let id = std::cell::RefCell::new(String::new());
+        let until_done = |r: &mut BufReader<UnixStream>| loop {
+            match read_msg(r).unwrap().expect("open") {
+                DaemonMsg::Done { text } => return text,
+                DaemonMsg::Opened { id: new } => *id.borrow_mut() = new,
+                DaemonMsg::Error { text } => panic!("{text}"),
+                _ => {}
+            }
+        };
+        write_msg(&mut w, &ClientMsg::Open { id: None }).unwrap();
+        assert!(matches!(read_msg(&mut r).unwrap(), Some(DaemonMsg::Chat { .. })));
+        write_msg(&mut w, &ClientMsg::Say { text: "hi".into() }).unwrap();
+        assert_eq!(until_done(&mut r), "Hello!");
+        let _ = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        write_msg(&mut w, &ClientMsg::Say { text: "/compact".into() }).unwrap();
+        let done = until_done(&mut r);
+        assert!(done.contains("Phone brightness was 40%"), "{done}");
+        let asked = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
+        assert!(asked.contains("User: hi") && asked.contains("Assistant: Hello!") && !asked.contains("[Now:"), "{asked}");
+        write_msg(&mut w, &ClientMsg::Say { text: "what was it before?".into() }).unwrap();
+        assert_eq!(until_done(&mut r), "It was 40%.");
+        let sent = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let sent_text = sent.to_string();
+        assert!(sent_text.contains("summarized:]") && sent_text.contains("Phone brightness was 40%"), "{sent_text}");
+        assert!(!sent_text.contains("Hello!"), "what the summary covers isn't sent again");
+        // Kept with the chat: opened again (on another device), it goes on from the summary too.
+        let store = crate::chats::ChatStore::new(&crate::tools::data_dir());
+        let id = id.borrow().clone();
+        let chat = store.load(&id).unwrap();
+        assert_eq!((chat.summary_covers, chat.messages.len()), (2, 4));
+        for n in 1..=2 {
+            write_msg(&mut w, &ClientMsg::Say { text: format!("{n} {long}") }).unwrap();
+            assert_eq!(until_done(&mut r), format!("ok {n}"));
+            let _ = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        write_msg(&mut w, &ClientMsg::Say { text: format!("3 {long}") }).unwrap();
+        assert_eq!(until_done(&mut r), "ok 3");
+        let summarize = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
+        assert!(summarize.contains("Summary of what came before") && summarize.contains("User: what was it before?"), "the old summary is summarized again with what followed");
+        let sent = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
+        assert!(sent.contains("Then long messages") && !sent.contains("what was it before?") && sent.contains("1 word") && sent.contains("3 word"), "the last requests stay");
+        let chat = store.load(&id).unwrap();
+        assert_eq!(chat.summary.as_deref(), Some("- Earlier: brightness 40%. Then long messages."));
+        assert_eq!(chat.summary_covers, 4, "everything before the request \"1 ...\"");
+        match data {
+            Some(d) => unsafe { std::env::set_var("XDG_DATA_HOME", d) },
+            None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+        }
     }
 
     #[test]
