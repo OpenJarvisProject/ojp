@@ -58,25 +58,37 @@ fn has_shizuku() -> bool {
     platform::shizuku() == platform::Shizuku::Ready
 }
 
-pub fn brightness(level: u64) -> Result<String> {
-    let level = level.min(100);
-    if has_shizuku() {
-        // Adaptive brightness would undo it at once: 0 = manual. Then the display itself (the setting alone
-        // doesn't change the screen on some phones), or the setting (0-255) where the command is missing.
-        let was_auto = shell("settings get system screen_brightness_mode").is_ok_and(|m| m.trim() == "1");
-        shell(&format!(
-            "settings put system screen_brightness_mode 0; cmd display set-brightness {:.2} 2>/dev/null || settings put system screen_brightness {}",
-            level as f64 / 100.0,
-            (level * 255).div_ceil(100)
-        ))?;
-        let now = shell("settings get system screen_brightness").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let read = now.map_or(String::new(), |v| format!(" (the phone reads {}%)", (v * 100 + 127) / 255));
-        let auto = if was_auto { " Adaptive brightness was on, so I turned it off." } else { "" };
-        return Ok(format!("Brightness set to {level}%{read}.{auto}"));
-    } else {
+/// "auto" (adaptive brightness) or a level, 0-100. Says what it was before, so it can be set back.
+pub fn brightness(setting: &str) -> Result<String> {
+    let auto = matches!(setting, "auto" | "automatic" | "adaptive");
+    let level: Option<u64> = if auto { None } else { Some(setting.parse::<f64>().map_err(|_| anyhow::anyhow!("brightness is 0-100 or auto, not {setting:?}"))?.clamp(0.0, 100.0).round() as u64) };
+    if !has_shizuku() {
+        let Some(level) = level else { bail!("turning adaptive brightness on needs Shizuku") };
         call("brightness", &level.to_string())?;
+        return Ok(format!("Brightness set to {level}%."));
     }
-    Ok(format!("Brightness set to {level}%."))
+    let percent = |v: u64| (v * 100 + 127) / 255;
+    let was_auto = shell("settings get system screen_brightness_mode").is_ok_and(|m| m.trim() == "1");
+    let was = shell("settings get system screen_brightness").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let before = match (was_auto, was) {
+        (true, _) => " (before: adaptive brightness)".to_string(),
+        (false, Some(v)) => format!(" (before: {}%)", percent(v)),
+        _ => String::new(),
+    };
+    let Some(level) = level else {
+        shell("settings put system screen_brightness_mode 1")?;
+        return Ok(format!("Adaptive brightness turned on{before}."));
+    };
+    // Adaptive brightness would undo it at once: 0 = manual. Then the display itself (the setting alone
+    // doesn't change the screen on some phones), or the setting (0-255) where the command is missing.
+    shell(&format!(
+        "settings put system screen_brightness_mode 0; cmd display set-brightness {:.2} 2>/dev/null || settings put system screen_brightness {}",
+        level as f64 / 100.0,
+        (level * 255).div_ceil(100)
+    ))?;
+    let now = shell("settings get system screen_brightness").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let read = now.filter(|&v| percent(v) != level).map_or(String::new(), |v| format!(", the phone reads {}%", percent(v)));
+    Ok(format!("Brightness set to {level}%{read}{before}."))
 }
 
 /// Android lets only system apps flip these switches; with Shizuku we do, otherwise open the page with the switch.
@@ -651,15 +663,16 @@ mod tests {
         let _g = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
         fake();
         assert_eq!(wifi(false).unwrap(), "Wi-Fi turned off.");
-        brightness(50).unwrap();
+        brightness("50").unwrap();
         airplane(true).unwrap();
         let shells: Vec<String> = calls().into_iter().filter(|c| c.0 == "shell").map(|c| c.1).collect();
         assert_eq!(shells[0], "svc wifi disable");
-        // Brightness: was adaptive on, set the display (or the setting), read back what the phone has.
+        // Brightness: what it was (adaptive? level?), set the display (or the setting), read back what the phone has.
         assert_eq!(shells[1], "settings get system screen_brightness_mode");
-        assert!(shells[2].contains("cmd display set-brightness 0.50") && shells[2].ends_with("screen_brightness 128"), "{}", shells[2]);
-        assert_eq!(shells[3], "settings get system screen_brightness");
-        assert_eq!(shells[4], "cmd connectivity airplane-mode enable");
+        assert_eq!(shells[2], "settings get system screen_brightness");
+        assert!(shells[3].contains("cmd display set-brightness 0.50") && shells[3].ends_with("screen_brightness 128"), "{}", shells[3]);
+        assert_eq!(shells[4], "settings get system screen_brightness");
+        assert_eq!(shells[5], "cmd connectivity airplane-mode enable");
         *REPLY.lock().unwrap() = Some("exit=1\nSecurity exception".into());
         let err = adb_shell("settings put global x 1").unwrap_err();
         assert!(format!("{err}").contains("exit 1") && format!("{err}").contains("Security exception"));
@@ -688,7 +701,7 @@ mod tests {
         assert_eq!(topics, ["wifi", "ip", "battery", "model", "setting\tglobal\tbluetooth_on", "packages", "storage"]);
         // Switches open their page instead; brightness uses the system-settings permission.
         assert!(wifi(true).unwrap().contains("opened its settings"));
-        brightness(40).unwrap();
+        brightness("40").unwrap();
         assert!(airplane(false).unwrap().contains("tap the switch"));
         let c = calls();
         assert!(c.contains(&("settings_page".into(), "wifi".into())) && c.contains(&("brightness".into(), "40".into())));

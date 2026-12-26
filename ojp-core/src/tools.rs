@@ -155,7 +155,7 @@ const ANDROID_ONLY: &[Tool] = &[
     Tool { name: "wifi", doc: "turn the phone's Wi-Fi on or off", args: &[Arg { name: "state", kind: ArgKind::Choice(&["on", "off"]) }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::tools_android::wifi(text(a, "state")? == "on") },
     Tool { name: "bluetooth", doc: "turn the phone's Bluetooth on or off", args: &[Arg { name: "state", kind: ArgKind::Choice(&["on", "off"]) }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::tools_android::bluetooth(text(a, "state")? == "on") },
     Tool { name: "airplane", doc: "turn airplane mode on or off", args: &[Arg { name: "state", kind: ArgKind::Choice(&["on", "off"]) }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::tools_android::airplane(text(a, "state")? == "on") },
-    Tool { name: "brightness", doc: "set the screen brightness, 0-100", args: &[Arg { name: "level", kind: ArgKind::Int { max: 100 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::tools_android::brightness(int(a, "level")?) },
+    Tool { name: "brightness", doc: "set the screen brightness: 0-100, or \"auto\" for adaptive (automatic) brightness. The result says what it was before, to set it back later", args: &[Arg { name: "level", kind: ArgKind::Text { max: 8 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::tools_android::brightness(&level_arg(a)?) },
     Tool { name: "phone_read", doc: "look something up on the phone by running a read-only shell command (it changes nothing, so it runs without asking). You may look up more than once. Useful commands: `cmd wifi status` (the Wi-Fi: network name, 2.4 or 5 GHz band, signal, speed), `ip -o addr` (every network interface with its address: wlan0 is Wi-Fi, rmnet is mobile data, tun or wg are VPN and WireGuard), `ip route`, `dumpsys connectivity | grep -i vpn` (VPNs), `wg show`, `dumpsys battery`, `getprop ro.build.version.release` (Android version), `settings get system screen_brightness`, `pm list packages -3` (installed apps), `df -h /sdcard` (storage), `uptime`", args: &[Arg { name: "command", kind: ArgKind::Text { max: 250 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| crate::tools_android::phone_read(text(a, "command")?) },
     Tool { name: "flashlight", doc: "flashlight (torch) on or off", args: &[Arg { name: "state", kind: ArgKind::Choice(&["on", "off"]) }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::tools_android::flashlight(text(a, "state")? == "on") },
     Tool { name: "alarm", doc: "set an alarm for a time of day (24-hour)", args: &[Arg { name: "hour", kind: ArgKind::Int { max: 23 } }, Arg { name: "minute", kind: ArgKind::Int { max: 59 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::tools_android::alarm(int(a, "hour")?, int(a, "minute")?) },
@@ -399,7 +399,8 @@ const ANDROID_EXAMPLES: &[(&str, &str)] = &[
     ("Switch off the Wi-Fi.", r#"[{"tool": "wifi", "args": {"state": "off"}}]"#),
     ("Turn Bluetooth back on.", r#"[{"tool": "bluetooth", "args": {"state": "on"}}]"#),
     ("Put the phone in airplane mode.", r#"[{"tool": "airplane", "args": {"state": "on"}}]"#),
-    ("Make the screen dimmer, around 20%.", r#"[{"tool": "brightness", "args": {"level": 20}}]"#),
+    ("Make the screen dimmer, around 20%.", r#"[{"tool": "brightness", "args": {"level": "20"}}]"#),
+    ("Put the brightness back on automatic.", r#"[{"tool": "brightness", "args": {"level": "auto"}}]"#),
     ("Grab a screenshot.", r#"[{"tool": "screenshot", "args": {}}]"#),
     ("What Wi-Fi network am I connected to?", r#"[{"tool": "phone_read", "args": {"command": "cmd wifi status"}}]"#),
     ("What is my IP address?", r#"[{"tool": "phone_read", "args": {"command": "ip -o addr"}}]"#),
@@ -1031,6 +1032,15 @@ fn desk_scroll(_: &str, _: bool) -> Result<String> {
 
 fn int(args: &Value, key: &str) -> Result<u64> {
     args[key].as_u64().with_context(|| format!("missing integer {key}"))
+}
+
+/// A brightness: "auto", or a number (models send it as text or as a number).
+fn level_arg(args: &Value) -> Result<String> {
+    match &args["level"] {
+        Value::Number(n) => Ok(n.to_string()),
+        Value::String(s) => Ok(s.trim().trim_end_matches('%').to_lowercase()),
+        _ => bail!("missing level (0-100 or auto)"),
+    }
 }
 
 fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
