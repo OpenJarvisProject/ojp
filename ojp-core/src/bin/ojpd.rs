@@ -30,8 +30,10 @@ fn main() {
             if allowed.is_empty() {
                 println!("no devices may use this daemon yet; add one with ojpd --pair");
             }
-            for p in allowed {
-                println!("{} ({}), key {}", p.name, p.kind, p.fingerprint());
+            let main_phone = allowed.iter().position(|p| p.kind == "phone");
+            for (i, p) in allowed.iter().enumerate() {
+                let main = if Some(i) == main_phone { ", the main phone" } else { "" };
+                println!("{} ({}{main}), key {}", p.name, p.kind, p.fingerprint());
             }
             Ok(())
         }
@@ -44,8 +46,32 @@ fn main() {
             println!("{name} can no longer use this daemon");
             Ok(())
         })(),
+        Some("--rename") => (|| {
+            let (Some(old), Some(new)) = (args.get(1), args.get(2)) else { anyhow::bail!("usage: ojpd --rename NAME NEW-NAME (see ojpd --devices)") };
+            let new = new.trim();
+            let mut peers = ojp_core::link::Peers::load();
+            if new.is_empty() || peers.peers.iter().any(|p| p.name.eq_ignore_ascii_case(new) && !p.name.eq_ignore_ascii_case(old)) {
+                anyhow::bail!("{new:?} is empty or already the name of another device");
+            }
+            let p = peers.peers.iter_mut().find(|p| p.name.eq_ignore_ascii_case(old)).ok_or_else(|| anyhow::anyhow!("no device called {old} (see ojpd --devices)"))?;
+            p.name = new.to_string();
+            peers.save()?;
+            println!("{old} is now called {new}; it is used by that name once it connects again");
+            Ok(())
+        })(),
+        Some("--main") => (|| {
+            // The main phone is the one paired first: move this one to the front.
+            let name = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: ojpd --main NAME (see ojpd --devices)"))?;
+            let mut peers = ojp_core::link::Peers::load();
+            let at = peers.peers.iter().position(|p| p.name.eq_ignore_ascii_case(name)).ok_or_else(|| anyhow::anyhow!("no device called {name}"))?;
+            let p = peers.peers.remove(at);
+            peers.peers.insert(0, p);
+            peers.save()?;
+            println!("{name} is now the main phone: asked about \"my phone\", the assistant uses it");
+            Ok(())
+        })(),
         Some(_) => {
-            println!("ojpd                 run the assistant daemon\nojpd --check         check the configuration\nojpd --pair          let another device use it\nojpd --devices       devices that may use it\nojpd --unpair NAME   take that away");
+            println!("ojpd                 run the assistant daemon\nojpd --check         check the configuration\nojpd --pair          let another device use it\nojpd --devices       devices that may use it\nojpd --unpair NAME   take that away\nojpd --rename NAME NEW   call a device something else (\"work phone\")\nojpd --main NAME     the phone meant by \"my phone\" when several are connected");
             Ok(())
         }
     };

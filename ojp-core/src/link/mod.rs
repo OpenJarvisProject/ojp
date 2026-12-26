@@ -103,7 +103,8 @@ impl Identity {
 
 fn default_name() -> String {
     if cfg!(target_os = "android") {
-        return "phone".into();
+        // "Google Pixel 8": two phones paired with one computer can be told apart by name.
+        return crate::platform::call("info", "model").ok().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).unwrap_or_else(|| "phone".into());
     }
     let host = std::fs::read_to_string("/etc/hostname").ok().or_else(|| std::env::var("HOSTNAME").ok()).unwrap_or_default();
     let host = host.trim();

@@ -76,6 +76,8 @@ pub struct Agent {
     pub tools_lent: bool,
     /// Why the phone can't be reached, when no phone tools are offered (the daemon sets this).
     pub phone_away: Option<String>,
+    /// The phones whose tools are lent, the main one first (the daemon sets this).
+    pub phones: Vec<String>,
     /// Web addresses the tools gave in this conversation, newest last.
     links: Vec<String>,
     /// What the user said no to in this request.
@@ -84,7 +86,7 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(config: &Config) -> Agent {
-        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), deferred: None, game: None, private: false, said: String::new(), offered: Vec::new(), about_computer: false, about_phone: false, wants_brightness: false, tools_lent: false, phone_away: None, links: Vec::new(), declined: Vec::new() }
+        Agent { name: config.persona.name.clone(), history: Vec::new(), max_steps: config.brain.max_steps.max(1), deferred: None, game: None, private: false, said: String::new(), offered: Vec::new(), about_computer: false, about_phone: false, wants_brightness: false, tools_lent: false, phone_away: None, phones: Vec::new(), links: Vec::new(), declined: Vec::new() }
     }
 
     /// Forget the conversation (a new chat).
@@ -188,6 +190,16 @@ impl Agent {
             .then(|| "Error: not done: that would cut the phone off from this computer, so it couldn't be reached again. Tell the user to do it on the phone itself.".into())
     }
 
+/// The phone the latest request names, of several: by its name, or "my other/second phone" when there are two.
+    fn phone_named(&self) -> Option<String> {
+        let request = self.said.trim_end().lines().next_back().unwrap_or_default().to_lowercase();
+        if let Some(p) = self.phones.iter().filter(|p| request.contains(&p.to_lowercase())).max_by_key(|p| p.len()) {
+            return Some(p.clone());
+        }
+        let other = ["other phone", "second phone", "2nd phone", "work phone", "old phone"].iter().any(|w| request.contains(w));
+        (other && self.phones.len() == 2).then(|| self.phones[1].clone())
+    }
+
     fn offers(&self, tool: &str) -> bool {
         self.offered.iter().any(|t| t["function"]["name"] == tool)
     }
@@ -249,6 +261,12 @@ impl Agent {
         };
         let both = if self.offered.is_empty() {
             ""
+        } else if self.tools_lent && self.phones.len() > 1 {
+            &format!(
+                "- You control this computer and the user's phones: {} (the main one) and {}. The phone_ tools are for the phones (brightness, Wi-Fi, Bluetooth, volume, alarms, apps); use them only when the user speaks of a phone, and set `phone` when they mean one other than the main one. The other tools are for this computer.\n",
+                self.phones[0],
+                self.phones[1..].join(", ")
+            )
         } else if self.tools_lent {
             "- You control both devices. The phone_ tools are for the user's phone (its brightness, flashlight, Wi-Fi, Bluetooth, volume, alarms, calls, texts and apps); use them only when the user speaks of the phone. The other tools are for this computer.\n"
         } else { "- You control both devices. The phone_ tools are for the phone: its flashlight, battery, Wi-Fi, volume, alarms, calls, texts and apps. The other tools are for the computer.\n" };
@@ -563,6 +581,11 @@ impl Agent {
         };
         if let Some(refused) = self.wrong_switch(name, &args) {
             return refused;
+        }
+        // Several phones: the one the request names, when the model left `phone` out.
+        let mut args = args;
+        if self.phones.len() > 1 && name.starts_with("phone_") && args.get("phone").is_none() && let Some(phone) = self.phone_named() {
+            args["phone"] = phone.into();
         }
         if made.iter().any(|(n, a)| n == name && *a == args) {
             *repeats += 1;

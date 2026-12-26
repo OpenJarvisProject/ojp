@@ -153,6 +153,8 @@ pub const BORROWED: u64 = 1 << 48;
 #[derive(Clone)]
 struct Lender {
     out: Arc<Mutex<UnixStream>>,
+    /// The device's key, and its name on this computer.
+    key: String,
     name: String,
     tools: Vec<serde_json::Value>,
 }
@@ -191,17 +193,30 @@ impl Clients {
         self.lenders.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| !Arc::ptr_eq(&l.out, out));
     }
 
-    fn lend(&self, out: &Arc<Mutex<UnixStream>>, name: String, tools: Vec<serde_json::Value>) {
+    fn lend(&self, out: &Arc<Mutex<UnixStream>>, key: &str, tools: Vec<serde_json::Value>) {
         let mut list = self.lenders.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|l| !Arc::ptr_eq(&l.out, out));
         if !tools.is_empty() {
-            list.push(Lender { out: out.clone(), name, tools });
+            list.push(Lender { out: out.clone(), key: key.into(), name: device_name(key), tools });
         }
     }
 
-    /// The device whose tools a conversation without its own may use: the one that connected last.
-    fn lender(&self) -> Option<Lender> {
-        self.lenders.lock().unwrap_or_else(|e| e.into_inner()).last().cloned()
+    /// The devices whose tools a conversation without its own may use, one per device (its app and its
+    /// Shizuku helper may both lend: the one with more tools, the app's, else the newest), the main one
+    /// first: in the order they were paired.
+    fn lenders(&self) -> Vec<Lender> {
+        let list = self.lenders.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut one: Vec<Lender> = Vec::new();
+        for l in list.into_iter().rev() {
+            match one.iter_mut().find(|o| o.key == l.key) {
+                Some(o) if l.tools.len() > o.tools.len() => *o = l,
+                Some(_) => {}
+                None => one.push(l),
+            }
+        }
+        let order: Vec<String> = crate::link::Peers::load().peers.into_iter().map(|p| p.public).collect();
+        one.sort_by_key(|l| order.iter().position(|k| *k == l.key).unwrap_or(usize::MAX));
+        one
     }
 
     /// A device answered a borrowed call; false if nothing waits for it any more.
@@ -605,6 +620,23 @@ fn session(stream: UnixStream, peer: Option<&str>, config: &Config, brain: &Mute
     result
 }
 
+/// A phone's tools, with a `phone` argument to choose which, when more than one is connected.
+fn with_phone_choice(tools: &[serde_json::Value], phones: &[String]) -> Vec<serde_json::Value> {
+    if phones.len() < 2 {
+        return tools.to_vec();
+    }
+    tools
+        .iter()
+        .cloned()
+        .map(|mut t| {
+            if let Some(props) = t["function"]["parameters"]["properties"].as_object_mut() {
+                props.insert("phone".into(), serde_json::json!({"type": "string", "enum": phones, "description": format!("which phone; leave out for the main one ({})", phones[0])}));
+            }
+            t
+        })
+        .collect()
+}
+
 /// What a paired device is called, from its key.
 fn device_name(peer: &str) -> String {
     crate::link::Peers::load().peers.into_iter().find(|p| p.public == peer).map_or_else(|| "phone".into(), |p| p.name)
@@ -737,11 +769,12 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                 }
                 keep.store(saved.on, Ordering::Relaxed);
                 let mut meta = Vec::new();
-                let borrow = if own_tools { None } else { clients.lender() };
+                let borrow = if own_tools { Vec::new() } else { clients.lenders() };
                 if !own_tools {
-                    agent.set_offered(borrow.as_ref().map(|l| l.tools.clone()).unwrap_or_default());
-                    agent.phone_away = if borrow.is_some() { None } else { Some(why_no_phone()) };
-                    agent.tools_lent = borrow.is_some();
+                    agent.phones = borrow.iter().map(|l| l.name.clone()).collect();
+                    agent.set_offered(borrow.first().map(|l| with_phone_choice(&l.tools, &agent.phones)).unwrap_or_default());
+                    agent.phone_away = if borrow.is_empty() { Some(why_no_phone()) } else { None };
+                    agent.tools_lent = !borrow.is_empty();
                 }
                 let mut client = SessionClient { out: &out, rx: &rx, stop: &stop, calls: 0, active, clients, title: title(config), borrow };
                 let reply = run_turn(&mut agent, brain, &text, &stop, &keep, &mut client, &mut meta);
@@ -832,7 +865,7 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
             ClientMsg::Tools { tools, lend } => {
                 own_tools = !tools.is_empty();
                 if lend && let Some(peer) = peer {
-                    clients.lend(&out, device_name(peer), tools.clone());
+                    clients.lend(&out, peer, tools.clone());
                 }
                 agent.set_offered(tools);
             }
@@ -1014,8 +1047,8 @@ struct SessionClient<'a> {
     active: &'a AtomicBool,
     clients: &'a Clients,
     title: String,
-    /// The connected device whose tools this conversation uses, when its own device has none.
-    borrow: Option<Lender>,
+    /// The connected devices whose tools this conversation uses when its own device has none, main first.
+    borrow: Vec<Lender>,
 }
 
 impl SessionClient<'_> {
@@ -1063,8 +1096,22 @@ impl crate::agent::Client for SessionClient<'_> {
     }
 
     fn call(&mut self, tool: &str, args: &serde_json::Value) -> Result<String> {
-        if let Some(lender) = &self.borrow {
-            return self.clients.borrow(lender, tool, args, self.stop);
+        if !self.borrow.is_empty() {
+            // Which phone: the one named in the call, else the main one.
+            let wanted = args.get("phone").and_then(|p| p.as_str()).map(str::to_lowercase);
+            let lender = match &wanted {
+                Some(w) => self.borrow.iter().find(|l| l.name.to_lowercase() == *w).or_else(|| self.borrow.iter().find(|l| l.name.to_lowercase().contains(w.as_str()))),
+                None => self.borrow.first(),
+            };
+            let Some(lender) = lender else {
+                let names: Vec<&str> = self.borrow.iter().map(|l| l.name.as_str()).collect();
+                anyhow::bail!("no phone called {:?} is connected (connected: {})", wanted.unwrap_or_default(), names.join(", "));
+            };
+            let mut args = args.clone();
+            if let Some(map) = args.as_object_mut() {
+                map.remove("phone");
+            }
+            return self.clients.borrow(lender, tool, &args, self.stop);
         }
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.calls = CALLS.fetch_add(1, Ordering::Relaxed);
@@ -1414,6 +1461,79 @@ mod tests {
         let asked = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
         assert!(asked.contains("talking to you on the computer"), "{asked}");
         let _ = requests.recv_timeout(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_two_phones_the_one_named_is_used() {
+        let _g = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("ojpd-two-phones-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // SAFETY: every test that sets OJP_LINK_DIR holds TEST_ENV.
+        unsafe { std::env::set_var("OJP_LINK_DIR", &dir) };
+        let mut peers = crate::link::Peers::default();
+        let perms = crate::link::Perms { daemon: true, ..Default::default() };
+        for (name, key) in [("Pixel", "aa"), ("Moto", "bb")] {
+            peers.peers.push(crate::link::Peer { name: name.into(), kind: "phone".into(), public: key.into(), addrs: vec![], perms });
+        }
+        peers.save().unwrap();
+        let (port, requests) = fake_model(vec![
+            sse_tool("phone_brightness", r#"{"level": "10", "phone": "Moto"}"#),
+            sse_text("Done on the Moto."),
+            sse_tool("phone_brightness", r#"{"level": "auto"}"#),
+            sse_text("Done on the main one."),
+        ]);
+        let mut config = Config::default();
+        config.brain.url = Some(format!("http://127.0.0.1:{port}"));
+        config.brain.game_mode = false;
+        config.daemon.learn = false;
+        config.daemon.tasks = false;
+        let (brain, game, clients) = (Arc::new(Mutex::new(Brain::new(config.brain.clone()))), Arc::new(Mutex::new(None)), Clients::default());
+        let open = |peer: Option<&'static str>| {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (config, brain, game, clients) = (config.clone(), brain.clone(), game.clone(), clients.clone());
+            std::thread::spawn(move || {
+                let _ = session(theirs, peer, &config, &brain, &clients, &game);
+            });
+            (ours.try_clone().unwrap(), BufReader::new(ours))
+        };
+        // The Moto connects first; the Pixel, paired first, is still the main one.
+        let mut phones = Vec::new();
+        for key in ["bb", "aa"] {
+            let (mut w, mut r) = open(Some(key));
+            assert!(matches!(read_msg(&mut r).unwrap(), Some(DaemonMsg::Hello { .. })));
+            write_msg(&mut w, &ClientMsg::Tools { tools: crate::tools::phone_schemas(), lend: true }).unwrap();
+            // Each phone answers what it is asked, saying which it is.
+            std::thread::spawn(move || {
+                while let Ok(Some(msg)) = read_msg(&mut r) {
+                    if let DaemonMsg::Call { id, args, .. } = msg {
+                        assert!(args.get("phone").is_none(), "the choice isn't passed on");
+                        write_msg(&mut w, &ClientMsg::Result { id, text: format!("set on {key}: {}", args["level"]), ok: true }).unwrap();
+                    }
+                }
+            });
+            phones.push(key);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let (mut computer, mut computer_in) = open(None);
+        let until_done = |reader: &mut BufReader<UnixStream>| loop {
+            match read_msg(reader).unwrap().expect("open") {
+                DaemonMsg::Done { text } => return text,
+                DaemonMsg::Error { text } => panic!("{text}"),
+                _ => {}
+            }
+        };
+        write_msg(&mut computer, &ClientMsg::Say { text: "dim my moto to 10".into() }).unwrap();
+        assert_eq!(until_done(&mut computer_in), "Done on the Moto.");
+        let first = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first.to_string().contains("Pixel (the main one) and Moto"), "the model is told which phones there are");
+        let result = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
+        assert!(result.contains("set on bb"), "{result}");
+        write_msg(&mut computer, &ClientMsg::Say { text: "set my phone's brightness to auto".into() }).unwrap();
+        assert_eq!(until_done(&mut computer_in), "Done on the main one.");
+        let _ = requests.recv_timeout(Duration::from_secs(5));
+        let result = requests.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
+        assert!(result.contains("set on aa"), "{result}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

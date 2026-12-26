@@ -86,3 +86,11 @@ in the app). Settings > Phone control > "Computer can use this phone when the ap
 which also deletes the copy of the keys.
 
 From the computer, turning the phone's Wi-Fi off or airplane mode on is refused: it would cut the phone off.
+
+### More than one phone
+
+Each phone pairs under its model name ("Google Pixel 8"; phones paired before 0.1.0-dev.11 are called
+"phone"). With two or more connected, the phone tools get a `phone` argument naming which, and the
+model is told which phones there are; a request naming one ("dim my Moto", "my other phone") goes to it,
+anything else to the main phone: the one paired first. On the computer, `ojpd --devices` lists them,
+`ojpd --rename NAME NEW` renames one ("work phone") and `ojpd --main NAME` makes one the main phone.
