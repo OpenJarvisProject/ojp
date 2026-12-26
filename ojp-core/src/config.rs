@@ -132,17 +132,17 @@ keyboard_on_return = false
 # [[brain.tiers]]
 # name = "8B"
 # model = "models/Qwen3-8B-IQ4_XS.gguf"
-# min_free_vram_mb = 5000    # free graphics memory needed to load this tier (model + context + margin)
+# min_free_vram_mb = 5700    # free graphics memory needed to load this tier (model + context + margin)
 # gpu_layers = 99
-# context = 8192
+# context = 16384            # tokens; the instructions and tool list alone take about 5000
 # thinking = false           # Qwen3-style "thinking" off: faster replies
 #
 # [[brain.tiers]]
 # name = "4B"
 # model = "models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-# min_free_vram_mb = 3300
+# min_free_vram_mb = 3600
 # gpu_layers = 99
-# context = 8192
+# context = 12288
 #
 # [[brain.tiers]]
 # name = "4B on the processor"

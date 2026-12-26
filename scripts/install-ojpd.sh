@@ -99,6 +99,26 @@ fi
 if [[ -n $tiers ]] && ! grep -q '^[[:space:]]*\[\[brain\.tiers\]\]' "$conf"; then
     { echo; cat "$tiers"; } >> "$conf"
 fi
+# Configs from 0.1.0-dev.8 and before gave the models 8192 tokens, of which the instructions and tool list
+# take about 5000: the conversation itself was cut after a few messages. Raised where still the old values.
+awk '
+    function flush(   i) {
+        if (n && model ~ /8B/ && gpu) { sub(/= 8192/, "= 16384", lines[ctx]); sub(/= 5000/, "= 5700", lines[vram]) }
+        else if (n && model ~ /4B/) { sub(/= 8192/, "= 12288", lines[ctx]); if (gpu) sub(/= 3300/, "= 3600", lines[vram]) }
+        for (i = 1; i <= n; i++) print lines[i]
+        n = 0; model = ""; gpu = 1; ctx = 0; vram = 0
+    }
+    /^[[:space:]]*\[/ { flush(); intier = ($0 ~ /^[[:space:]]*\[\[brain\.tiers\]\]/) }
+    !intier { print; next }
+    {
+        lines[++n] = $0
+        if ($0 ~ /^[[:space:]]*model[[:space:]]*=/) model = $0
+        if ($0 ~ /^[[:space:]]*gpu_layers[[:space:]]*=[[:space:]]*0[[:space:]]*(#.*)?$/) gpu = 0
+        if ($0 ~ /^[[:space:]]*context[[:space:]]*=[[:space:]]*8192[[:space:]]*(#.*)?$/) ctx = n
+        if ($0 ~ /^[[:space:]]*min_free_vram_mb[[:space:]]*=/) vram = n
+    }
+    END { flush() }
+' "$conf" > "$conf.new" && if cmp -s "$conf" "$conf.new"; then rm "$conf.new"; else mv "$conf.new" "$conf"; echo "gave the models a larger context (16384 tokens for the 8B, 12288 for the 4B)"; fi
 if cmp -s "$conf" "$backup"; then rm "$backup"; elif [[ -s $backup ]]; then echo "your old config is at $backup"; else rm "$backup"; fi
 
 echo

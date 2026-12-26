@@ -30,14 +30,14 @@ cat > "$OUT/tiers.toml" <<'EOF'
 [[brain.tiers]]                      # most of the graphics card is free
 name = "8B"
 model = "models/Qwen3-8B-IQ4_XS.gguf"
-min_free_vram_mb = 5000
-context = 8192
+min_free_vram_mb = 5700
+context = 16384
 
 [[brain.tiers]]                      # beside a game
 name = "4B"
 model = "models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-min_free_vram_mb = 3300
-context = 8192
+min_free_vram_mb = 3600
+context = 12288
 
 [[brain.tiers]]                      # the card is busy: run on the processor
 name = "4B on the processor"
@@ -45,7 +45,7 @@ model = "models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 gpu_layers = 0
 min_free_ram_mb = 5000
 while_gaming = false
-context = 8192
+context = 12288
 EOF
 cat > "$OUT/README.txt" <<EOF
 OpenJarvis $VERSION (development build of the ojpd line)

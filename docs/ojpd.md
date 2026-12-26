@@ -30,14 +30,14 @@ idle_unload_minutes = 10
 [[brain.tiers]]                      # the card is mostly free
 name = "8B"
 model = "/models/Qwen3-8B-IQ4_XS.gguf"
-min_free_vram_mb = 5000
-context = 8192
+min_free_vram_mb = 5700
+context = 16384
 
 [[brain.tiers]]                      # a light game is running
 name = "4B"
 model = "/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-min_free_vram_mb = 3300
-context = 8192
+min_free_vram_mb = 3600
+context = 12288
 
 [[brain.tiers]]                      # the card is busy with something else than a game
 name = "4B on the processor"
@@ -45,7 +45,7 @@ model = "/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 gpu_layers = 0
 min_free_ram_mb = 5000               # available system memory needed
 while_gaming = false                 # leave the processor to a running game
-context = 8192
+context = 12288
 threads = 6
 
 [[brain.tiers]]                      # last resort: small model on the processor
@@ -55,6 +55,11 @@ gpu_layers = 0
 context = 8192
 threads = 4
 ```
+
+`context` is in tokens, and the instructions and tool list alone take about 5000 of them (more with a
+phone's tools): at 8192 only a few messages of the conversation fit, and the model loses the thread.
+On Qwen3 8B and 4B each 8192 tokens of context take about 0.6 GB with ojpd's 8-bit cache. The
+installer raises configs that still have the old 8192.
 
 A model on the processor makes way for one on the card as soon as that has room again. On a Ryzen 5 4500
 the 4B writes 6 tokens/s there: 4 to 9 s per step, longer for web pages.

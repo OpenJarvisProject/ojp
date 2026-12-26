@@ -1262,3 +1262,25 @@ mod tests {
         assert_eq!(h2.len(), 2);
     }
 }
+
+#[cfg(test)]
+mod sizes {
+    use super::*;
+
+    /// How much of the model's context the fixed part (instructions and tool list) takes:
+    /// `cargo test -p ojp-core --lib -- --ignored fixed_part --nocapture`.
+    #[test]
+    #[ignore]
+    fn fixed_part() {
+        let tokens = |agent: &Agent| {
+            let mut schemas = tools::schemas();
+            schemas.extend(agent.offered.iter().cloned());
+            (agent.system_prompt().len() + schemas.iter().map(|s| s.to_string().len()).sum::<usize>()) * 10 / 36
+        };
+        let mut agent = Agent::new(&Config::default());
+        println!("computer alone: {} tokens", tokens(&agent));
+        agent.set_offered(tools::phone_schemas());
+        agent.tools_lent = true;
+        println!("computer with the phone's tools: {} tokens (reserved for the answer: {RESERVED_TOKENS})", tokens(&agent));
+    }
+}
