@@ -55,6 +55,12 @@ export struct Device {
     sync: bool,
 }
 
+// A command that fits what is being typed ("/ti" → /tidy): tapped, or Tab on a computer, fills it in.
+export struct Suggestion {
+    fill: string,
+    hint: string,
+}
+
 export struct ChatSummary {
     id: string,
     title: string,
@@ -75,6 +81,9 @@ export global Chat {
     // What is being typed, formatted as it will show; only when it uses formatting (**bold**, > quote…).
     in-out property <styled-text> draft-preview;
     in-out property <bool> draft-formatted;
+    // Commands that fit the draft, and the one Tab or Enter would take.
+    in-out property <[Suggestion]> suggestions;
+    in-out property <int> suggestion;
     // A message with ||spoilers|| was tapped: show or hide them.
     callback reveal(int);
     callback stop();
@@ -567,6 +576,17 @@ component ChatPage inherits Rectangle {
     property <bool> idle: !Chat.busy;
     changed idle => { if (self.idle && Chat.queued.length > 0) { Chat.send-queued(); } }
 
+    // A suggested command goes into the box, ready to send or to go on typing after.
+    function pick(fill: string) {
+        input.text = fill;
+        Chat.draft = fill;
+        Chat.draft-changed(fill);
+        input.focus();
+        input.set-selection-offsets(fill.character-count, fill.character-count);
+        // One line: nothing to scroll (moving the cursor there would scroll it half a line).
+        flick.content-y = 0;
+    }
+
     function submit() {
         // Losing focus makes the keyboard hand over the word still being typed (it is held back until a
         // space), so the whole message is sent and nothing is left to reappear in the next one.
@@ -862,6 +882,49 @@ component ChatPage inherits Rectangle {
             }
         }
 
+        // Commands that fit what is typed, as in the Claude app.
+        if Chat.suggestions.length > 0: Rectangle {
+            vertical-stretch: 0;
+            height: suggested.preferred-height;
+            suggested := VerticalLayout {
+                padding-left: root.side;
+                padding-right: root.side;
+                padding-top: 4px;
+                for s[i] in Chat.suggestions: Rectangle {
+                    height: max(36px, row.preferred-height);
+                    border-radius: 8px;
+                    background: i == Chat.suggestion ? Palette.control-background : (touch.has-hover ? Palette.alternate-background : transparent);
+                    row := HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Text {
+                            horizontal-stretch: 0;
+                            vertical-alignment: center;
+                            text: s.fill;
+                            font-weight: 700;
+                            color: Palette.accent-background;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            text: s.hint;
+                            opacity: 0.75;
+                            overflow: elide;
+                        }
+                        if i == Chat.suggestion && Platform.os != OperatingSystemType.android: Text {
+                            horizontal-stretch: 0;
+                            vertical-alignment: center;
+                            text: "Tab";
+                            font-size: 0.8rem;
+                            opacity: 0.5;
+                        }
+                    }
+                    touch := TouchArea { clicked => { root.pick(s.fill); } }
+                }
+            }
+        }
+
         // The message being typed as it will look, when it uses formatting (as in Fluxer).
         if Chat.draft-formatted: Rectangle {
             height: min(preview.preferred-height, 160px) + 16px;
@@ -929,6 +992,26 @@ component ChatPage inherits Rectangle {
                             }
                         }
                         key-pressed(event) => {
+                            // Suggested commands: Up and Down choose, Tab fills in; Enter too, unless the command is typed out.
+                            if (Chat.suggestions.length > 0) {
+                                if (event.text == Key.Tab && !event.modifiers.shift) {
+                                    root.pick(Chat.suggestions[Chat.suggestion].fill);
+                                    return accept;
+                                }
+                                if (event.text == Key.DownArrow) {
+                                    Chat.suggestion = Math.mod(Chat.suggestion + 1, Chat.suggestions.length);
+                                    return accept;
+                                }
+                                if (event.text == Key.UpArrow) {
+                                    Chat.suggestion = Math.mod(Chat.suggestion + Chat.suggestions.length - 1, Chat.suggestions.length);
+                                    return accept;
+                                }
+                                if (event.text == Key.Return && !event.modifiers.shift && Platform.os != OperatingSystemType.android
+                                        && Chat.suggestions[Chat.suggestion].fill != self.text && Chat.suggestions[Chat.suggestion].fill != self.text + " ") {
+                                    root.pick(Chat.suggestions[Chat.suggestion].fill);
+                                    return accept;
+                                }
+                            }
                             // On a computer Enter sends and Shift+Enter starts a new line; on a phone Enter is a new line.
                             if (event.text == Key.Return && !event.modifiers.shift && Platform.os != OperatingSystemType.android) {
                                 root.submit();
