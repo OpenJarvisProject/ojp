@@ -467,7 +467,7 @@ pub fn run_command(command: &str) -> Result<String> {
 
 // --- the web ---------------------------------------------------------------
 
-fn require_internet() -> Result<()> {
+pub(crate) fn require_internet() -> Result<()> {
     if !policy().internet {
         bail!("internet access is off. Turn it on with `internet = true` under [tools] in your config if you want me to use the web.");
     }
@@ -502,7 +502,7 @@ fn http_get(url: &str) -> Result<String> {
 }
 
 /// Redirects are followed by hand, so that a page can't send us on to an address on the user's own network.
-fn http_get_within(url: &str, limit: Duration) -> Result<String> {
+pub(crate) fn http_get_within(url: &str, limit: Duration) -> Result<String> {
     let started = Instant::now();
     let mut url = url.to_string();
     for _ in 0..6 {
@@ -525,7 +525,7 @@ fn http_get_within(url: &str, limit: Duration) -> Result<String> {
 }
 
 /// Where a redirect to `to` from the page `from` leads.
-fn join_url(from: &str, to: &str) -> String {
+pub(crate) fn join_url(from: &str, to: &str) -> String {
     let (scheme, rest) = from.split_once("://").unwrap_or(("https", from));
     let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
     let (host, path) = rest[..path_end].split_once('/').unwrap_or((&rest[..path_end], ""));
@@ -543,7 +543,7 @@ fn join_url(from: &str, to: &str) -> String {
     }
 }
 
-const USER_AGENT: &str = "OpenJarvis/0.1 (+https://github.com/OpenJarvisProject/ojp)";
+pub(crate) const USER_AGENT: &str = "OpenJarvis/0.1 (+https://github.com/OpenJarvisProject/ojp)";
 
 /// For addresses from the config or written here; anything else goes through `http_get`.
 fn get_page(url: &str) -> Result<String> {
@@ -554,7 +554,7 @@ fn get_page(url: &str) -> Result<String> {
 }
 
 /// What went wrong when a site couldn't be reached, in words the model can pass on.
-fn why_unreachable(e: &ureq::Error) -> String {
+pub(crate) fn why_unreachable(e: &ureq::Error) -> String {
     use std::io::ErrorKind;
     let hung_up = "the site hung up while the secure (HTTPS) connection was being set up. Its server or reverse proxy \
         isn't set up to serve this address, or it turns away programs";
@@ -647,9 +647,9 @@ pub fn web_fetch(url: &str) -> Result<String> {
         } else {
             found.push_str("It has no other text.");
         }
-        return Ok(format!("{url}:\n{found}"));
+        return Ok(format!("{url}:\n{found}\n\n{}", crate::site::page_facts(&body, url.trim())));
     }
-    Ok(format!("{url}:\n{}", clip(&text, 3500)))
+    Ok(format!("{url}:\n{}\n\n{}", clip(&text, 3000), crate::site::page_facts(&body, url.trim())))
 }
 
 /// The user's own search server (config `[tools] search_url`), a SearXNG with its JSON output on.
@@ -661,6 +661,12 @@ pub fn set_search_url(url: Option<&str>) {
 
 pub fn web_search(query: &str) -> Result<String> {
     require_internet()?;
+    // A web address isn't something to search for: what is there is read instead.
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if let [address] = words[..] && crate::site::is_address(address) {
+        let url = if address.contains("://") { address.to_string() } else { format!("https://{address}") };
+        return Ok(format!("That is a web address, so I read the page instead of searching for it. For how the site is hosted, its DNS or its certificate, use site_info.\n{}", web_fetch(&url)?));
+    }
     let q = percent_encode(query.trim());
     if let Some(server) = SEARCH_URL.read().unwrap_or_else(|e| e.into_inner()).clone() {
         // The user's own setting, so it may well be on their network (no check_public_url).

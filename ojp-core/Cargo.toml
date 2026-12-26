@@ -41,6 +41,10 @@ p256 = { version = "0.13", default-features = false, features = ["ecdh", "std"] 
 hkdf = "0.12"
 aes-gcm = "0.10"
 base64 = "0.22"
+# site_info: the HTTPS certificate a site shows (the same rustls as ureq's) and what it says.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+x509-cert = "0.2"
 
 [[example]]
 name = "tts_wav"

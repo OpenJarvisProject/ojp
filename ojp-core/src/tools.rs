@@ -102,6 +102,7 @@ const REGISTRY: &[Tool] = &[
 /// prompt, which is close to filling their context, and whose tool probe is fitted to the list above.
 const BRAIN_ONLY: &[Tool] = &[
     Tool { name: "check_command", doc: "look something up on this computer with a terminal command (programs running, disk use, hardware, installed packages, logs, counting or searching files). It runs at once and can't change anything or use the internet; to change something use run_command", args: &[Arg { name: "command", kind: ArgKind::Text { max: 400 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| crate::commands::check(text(a, "command")?) },
+    Tool { name: "site_info", doc: "find out how a web site is set up and hosted, from outside: its addresses and name servers (DNS), who owns the server it runs on, its HTTPS certificate (who issued it, until when), what its web server says and who the domain is registered with. Give the site's address or domain. Never use terminal commands like dig, curl or whois for this", args: &[Arg { name: "address", kind: ArgKind::Text { max: 300 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| crate::site::site_info(text(a, "address")?) },
     Tool { name: "reminder_add", doc: "remind the user of something at a time. Give the time in the user's own words (\"tomorrow at 9am\", \"in 2 hours\", \"friday 18:30\", \"every weekday at 7:30\"); it is worked out for you", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }, Arg { name: "when", kind: ArgKind::Text { max: 60 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| reminder_add(text(a, "text")?, text(a, "when")?) },
     Tool { name: "reminder_cancel", doc: "cancel a pending reminder or timer; item is words from it, or \"timer\"", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::reminders::remove(text(a, "item")?).map(|r| format!("Cancelled: {}{}", r.text, r.repeats().map_or_else(String::new, |e| format!(" ({e})")))) },
     Tool { name: "days_until", doc: "how many days it is until a date, and its weekday; date like \"december 25\", \"friday\" or \"2027-03-01\"", args: &[Arg { name: "date", kind: ArgKind::Text { max: 60 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::when::days_until(text(a, "date")?, crate::when::now()) },
@@ -119,7 +120,7 @@ const BRAIN_ONLY: &[Tool] = &[
 
 /// Every tool the daemon's model has.
 fn brain_tools() -> Vec<&'static Tool> {
-    let more = BRAIN_ONLY.iter().filter(|t| !phone_mode() || !matches!(t.name, "git_projects" | "check_command" | "index_folder"));
+    let more = BRAIN_ONLY.iter().filter(|t| !phone_mode() || !matches!(t.name, "git_projects" | "check_command" | "index_folder")).filter(|t| t.name != "site_info" || crate::tools_ext::internet_on());
     active().into_iter().chain(more).collect()
 }
 
@@ -692,7 +693,7 @@ fn find(call: &Value) -> Option<&'static Tool> {
 /// Does this call bring in text that someone else wrote (a web page, a file, the
 /// clipboard, command output)? Such text can contain instructions meant to trick the assistant.
 pub fn reads_untrusted(call: &Value) -> bool {
-    matches!(call["tool"].as_str(), Some("web_search" | "web_fetch" | "read_file" | "search_text" | "clipboard" | "run_command" | "check_command" | "adb_shell" | "find_files"))
+    matches!(call["tool"].as_str(), Some("web_search" | "web_fetch" | "site_info" | "read_file" | "search_text" | "clipboard" | "run_command" | "check_command" | "adb_shell" | "find_files"))
 }
 
 /// Does this call bring the user's private content (files and their names, lists, clipboard, command output)
@@ -707,6 +708,7 @@ pub fn sends_out(call: &Value) -> Option<&str> {
     match call["tool"].as_str()? {
         "web_search" => call["args"]["query"].as_str(),
         "web_fetch" | "open_url" => call["args"]["url"].as_str(),
+        "site_info" => call["args"]["address"].as_str(),
         _ => None,
     }
 }
@@ -728,6 +730,13 @@ pub fn normalize(call: &Value) -> Value {
         let mut c = call.clone();
         c["tool"] = Value::String("adb_shell".into());
         return c;
+    }
+    // Commands for the internet (curl, dig, whois) can't reach it from check_command's service, and curl's
+    // output is cut off before the useful part of a page: the web tools do these properly, and need no yes.
+    if matches!(call["tool"].as_str(), Some("run_command" | "check_command")) && !phone_mode() && crate::tools_ext::internet_on()
+        && let Some((tool, arg, value)) = crate::site::instead_of_command(call["args"]["command"].as_str().unwrap_or(""))
+    {
+        return serde_json::json!({"tool": tool, "args": {arg: value}});
     }
     // A command that only looks needs no yes: it runs where it can't do anything else.
     if call["tool"] == "run_command" && !phone_mode() && crate::commands::is_lookup(call["args"]["command"].as_str().unwrap_or("")) {
@@ -1904,6 +1913,21 @@ mod tests {
         assert!(find_files("a; ls").is_err());
         assert!(find_files("").is_err());
         assert!(find_files("*").is_err());
+    }
+
+    #[test]
+    fn network_commands_go_to_the_web_tools() {
+        let _guard = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tools_ext::set_policy(crate::tools_ext::Policy { internet: true });
+        let call = normalize(&serde_json::json!({"tool": "check_command", "args": {"command": "dig https://example.org/"}}));
+        assert_eq!(call, serde_json::json!({"tool": "site_info", "args": {"address": "https://example.org/"}}));
+        let call = normalize(&serde_json::json!({"tool": "run_command", "args": {"command": "curl -s https://example.org/"}}));
+        assert_eq!(call["tool"], "web_fetch");
+        assert!(needs_confirmation(&call).is_none(), "reading a page needs no yes");
+        assert_eq!(sends_out(&serde_json::json!({"tool": "site_info", "args": {"address": "example.org"}})), Some("example.org"));
+        crate::tools_ext::set_policy(crate::tools_ext::Policy { internet: false });
+        let call = normalize(&serde_json::json!({"tool": "check_command", "args": {"command": "dig example.org"}}));
+        assert_eq!(call["tool"], "check_command", "with the internet off nothing goes out");
     }
 
     #[test]

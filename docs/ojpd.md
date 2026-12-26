@@ -124,6 +124,17 @@ results and gives the model the useful parts of the best two. If you run your ow
 [SearXNG](https://docs.searxng.org) with `json` in its `search.formats`, set
 `[tools] search_url = "http://host:port"` and it is used instead.
 
+Reading a page (`web_fetch`) gives the model its text and, from the HTML, what menus and footers hold:
+social media profiles, phone and email links, the business details in its structured data, its other
+pages, and the services it is made with (WordPress, Wix, Google Analytics, ...).
+
+`site_info` answers "how is this site hosted" from outside: its DNS records (asked of this computer's own
+resolver, no `dig` needed), who the server's address is registered to and the domain's registrar (RDAP, the
+registries' free replacement for whois), the HTTPS certificate (issuer, names, dates, whether browsers trust
+it), what the web server's headers say, and whether plain http:// moves to https://. Commands the model
+reaches for to do these, `curl`, `wget`, `dig`, `whois`, `openssl s_client` and the like, are turned into
+these two tools: commands that only look have no network.
+
 What it remembers, your notes, todo list and chats stay on this computer, in `~/.local/share/ojp`, which
 only your account can open. If a web search would contain a word it only knows from its memory of you, it
 asks first. Tool calls aren't written to the log unless `OJP_LOG_CALLS` is set.

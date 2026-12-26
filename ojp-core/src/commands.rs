@@ -133,8 +133,13 @@ pub fn check(command: &str) -> Result<String> {
     let done = finish(locked(command)?, CHECK_SECONDS, None)?;
     let failed = done.code != Some(0);
     let stopped = ["Read-only file system", "Operation not permitted", "Permission denied", "not supported by protocol", "ailed to connect", "etwork is unreachable", "ould not resolve", "not been booted with systemd"].iter().any(|s| done.err.contains(s));
+    let offline = ["not supported by protocol", "ailed to connect", "etwork is unreachable", "ould not resolve", "no servers could be reached", "communications error", "Temporary failure in name resolution", "connection timed out; no servers"]
+        .iter()
+        .any(|s| done.err.contains(s) || done.out.contains(s));
     let mut text = report(done, CHECK_SECONDS)?;
-    if failed && stopped {
+    if failed && offline {
+        text += "\n[This is NOT a problem with the user's internet: check_command has no network on purpose. For web sites use site_info (DNS, hosting, HTTPS certificate, server, domain owner), web_fetch (a page, with its links and social media) or web_search.]";
+    } else if failed && stopped {
         text += "\n[check_command only looks: it can't change anything, use the internet or reach private folders. If this has to change something, use run_command. For services, `systemctl status NAME` works here on its own.]";
     }
     Ok(text)

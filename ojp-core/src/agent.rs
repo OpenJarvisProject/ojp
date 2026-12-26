@@ -211,7 +211,8 @@ impl Agent {
                 ""
             },
             web = if crate::tools_ext::internet_on() {
-                "- Use web_search for anything recent or that you aren't sure of; it also opens the best pages. Answer with the actual facts and names from them, not with a list of pages, and give the address you used exactly as written. Don't fill gaps in a page from your own knowledge: say what the page leaves out. If they don't have the answer, use web_fetch on another result or say so.\n"
+                "- Use web_search for anything recent or that you aren't sure of; it also opens the best pages. Answer with the actual facts and names from them, not with a list of pages, and give the address you used exactly as written. Don't fill gaps in a page from your own knowledge: say what the page leaves out. If they don't have the answer, use web_fetch on another result or say so.\n\
+                 - For a web address the user gives, use web_fetch: it also lists the page's social media, contact details and other pages, which you can read too. For how a site is hosted, its DNS, HTTPS certificate, server or domain owner, use site_info. You can do what curl, wget, dig and whois do: web_fetch and site_info are how you do it (terminal commands can't reach the internet), so never say you can't.\n"
             } else {
                 "- Web access is switched off. If the user wants something from the web, say it can be turned on with `internet = true` under [tools] in the config.\n"
             },
@@ -238,6 +239,12 @@ impl Agent {
         // After the request, where small models heed it best.
         if asks_about_a_page(request) && tools::exists("web_fetch") {
             s.push_str("\n\n[Tool for reading that page: web_fetch. Say only what it returns.]");
+        }
+        if wants_page_source(request) && !asks_about_a_page(request) && tools::exists("web_fetch") {
+            s.push_str("\n\n[You can do this: web_fetch reads the page's HTML for you and lists its links, social media, contact details and what it is made with. Use it with the address from earlier in the chat.]");
+        }
+        if asks_about_a_site(request) && tools::exists("site_info") {
+            s.push_str("\n\n[Tool for this: site_info, with the site's address (from earlier in the chat if not given now). Say what it found.]");
         }
         if shows_itself(request, &self.said) {
             s.push_str("\n\n[They want to see what you can do. Show it now with five or six tools that only look, such as get_time, calculate, system_status, list_dir, todo_list and check_command, and tell what each gave. Leave no traces: add no notes, tasks, todo items or reminders, change no volume, open nothing. Say which of your other abilities you left out because they change something.]");
@@ -617,8 +624,23 @@ fn asked_for(request: &str) -> Option<&'static str> {
 
 /// Does the user want to know what is on a web page they name?
 fn asks_about_a_page(text: &str) -> bool {
-    let asks = ["read", "open", "say", "says", "what", "what's", "page", "summarize", "summarise", "summary", "check", "look", "tell", "fetch", "explain"];
+    let asks = ["read", "open", "say", "says", "what", "what's", "page", "summarize", "summarise", "summary", "check", "look", "tell", "fetch", "explain", "research", "investigate", "about", "info", "information", "curl"];
     names_a_page(text) && text.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| asks.contains(&w))
+}
+
+/// Does the user ask how a site is set up: hosting, DNS, certificate, server, domain? Also without naming it
+/// again ("now look into the https info about the site").
+fn asks_about_a_site(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
+    ["hosted", "hosting", "https", "ssl", "tls", "certificate", "dns", "nameserver", "nameservers", "registrar", "whois", "dig", "nslookup", "cloudflare"].iter().any(|w| words.contains(w))
+        || ["name server", "ip address", "who owns the domain", "domain registered", "web server"].iter().any(|p| text.contains(p))
+}
+
+/// Does the user ask for a page's code ("use curl to get the html")?
+fn wants_page_source(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "curl" | "wget" | "html" | "source"))
 }
 
 /// Does the user name a web page?
@@ -1020,6 +1042,10 @@ mod tests {
         assert!(agent.made_up_address(&call).is_none());
         assert!(names_a_page("read https://example.com and tell me what it says") && names_a_page("what's on example.org?"));
         assert!(asks_about_a_page("read https://example.com") && !asks_about_a_page("I work at example.com"));
+        assert!(asks_about_a_page("I want you to do research regarding https://example.com/"));
+        assert!(asks_about_a_site("now look into the https info about the site-- how is it hosted?") && asks_about_a_site("I installed the dig command, try again"));
+        assert!(!asks_about_a_site("host a dinner for six") && !asks_about_a_site("what's the weather"));
+        assert!(wants_page_source("use curl to get the actual website html") && !wants_page_source("curly hair"));
         assert!(!names_a_page("open notes.txt") && !names_a_page("I like dogs. Come here"));
         agent.clear();
         assert!(!agent.knows_address("https://cook.example/c"));
