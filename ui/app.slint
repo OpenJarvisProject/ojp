@@ -83,6 +83,8 @@ export global Chat {
     in-out property <bool> draft-formatted;
     // Commands that fit the draft, and the one Tab or Enter would take.
     in-out property <[Suggestion]> suggestions;
+    // What is typed so far, with the word a phone keyboard still holds back: the host sets `suggestions`.
+    callback typing(string);
     in-out property <int> suggestion;
     // A message with ||spoilers|| was tapped: show or hide them.
     callback reveal(int);
@@ -576,8 +578,15 @@ component ChatPage inherits Rectangle {
     property <bool> idle: !Chat.busy;
     changed idle => { if (self.idle && Chat.queued.length > 0) { Chat.send-queued(); } }
 
+    // A phone keyboard keeps the word being typed out of `text` until it is finished ("/" is in, "ti" not
+    // yet): the suggestions follow both.
+    property <string> typed: input.text + input.preedit-text;
+    changed typed => { Chat.typing(self.typed); }
+
     // A suggested command goes into the box, ready to send or to go on typing after.
     function pick(fill: string) {
+        // The keyboard hands over the word it holds first, or it would land after the command.
+        input.clear-focus();
         input.text = fill;
         Chat.draft = fill;
         Chat.draft-changed(fill);

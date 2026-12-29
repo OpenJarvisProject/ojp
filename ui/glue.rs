@@ -409,16 +409,22 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
                     ui.global::<Chat>().set_draft_preview(StyledText::from_markdown(&markdown).unwrap_or_else(|_| StyledText::from_plain_text(&text)));
                 }
                 ui.global::<Chat>().set_draft_formatted(formatted);
-                // "/ti": the commands it could be, to tap or Tab.
-                let fits: Vec<Suggestion> = ojp_core::learn::suggest(&text).into_iter().map(|(fill, hint)| Suggestion { fill: fill.into(), hint: hint.into() }).collect();
-                let shown = ui.global::<Chat>().get_suggestions();
-                let same = shown.row_count() == fits.len() && fits.iter().enumerate().all(|(i, f)| shown.row_data(i).is_some_and(|s| s.fill == f.fill));
-                if !same {
-                    ui.global::<Chat>().set_suggestion(0);
-                    ui.global::<Chat>().set_suggestions(ModelRc::new(VecModel::from(fits)));
-                }
                 let id = ui.global::<Chat>().get_current_chat();
                 let _ = store.set_draft(if id.is_empty() { "new" } else { id.as_str() }, &text);
+            }
+        }
+    });
+    chat.on_typing({
+        let weak = ui.as_weak();
+        move |text| {
+            let Some(ui) = weak.upgrade() else { return };
+            // "/ti": the commands it could be, to tap or Tab.
+            let fits: Vec<Suggestion> = ojp_core::learn::suggest(&text).into_iter().map(|(fill, hint)| Suggestion { fill: fill.into(), hint: hint.into() }).collect();
+            let shown = ui.global::<Chat>().get_suggestions();
+            let same = shown.row_count() == fits.len() && fits.iter().enumerate().all(|(i, f)| shown.row_data(i).is_some_and(|s| s.fill == f.fill));
+            if !same {
+                ui.global::<Chat>().set_suggestion(0);
+                ui.global::<Chat>().set_suggestions(ModelRc::new(VecModel::from(fits)));
             }
         }
     });
