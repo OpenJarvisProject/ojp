@@ -1231,23 +1231,36 @@ impl Connection {
         if hosts.is_empty() {
             anyhow::bail!("no known address for {device}");
         }
-        // All at once: away from home the home-network address only times out, and the VPN one answers.
+        // All at once: away from home the home-network address only times out, and the VPN one answers. A VPN
+        // address is also tried through a VPN running as a plain program (Tailscale or Netbird in userspace
+        // mode, in Termux: no VPN slot, no root), which offers a SOCKS5 proxy on this device.
+        let mut routes: Vec<(std::net::IpAddr, Option<std::net::SocketAddr>)> = hosts.iter().map(|ip| (*ip, None)).collect();
+        for ip in hosts.iter().filter(|ip| crate::link::net::is_vpn(ip)) {
+            routes.extend(crate::link::net::proxies().into_iter().map(|p| (*ip, Some(p))));
+        }
         let (tx, rx) = std::sync::mpsc::channel();
-        for ip in hosts.iter().copied() {
+        for (ip, proxy) in routes {
             let (tx, key) = (tx.clone(), me.private_key());
             let want = want.clone();
             std::thread::spawn(move || {
                 let addr = std::net::SocketAddr::new(ip, port);
-                let attempt = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+                let stream = match proxy {
+                    None => std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)),
+                    Some(proxy) => crate::link::net::socks5(proxy, addr, Duration::from_secs(8)),
+                };
+                let attempt = stream
                     .map_err(anyhow::Error::from)
                     .and_then(|s| Channel::initiate(s, &key))
                     .and_then(|ch| if ch.remote == want { Ok(ch) } else { anyhow::bail!("a different device answered at {addr}") });
-                let _ = tx.send(attempt.map_err(|e| e.context(format!("trying {addr}"))));
+                let how = proxy.map_or_else(String::new, |p| format!(" through the proxy at {p}"));
+                // Nothing listening on a proxy port is the usual case, not worth reporting over a real failure.
+                let quiet = proxy.is_some() && attempt.as_ref().err().is_some_and(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused));
+                let _ = tx.send((quiet, attempt.map_err(|e| e.context(format!("trying {addr}{how}")))));
             });
         }
         drop(tx);
         let mut last = anyhow::anyhow!("no answer");
-        for attempt in rx {
+        for (quiet, attempt) in rx {
             match attempt {
                 Ok(mut ch) => {
                     ch.set_timeout(Some(Duration::from_secs(20)))?;
@@ -1265,7 +1278,8 @@ impl Connection {
                     std::thread::spawn(move || bridge_channel(ch, bridge));
                     return Ok(Connection { writer: local.try_clone()?, reader: BufReader::new(local) });
                 }
-                Err(e) => last = e,
+                Err(e) if !quiet => last = e,
+                Err(_) => {}
             }
         }
         Err(last.context(format!("couldn't reach ojpd on {device} (is `[daemon] remote = true` set there? Away from home it is reached through a VPN such as Tailscale or Netbird, on both devices)")))
@@ -1562,6 +1576,69 @@ mod tests {
         conn.send(&ClientMsg::Status).unwrap();
         assert!(matches!(conn.recv().unwrap(), Some(DaemonMsg::Status { .. })), "the rest goes through as before");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_vpn_without_a_vpn_slot_is_used_through_its_proxy() {
+        use std::io::Read;
+        let _g = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("ojpd-socks-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // SAFETY: every test that sets OJP_LINK_DIR (and OJP_LINK_PROXY) holds TEST_ENV.
+        unsafe { std::env::set_var("OJP_LINK_DIR", &dir) };
+        let phone = crate::link::Identity::load_or_create().unwrap();
+        let pc = crate::link::Identity::generate("pc", "desktop").unwrap();
+        let perms = crate::link::Perms { daemon: true, ..Default::default() };
+        let mut peers = crate::link::Peers::default();
+        // Only its Tailscale address is known, which this machine can't reach by itself.
+        peers.peers.push(crate::link::Peer { name: "pc".into(), kind: "desktop".into(), public: crate::link::hex(&pc.public_key()), addrs: vec!["100.64.0.7:47610".into()], perms: perms.clone() });
+        peers.peers.push(crate::link::Peer { name: "phone".into(), kind: "phone".into(), public: crate::link::hex(&phone.public_key()), addrs: vec![], perms });
+        peers.save().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let daemon = listener.local_addr().unwrap();
+        let mut config = Config::default();
+        config.brain.url = Some("http://127.0.0.1:9".into());
+        config.daemon.learn = false;
+        config.daemon.tasks = false;
+        let config = Arc::new(config);
+        let brain = Arc::new(Mutex::new(Brain::new(config.brain.clone())));
+        std::thread::spawn(move || accept_remote(listener, pc, brain, config, Clients::default(), Arc::new(Mutex::new(None))));
+        // A stand-in for tailscaled's SOCKS5 proxy: hands back where it was asked to go, and takes it to the daemon.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let (asked_tx, asked) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut c, _) = proxy.accept().unwrap();
+            let mut b = [0u8; 3];
+            c.read_exact(&mut b).unwrap();
+            c.write_all(&[5, 0]).unwrap();
+            let mut req = [0u8; 10];
+            c.read_exact(&mut req).unwrap();
+            asked_tx.send(format!("{}.{}.{}.{}:{}", req[4], req[5], req[6], req[7], u16::from_be_bytes([req[8], req[9]]))).unwrap();
+            c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let d = std::net::TcpStream::connect(daemon).unwrap();
+            let (mut c2, mut d2) = (c.try_clone().unwrap(), d.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut c2, &mut d2));
+            let (mut c, mut d) = (c, d);
+            let _ = std::io::copy(&mut d, &mut c);
+        });
+        // A closed port first: nothing listening there isn't the error that is reported.
+        unsafe { std::env::set_var("OJP_LINK_PROXY", format!("127.0.0.1:1,{proxy_addr}")) };
+        let conn = Connection::remote("pc", daemon.port());
+        unsafe { std::env::remove_var("OJP_LINK_PROXY") };
+        let mut conn = conn.unwrap();
+        assert_eq!(asked.recv().unwrap(), format!("100.64.0.7:{}", daemon.port()));
+        assert!(matches!(conn.recv().unwrap(), Some(DaemonMsg::Hello { .. })));
+        conn.send(&ClientMsg::Status).unwrap();
+        assert!(matches!(conn.recv().unwrap(), Some(DaemonMsg::Status { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vpn_addresses_are_recognized() {
+        let vpn = |a: &str| crate::link::net::is_vpn(&a.parse().unwrap());
+        assert!(vpn("100.80.153.89") && vpn("100.127.0.1") && vpn("fd7a:115c:a1e0::8039:995a"));
+        assert!(!vpn("100.128.0.1") && !vpn("192.168.4.32") && !vpn("100.63.0.1") && !vpn("fe80::1"));
     }
 
     #[test]

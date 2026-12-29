@@ -237,20 +237,44 @@ permission (`daemon` in `peers.json`) is only given by `ojpd --pair`, not by pai
 ### Away from home
 
 The phone reaches the computer through a VPN that both are on, such as Tailscale or Netbird (each has a
-free plan; ojpd needs nothing from them but the address). Nothing has to be opened on the router.
+free plan; ojpd needs nothing from them but the address). Nothing has to be opened on the router. On the
+phone there are three ways to run it:
 
-1. Install the VPN on the computer and on each phone, signed in to the same account, and turn it on.
-2. Open the app once while the phone can reach the computer (at home, or with the VPN on). Every time
+- **The VPN app.** Simplest, but Android runs one VPN at a time, so it can't run beside another VPN app.
+- **Rooted: the command-line client as root** (in Termux: `su -c "netbird up"`, or `tailscaled` likewise).
+  It makes a real network interface (`wt0`, `tailscale0`) without taking the VPN slot, and the app uses the
+  100.x address directly. Android routes each app's traffic by its own rules, though, and may leave an
+  interface it didn't make out of them. Check from Termux as the normal user (not root):
+  `nc -zv <computer's 100.x address> 47610`. If that fails while `su -c "nc -zv ..."` works, add a rule
+  that sends VPN addresses to the table the client put its routes in (find it with
+  `su -c "ip route show table all" | grep 100.`):
+  `su -c "ip rule add to 100.64.0.0/10 lookup <table> pref 5000"`. The rule is gone after a reboot, so put
+  it where the client is started.
+- **No root, no VPN slot: userspace mode in Termux.** The client runs as a plain program and offers a
+  SOCKS5 proxy on the phone instead of a network interface; the app sends its connection through that
+  proxy by itself when it listens on port 1055 or 1080 (other ports: `OJP_LINK_PROXY=127.0.0.1:PORT`).
+  - Tailscale: `tailscaled --tun=userspace-networking --socks5-server=localhost:1055` (with `--state` and
+    `--socket` somewhere in Termux's own folder), then `tailscale up`.
+  - Netbird: its netstack mode (`NB_USE_NETSTACK_MODE=true`) offers SOCKS5, on port 1080 unless
+    `NB_SOCKS5_LISTENER_PORT` says otherwise; check Netbird's documentation for your version.
+  - Termux has to keep running: give it the wake lock (`termux-wake-lock`) and leave it out of battery
+    optimization.
+
+(Shizuku can't do this: it runs as Android's shell user, which isn't allowed to make network interfaces.
+Userspace mode needs no special rights at all.)
+
+Then:
+
+1. Open the app once while the phone can reach the computer (at home, or with the VPN on). Every time
    a phone connects, ojpd tells it every address the computer has right now (home network and VPN), and
    the phone keeps them with the pairing, so it doesn't have to be paired again.
-3. From then on the app tries all of them at once and uses whichever answers: the home address at home,
-   the VPN one elsewhere. When the phone changes networks, the old connection is noticed as gone within
+2. From then on the app tries all of them at once (VPN addresses also through a proxy, if one listens)
+   and uses whichever answers. When the phone changes networks, a broken connection is noticed within
    about a minute and a new one is made.
 
 - The VPN only carries the link, which is encrypted already and lets in no device that wasn't paired
   with `ojpd --pair`.
 - A firewall on the computer has to let port 47610 in on the VPN's network (`tailscale0`, `wt0`).
-- Android lets one VPN run at a time, so Tailscale or Netbird can't run beside another VPN app.
 - Notifications don't need any of this: they come through the phone's UnifiedPush distributor.
 
 ### Chats on every device

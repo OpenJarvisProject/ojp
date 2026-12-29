@@ -44,6 +44,72 @@ pub fn local_ips() -> Vec<Ipv4Addr> {
         .collect()
 }
 
+/// An address on a VPN such as Tailscale or Netbird (100.64.0.0/10, or Tailscale's fd7a:115c:a1e0::/48).
+pub fn is_vpn(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64,
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// SOCKS5 proxies on this device that a VPN running as a plain program may offer: `OJP_LINK_PROXY`
+/// ("127.0.0.1:1055", several separated by commas), else the usual ports 1055 (Tailscale's examples)
+/// and 1080.
+pub fn proxies() -> Vec<SocketAddr> {
+    match std::env::var("OJP_LINK_PROXY") {
+        Ok(list) => list.split(',').filter_map(|p| p.trim().parse().ok()).collect(),
+        Err(_) => vec![SocketAddr::from(([127, 0, 0, 1], 1055)), SocketAddr::from(([127, 0, 0, 1], 1080))],
+    }
+}
+
+/// A TCP connection to `target` through the SOCKS5 proxy at `proxy` (no password, RFC 1928).
+pub fn socks5(proxy: SocketAddr, target: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+    use std::io::{Error, ErrorKind, Read, Write};
+    let mut s = TcpStream::connect_timeout(&proxy, timeout)?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+    s.write_all(&[5, 1, 0])?;
+    let mut reply = [0u8; 2];
+    s.read_exact(&mut reply)?;
+    if reply != [5, 0] {
+        return Err(Error::new(ErrorKind::Other, "the proxy wants a password, or isn't SOCKS5"));
+    }
+    let mut ask = vec![5, 1, 0];
+    match target.ip() {
+        IpAddr::V4(ip) => {
+            ask.push(1);
+            ask.extend(ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            ask.push(4);
+            ask.extend(ip.octets());
+        }
+    }
+    ask.extend(target.port().to_be_bytes());
+    s.write_all(&ask)?;
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head)?;
+    if head[1] != 0 {
+        return Err(Error::new(ErrorKind::Other, format!("the proxy couldn't reach {target} (SOCKS5 error {})", head[1])));
+    }
+    // The address the proxy used, which isn't needed.
+    let rest = match head[3] {
+        1 => 4 + 2,
+        4 => 16 + 2,
+        3 => {
+            let mut n = [0u8; 1];
+            s.read_exact(&mut n)?;
+            n[0] as usize + 2
+        }
+        _ => return Err(Error::new(ErrorKind::Other, "the proxy answered strangely")),
+    };
+    let mut skip = vec![0u8; rest];
+    s.read_exact(&mut skip)?;
+    s.set_read_timeout(None)?;
+    s.set_write_timeout(None)?;
+    Ok(s)
+}
+
 /// Devices on the local network that accept connections on one of `ports`. This works where
 /// multicast discovery doesn't (another program holding the mDNS port, a locked-down Wi-Fi).
 /// It only looks at this device's own /24 on each real network interface, and only at the given ports.
