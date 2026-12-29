@@ -105,6 +105,10 @@ pub enum DaemonMsg {
         version: String,
         #[serde(default)]
         features: Vec<String>,
+        /// To a client on another device: every address this computer has right now (home network, VPN such
+        /// as Tailscale or Netbird), so it can still reach it from elsewhere. Kept with the pairing.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ips: Vec<String>,
     },
     /// Reply text as it is written.
     Text { text: String },
@@ -720,7 +724,8 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
             }
         });
     }
-    send(&out, &DaemonMsg::Hello { name: config.persona.name.clone(), version: env!("CARGO_PKG_VERSION").into(), features: FEATURES.iter().map(|f| f.to_string()).collect() })?;
+    let ips = if peer.is_some() { crate::link::net::local_ips().iter().map(|ip| ip.to_string()).collect() } else { Vec::new() };
+    send(&out, &DaemonMsg::Hello { name: config.persona.name.clone(), version: env!("CARGO_PKG_VERSION").into(), features: FEATURES.iter().map(|f| f.to_string()).collect(), ips })?;
     if config.daemon.tasks && let Some(news) = crate::tasks::news() {
         send(&out, &DaemonMsg::Event { kind: "task".into(), text: news })?;
     }
@@ -1223,24 +1228,47 @@ impl Connection {
                 hosts.push(addr.ip());
             }
         }
-        let mut last = anyhow::anyhow!("no known address for {device}");
-        for ip in hosts {
-            let addr = std::net::SocketAddr::new(ip, port);
-            let attempt = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-                .map_err(anyhow::Error::from)
-                .and_then(|s| Channel::initiate(s, &me.private_key()))
-                .and_then(|ch| if ch.remote == want { Ok(ch) } else { anyhow::bail!("a different device answered at {addr}") });
+        if hosts.is_empty() {
+            anyhow::bail!("no known address for {device}");
+        }
+        // All at once: away from home the home-network address only times out, and the VPN one answers.
+        let (tx, rx) = std::sync::mpsc::channel();
+        for ip in hosts.iter().copied() {
+            let (tx, key) = (tx.clone(), me.private_key());
+            let want = want.clone();
+            std::thread::spawn(move || {
+                let addr = std::net::SocketAddr::new(ip, port);
+                let attempt = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+                    .map_err(anyhow::Error::from)
+                    .and_then(|s| Channel::initiate(s, &key))
+                    .and_then(|ch| if ch.remote == want { Ok(ch) } else { anyhow::bail!("a different device answered at {addr}") });
+                let _ = tx.send(attempt.map_err(|e| e.context(format!("trying {addr}"))));
+            });
+        }
+        drop(tx);
+        let mut last = anyhow::anyhow!("no answer");
+        for attempt in rx {
             match attempt {
-                Ok(ch) => {
+                Ok(mut ch) => {
+                    ch.set_timeout(Some(Duration::from_secs(20)))?;
+                    // The first line is the daemon's hello, with where it can be reached now: kept for next time.
+                    let first = match ch.recv()? {
+                        Some(crate::link::Msg::Daemon { line }) => line,
+                        _ => anyhow::bail!("{device} hung up"),
+                    };
+                    if let Ok(DaemonMsg::Hello { ips, .. }) = serde_json::from_str::<DaemonMsg>(&first) {
+                        keep_addresses(&peer.public, &ips, port);
+                    }
                     ch.set_timeout(None)?;
-                    let (local, bridge) = UnixStream::pair()?;
+                    let (local, mut bridge) = UnixStream::pair()?;
+                    bridge.write_all(format!("{first}\n").as_bytes())?;
                     std::thread::spawn(move || bridge_channel(ch, bridge));
                     return Ok(Connection { writer: local.try_clone()?, reader: BufReader::new(local) });
                 }
-                Err(e) => last = e.context(format!("trying {addr}")),
+                Err(e) => last = e,
             }
         }
-        Err(last.context(format!("couldn't reach ojpd on {device} (is `[daemon] remote = true` set there?)")))
+        Err(last.context(format!("couldn't reach ojpd on {device} (is `[daemon] remote = true` set there? Away from home it is reached through a VPN such as Tailscale or Netbird, on both devices)")))
     }
 
     /// Pair with a device running `ojpd --pair`, entering the code it shows. `addr` is its address
@@ -1269,6 +1297,34 @@ impl Connection {
     /// Another handle on the same connection for sending (e.g. a Stop from another thread).
     pub fn sender(&self) -> Result<UnixStream> {
         Ok(self.writer.try_clone()?)
+    }
+}
+
+/// Add the addresses a paired device gave (`ips`, reached on `port`) to the ones kept for it: new ones after
+/// the known ones, at most 8, one per address.
+fn keep_addresses(public: &str, ips: &[String], port: u16) {
+    let mut peers = crate::link::Peers::load();
+    let Some(p) = peers.peers.iter_mut().find(|p| p.public == public) else { return };
+    let before = p.addrs.clone();
+    for ip in ips {
+        let Ok(ip) = ip.parse::<std::net::IpAddr>() else { continue };
+        if !p.addrs.iter().any(|a| a.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip() == ip)) {
+            p.addrs.push(std::net::SocketAddr::new(ip, port).to_string());
+        }
+    }
+    // The oldest go first when there are too many, but never all the ones that were just given.
+    while p.addrs.len() > 8 {
+        match p.addrs.iter().position(|a| !ips.iter().any(|ip| a.starts_with(&format!("{ip}:")))) {
+            Some(i) => {
+                p.addrs.remove(i);
+            }
+            None => {
+                p.addrs.remove(0);
+            }
+        }
+    }
+    if p.addrs != before {
+        let _ = peers.save();
     }
 }
 
@@ -1466,6 +1522,46 @@ mod tests {
             }
         });
         (url, rx)
+    }
+
+    #[test]
+    fn a_phone_learns_where_the_computer_is_and_tries_everywhere_at_once() {
+        let _g = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("ojpd-away-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // SAFETY: every test that sets OJP_LINK_DIR holds TEST_ENV.
+        unsafe { std::env::set_var("OJP_LINK_DIR", &dir) };
+        // Both ends share the folder here: the phone's own identity, and each side's pairing with the other.
+        let phone = crate::link::Identity::load_or_create().unwrap();
+        let pc = crate::link::Identity::generate("pc", "desktop").unwrap();
+        let perms = crate::link::Perms { daemon: true, ..Default::default() };
+        let mut peers = crate::link::Peers::default();
+        // Paired at home before there was a VPN: an address that no longer answers, and this one.
+        peers.peers.push(crate::link::Peer { name: "pc".into(), kind: "desktop".into(), public: crate::link::hex(&pc.public_key()), addrs: vec!["10.255.255.1:47610".into(), "127.0.0.1:47610".into()], perms: perms.clone() });
+        peers.peers.push(crate::link::Peer { name: "phone".into(), kind: "phone".into(), public: crate::link::hex(&phone.public_key()), addrs: vec![], perms });
+        peers.save().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = Config::default();
+        config.brain.url = Some("http://127.0.0.1:9".into());
+        config.daemon.learn = false;
+        config.daemon.tasks = false;
+        let config = Arc::new(config);
+        let brain = Arc::new(Mutex::new(Brain::new(config.brain.clone())));
+        std::thread::spawn(move || accept_remote(listener, pc, brain, config, Clients::default(), Arc::new(Mutex::new(None))));
+        let started = std::time::Instant::now();
+        let mut conn = Connection::remote("pc", port).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "the dead address isn't waited for: {:?}", started.elapsed());
+        let Some(DaemonMsg::Hello { ips, .. }) = conn.recv().unwrap() else { panic!("no hello") };
+        assert_eq!(ips, crate::link::net::local_ips().iter().map(|ip| ip.to_string()).collect::<Vec<_>>());
+        let kept = crate::link::Peers::load().by_name("pc").unwrap().addrs.clone();
+        assert_eq!(kept[..2], ["10.255.255.1:47610", "127.0.0.1:47610"]);
+        for ip in &ips {
+            assert!(kept.contains(&format!("{ip}:{port}")), "{ip} in {kept:?}");
+        }
+        conn.send(&ClientMsg::Status).unwrap();
+        assert!(matches!(conn.recv().unwrap(), Some(DaemonMsg::Status { .. })), "the rest goes through as before");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

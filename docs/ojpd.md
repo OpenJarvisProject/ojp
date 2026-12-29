@@ -234,6 +234,25 @@ for pairing (Noise XX: each device proves its own key; nothing else gets in).
 `ojpd --devices` lists the devices that may use it; `ojpd --unpair <name>` takes that away. The
 permission (`daemon` in `peers.json`) is only given by `ojpd --pair`, not by pairing the apps.
 
+### Away from home
+
+The phone reaches the computer through a VPN that both are on, such as Tailscale or Netbird (each has a
+free plan; ojpd needs nothing from them but the address). Nothing has to be opened on the router.
+
+1. Install the VPN on the computer and on each phone, signed in to the same account, and turn it on.
+2. Open the app once while the phone can reach the computer (at home, or with the VPN on). Every time
+   a phone connects, ojpd tells it every address the computer has right now (home network and VPN), and
+   the phone keeps them with the pairing, so it doesn't have to be paired again.
+3. From then on the app tries all of them at once and uses whichever answers: the home address at home,
+   the VPN one elsewhere. When the phone changes networks, the old connection is noticed as gone within
+   about a minute and a new one is made.
+
+- The VPN only carries the link, which is encrypted already and lets in no device that wasn't paired
+  with `ojpd --pair`.
+- A firewall on the computer has to let port 47610 in on the VPN's network (`tailscale0`, `wt0`).
+- Android lets one VPN run at a time, so Tailscale or Netbird can't run beside another VPN app.
+- Notifications don't need any of this: they come through the phone's UnifiedPush distributor.
+
 ### Chats on every device
 
 ojpd keeps the chats (`<data dir>/ojp/chats/`, one file per chat, readable by your user only), and
