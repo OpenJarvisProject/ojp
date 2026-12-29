@@ -885,13 +885,28 @@ component ChatPage inherits Rectangle {
         // Commands that fit what is typed, as in the Claude app.
         if Chat.suggestions.length > 0: Rectangle {
             vertical-stretch: 0;
-            height: suggested.preferred-height;
+            // At most a third of the window, scrolling past that: the box to type in always stays in view.
+            height: min(suggested.preferred-height, max(40px, root.height / 3));
+            clip: true;
+            // The one Up and Down chose stays in view.
+            property <int> chosen: Chat.suggestion;
+            changed chosen => {
+                if (4px + self.chosen * 36px < -fits.content-y) {
+                    fits.content-y = -(4px + self.chosen * 36px);
+                } else if (4px + (self.chosen + 1) * 36px > -fits.content-y + fits.height) {
+                    fits.content-y = -(4px + (self.chosen + 1) * 36px - fits.height);
+                }
+            }
+            fits := Flickable {
+            content-width: self.width;
+            content-height: suggested.preferred-height;
             suggested := VerticalLayout {
+                width: fits.width;
                 padding-left: root.side;
                 padding-right: root.side;
                 padding-top: 4px;
                 for s[i] in Chat.suggestions: Rectangle {
-                    height: max(36px, row.preferred-height);
+                    height: 36px;
                     border-radius: 8px;
                     background: i == Chat.suggestion ? Palette.control-background : (touch.has-hover ? Palette.alternate-background : transparent);
                     row := HorizontalLayout {
@@ -922,6 +937,7 @@ component ChatPage inherits Rectangle {
                     }
                     touch := TouchArea { clicked => { root.pick(s.fill); } }
                 }
+            }
             }
         }
 
