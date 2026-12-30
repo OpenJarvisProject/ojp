@@ -225,6 +225,7 @@ impl Brain {
         if std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], self.config.port)), Duration::from_millis(300)).is_ok() {
             bail!("port {} is already used by another program (another ojpd or llama-server?); stop it or set a different [brain] port", self.config.port);
         }
+        let log_from = std::fs::metadata(log_path()).map_or(0, |m| m.len());
         let child = self.spawn(&tier)?;
         self.running = Some(Running { child, tier: index, vram_mb: None, primed: None });
         let started = Instant::now();
@@ -240,7 +241,9 @@ impl Brain {
                 && let Ok(Some(status)) = r.child.try_wait()
             {
                 self.running = None;
-                return Ok(Some(format!("the {} model server stopped while loading ({status}); see {}", tier.name, log_path().display())));
+                let said = std::fs::read(log_path()).map(|all| crash_lines(&String::from_utf8_lossy(all.get(log_from as usize..).unwrap_or_default()))).unwrap_or_default();
+                let said = if said.is_empty() { String::new() } else { format!(": {said}") };
+                return Ok(Some(format!("the {} model server stopped while loading ({status}{said}); see {}", tier.name, log_path().display())));
             }
             if started.elapsed() > Duration::from_secs(180) {
                 self.unload();
@@ -588,6 +591,25 @@ fn spawn_tied(cmd: Command) -> std::io::Result<Child> {
 }
 
 /// Where llama-server's own output goes.
+/// What a server that crashed said about it: its last warnings and errors, and whatever it printed
+/// outside its own log format (an assertion, an uncaught exception), not its ordinary progress lines.
+fn crash_lines(log: &str) -> String {
+    let worth = |l: &&str| {
+        let l = l.trim();
+        if l.is_empty() {
+            return false;
+        }
+        // "0.13.387.802 I cmn  init: ..." : time, then the level.
+        match l.split_once(' ') {
+            Some((time, rest)) if time.bytes().all(|b| b.is_ascii_digit() || b == b'.') && time.contains('.') => rest.starts_with("E ") || (rest.starts_with("W ") && !rest.contains("control-looking token")),
+            _ => true,
+        }
+    };
+    let lines: Vec<&str> = log.lines().filter(worth).collect();
+    let last: Vec<String> = lines[lines.len().saturating_sub(4)..].iter().map(|l| l.trim().chars().take(240).collect()).collect();
+    last.join(" / ")
+}
+
 pub fn log_path() -> std::path::PathBuf {
     let (_, data) = crate::config::desktop_paths();
     let _ = std::fs::create_dir_all(&data);
@@ -672,6 +694,13 @@ mod tests {
 
     fn tier(name: &str, need: u64) -> BrainTier {
         BrainTier { name: name.into(), min_free_vram_mb: need, ..Default::default() }
+    }
+
+    #[test]
+    fn a_crash_is_explained_by_what_the_server_said() {
+        let log = "0.00.100.000 I main: loading\n0.01.054.706 W load: control-looking token: 128247 '</s>' was not control-type\n0.02.000.000 E ggml_vulkan: Device memory allocation of size 4000000000 failed.\n/src/ggml-vulkan.cpp:123: GGML_ASSERT(buf) failed\n\n0.02.100.000 I srv  still going\n";
+        assert_eq!(crash_lines(log), "0.02.000.000 E ggml_vulkan: Device memory allocation of size 4000000000 failed. / /src/ggml-vulkan.cpp:123: GGML_ASSERT(buf) failed");
+        assert_eq!(crash_lines("0.00.100.000 I main: loading\n"), "");
     }
 
     #[test]
