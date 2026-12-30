@@ -553,7 +553,7 @@ pub fn start_agent() -> Result<String> {
     // saves as it finds the computer again).
     let key: String = format!("{} {}", env!("CARGO_PKG_VERSION"), peers.peers.iter().map(|p| format!("{}={}", p.name, p.public)).collect::<Vec<_>>().join(","));
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-    let script = format!(
+    let script = |lib: &str| format!(
         r#"D={dir}; umask 077; mkdir -p $D/link || exit 1
 pid=$(cat $D/pid 2>/dev/null); alive=; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=1
 if [ -n "$alive" ] && [ "$(cat $D/key 2>/dev/null)" = {key} ]; then echo running; exit 0; fi
@@ -568,13 +568,18 @@ echo started"#,
         key = quote(&key),
         identity = b64(&identity),
         peers = b64(&peers_file),
-        lib = quote(&lib),
+        lib = quote(lib),
     );
-    shell(&script)
+    let started = shell(&script(&lib))?;
+    // Kept for after a restart or an update: the app starts it again then through Shizuku, without being
+    // opened (its libraries' folder is filled in at that time: it changes with each update).
+    let _ = call("agent_boot", &script("@LIB@"));
+    Ok(started)
 }
 
 /// Stop the helper and remove its copy of the pairing keys.
 pub fn stop_agent() -> Result<()> {
+    let _ = call("agent_boot", "");
     shell(&format!("D={AGENT_DIR}; pid=$(cat $D/pid 2>/dev/null); [ -n \"$pid\" ] && kill \"$pid\" 2>/dev/null; rm -rf $D; true"))?;
     Ok(())
 }
@@ -584,7 +589,7 @@ pub fn agent_status() -> String {
     let out = shell(&format!("D={AGENT_DIR}; pid=$(cat $D/pid 2>/dev/null); [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null && echo alive; cat $D/status 2>/dev/null"));
     match out {
         Err(_) => "Needs Shizuku.".into(),
-        Ok(out) if !out.starts_with("alive") => "Not running (it stops when the phone restarts: opening the app starts it again).".into(),
+        Ok(out) if !out.starts_with("alive") => "Not running (after a restart it starts again once Shizuku is running; opening the app starts it too).".into(),
         Ok(out) => {
             let status = out.lines().nth(1).and_then(|l| l.split_once('\t')).map_or("starting", |(_, s)| s);
             format!("Running: {status}.")

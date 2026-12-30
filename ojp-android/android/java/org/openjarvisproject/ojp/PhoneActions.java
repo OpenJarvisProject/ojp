@@ -63,6 +63,9 @@ public final class PhoneActions {
             public void onActivityDestroyed(Activity x) {}
         });
         if (keepAlive(a)) startKeepAlive(a);
+        // Replies, questions and reminders come as notifications (from the computer, through UnifiedPush) even
+        // with nothing of the app running: ask once for the right to show them.
+        askNotifications();
     }
 
     private static volatile boolean visible = true;
@@ -71,9 +74,10 @@ public final class PhoneActions {
         return c.getSharedPreferences("ojp", Context.MODE_PRIVATE);
     }
 
-    /** Whether the background service is switched on (it is, until the user turns it off). */
+    /** Whether the background service is switched on. Off unless the user turns it on: the computer's
+     *  notifications and the Shizuku helper do without it. */
     static boolean keepAlive(Context c) {
-        return prefs(c).getBoolean("keep_alive", true);
+        return prefs(c).getBoolean("keep_alive", false);
     }
 
     static void setKeepAlive(Context c, boolean on) {
@@ -239,6 +243,8 @@ public final class PhoneActions {
             }
             case "shell":
                 return ShizukuBridge.run(arg);
+            case "agent_boot":
+                return AgentBoot.keep(ctx(), arg);
             default:
                 throw new Exception("unknown action " + method);
         }

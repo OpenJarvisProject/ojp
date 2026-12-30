@@ -49,7 +49,8 @@ apart by `cpu_capacity` (else max frequency); on a computer it is off unless `OJ
 log as `[cpu] Fast|Polite: cores ..., threads N` (logcat tag RustStdoutStderr). A coming "do it ASAP" request would simply
 not be marked background.
 
-**Running in the background:** Settings > Phone control > *Keep running in the background* (on by default) starts a
+**Running in the background:** Settings > Phone control > *Keep running in the background* (off by default since
+0.1.0-dev.17: with a computer, its UnifiedPush notifications and the Shizuku helper below need nothing of the app running) starts a
 foreground service (`KeepAliveService`, type `specialUse`, one silent low-priority notification with a Stop button).
 The Back button at the top of the app then moves the app to the background instead of closing it, so the loaded model
 stays in memory and reopening is instant; replies keep being written with the screen off (a partial wake lock is held
@@ -76,8 +77,11 @@ computer ("set my phone's brightness to 30%"), the computer's assistant uses the
 
 While the app runs, the app lends them. With Shizuku, a helper does it also while the app is closed:
 `ojp-agent`, a small program shipped in the APK as `libojp_agent.so`. The app starts it through Shizuku with
-adb's rights, in a session of its own, so it lives on when Android closes the app, until the phone restarts
-(opening the app starts it again). It copies itself and the phone's pairing files to
+adb's rights, in a session of its own, so it lives on when Android closes the app. After a restart or an
+update the app's `AgentBoot` receiver starts it again through Shizuku without the app being opened (no
+activity, no service, no notification): the app keeps the start script in its own files while the helper is
+switched on, and tries every minute for 15 minutes in case Shizuku comes up later (Shizuku started over
+wireless debugging has to be started by hand after a restart; with root it starts by itself). It copies itself and the phone's pairing files to
 `/data/local/tmp/ojp-agent` (0700: only adb and root can read it) and writes `status` there. It is only
 restarted when the app's version or the pairing changed. It lends what works from a shell: brightness,
 Wi-Fi, Bluetooth, airplane mode, volume, media keys, apps, alarms, screenshots, look-ups. Not the flashlight

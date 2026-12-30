@@ -1648,7 +1648,7 @@ component SettingsPage inherits Rectangle {
                     Text { text: "Phone control"; font-weight: 700; color: Palette.accent-background; }
                     SettingRow {
                         title: "Keep running in the background";
-                        description: "Leaving the app with Back keeps it, and the loaded model, running behind one quiet notification. You get a notification when a reply finishes while you are away.";
+                        description: "Only for this phone's own model: leaving the app with Back keeps it, and the loaded model, running behind one quiet notification. Not needed with your computer: its notifications and the helper below work with the app closed.";
                         checked <=> Settings.keep-alive;
                         toggled => { Settings.keep-alive-changed(); }
                     }
@@ -1672,7 +1672,7 @@ component SettingsPage inherits Rectangle {
                     }
                     SettingRow {
                         title: "Computer can use this phone when the app is closed";
-                        description: "With Shizuku, a small helper keeps the phone reachable by your computer, so asking there (\"set my phone's brightness to 30%\") works without this app running. It stops when the phone restarts; opening the app starts it again. " + Settings.phone-agent-text;
+                        description: "With Shizuku, a small helper keeps the phone reachable by your computer, so asking there (\"set my phone's brightness to 30%\") works without this app running and without a notification. After a restart it starts again by itself once Shizuku is running. " + Settings.phone-agent-text;
                         checked <=> Settings.phone-agent;
                         toggled => { Settings.phone-agent-changed(); }
                     }

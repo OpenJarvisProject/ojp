@@ -12,6 +12,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Alarms in the clock app, and reading the network, without Shizuku. -->
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -88,6 +89,13 @@
                 android:value="Keeps the on-device assistant model loaded so it answers quickly" />
         </service>
         <receiver android:name=".ReminderReceiver" android:exported="false" />
+        <!-- Starts the phone helper again through Shizuku after a restart or an update (when it is switched on). -->
+        <receiver android:name=".AgentBoot" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <!-- Notifications from the computer, delivered by the user's UnifiedPush distributor. Exported so
              the distributor can reach it; only broadcasts with this app's token that decrypt with its keys count. -->
         <receiver android:name=".PushReceiver" android:exported="true">
