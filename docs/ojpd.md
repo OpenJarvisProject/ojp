@@ -206,7 +206,9 @@ The model server's own output goes to `~/.local/share/ojp/llama-server.log`.
 
 On by default (`[brain] game_mode`). Every 5 seconds ojpd looks for a running game: Steam games
 are found by themselves (Steam starts each one through `reaper SteamLaunch AppId=...`; the name
-comes from its `steamapps/common` folder), and `game_processes = ["Minecraft", ...]` adds others.
+comes from its `steamapps/common` folder), so is Minecraft (by what Java is told to run, from the
+official launcher, Prism, MultiMC, Fabric or Quilt), and `game_processes = ["SomeGame", ...]` adds
+others.
 
 - When a game starts, a model on the graphics card is unloaded at once. The next request loads
   whichever tier fits in what the game left free (the 4B beside a light game, the CPU tier beside a

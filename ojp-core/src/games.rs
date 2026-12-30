@@ -39,11 +39,31 @@ fn game_from_args(args: &[String], extra: &[String]) -> Option<String> {
         }
         return Some(steam_name(args, app).unwrap_or_else(|| format!("Steam game {app}")));
     }
+    if program.starts_with("java") && plays_minecraft(args) {
+        return Some("Minecraft".into());
+    }
     // The program itself. What it was given only counts for programs that run others: an editor with
     // "Minecraft notes.txt" open is not a game.
     let runs_others = ["java", "wine", "python", "mono", "dotnet", "proton", "gamescope", "umu-run", "flatpak", "bwrap"].iter().any(|p| program.starts_with(p));
     let line = if runs_others { args.join(" ") } else { first.clone() };
     extra.iter().filter(|e| !e.trim().is_empty()).find(|e| line.contains(e.as_str())).map(|e| e.to_string())
+}
+
+/// Minecraft is Java, started by one of many launchers: known by what Java is told to run. The
+/// launcher on its own (picking a version, logging in) isn't the game, and neither is a server.
+fn plays_minecraft(args: &[String]) -> bool {
+    const SIGNS: [&str; 7] = [
+        "net.minecraft.client.main.Main",
+        "-Dminecraft.launcher.brand",
+        "--assetIndex",
+        // Fabric, Quilt (both start the game through their own class)
+        "fabricmc.loader.impl.launch.knot.KnotClient",
+        "quiltmc.loader.impl.launch.knot.KnotClient",
+        // Prism Launcher and MultiMC hand the rest over afterwards, not on the command line
+        "org.prismlauncher.EntryPoint",
+        "org.multimc.EntryPoint",
+    ];
+    args.iter().any(|a| SIGNS.iter().any(|s| a.contains(s)))
 }
 
 /// A Steam game's name: from Steam's own record of it, else from its folder (steamapps/common/<Name>/...).
@@ -83,6 +103,22 @@ mod tests {
         assert_eq!(game_from_args(&args("/usr/bin/steam|-silent"), &[]), None);
         assert_eq!(game_from_args(&args("/x/reaper|SteamLaunch|AppId=0"), &[]), None);
         assert_eq!(game_from_args(&args("/usr/bin/firefox"), &[]), None);
+    }
+
+    #[test]
+    fn minecraft_is_found_without_being_named() {
+        let mc = Some("Minecraft".to_string());
+        let a = args("/usr/lib/jvm/java-21/bin/java|-Xmx4G|-Dminecraft.launcher.brand=minecraft-launcher|-cp|x.jar|net.minecraft.client.main.Main|--gameDir|/h/.minecraft");
+        assert_eq!(game_from_args(&a, &[]), mc);
+        let a = args("/h/.local/share/PrismLauncher/java/bin/java|-Xmx4G|-cp|NewLaunch.jar|org.prismlauncher.EntryPoint");
+        assert_eq!(game_from_args(&a, &[]), mc);
+        let a = args("java|-cp|y.jar|net.fabricmc.loader.impl.launch.knot.KnotClient|--assetIndex|17");
+        assert_eq!(game_from_args(&a, &[]), mc);
+        // The launcher, a server, or Java doing something else are not playing it.
+        assert_eq!(game_from_args(&args("/usr/bin/prismlauncher"), &[]), None);
+        assert_eq!(game_from_args(&args("java|-jar|server.jar|nogui"), &[]), None);
+        assert_eq!(game_from_args(&args("java|-jar|tool.jar"), &[]), None);
+        assert_eq!(game_from_args(&args("/usr/bin/kate|net.minecraft.client.main.Main"), &[]), None);
     }
 
     #[test]
