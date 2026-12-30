@@ -813,7 +813,7 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                 let started = std::time::Instant::now();
                 if saved.on {
                     saved.before_turn(&store, &mut agent);
-                    saved.add(&store, &out, clients, vec![StoredMessage { from_user: true, text: text.clone(), meta: String::new() }]);
+                    saved.add(&store, &out, clients, vec![StoredMessage::new(true, text.clone(), "")]);
                 }
                 keep.store(saved.on, Ordering::Relaxed);
                 let mut meta = Vec::new();
@@ -845,7 +845,7 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                     meta.push(format!("{:.1} s", started.elapsed().as_secs_f32()));
                     let meta = meta.into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · ");
                     let text = reply.as_ref().map_or(String::new(), |t| t.clone());
-                    saved.add(&store, &out, clients, vec![StoredMessage { from_user: false, text, meta }]);
+                    saved.add(&store, &out, clients, vec![StoredMessage::new(false, text, meta)]);
                     saved.keep_summary(&store, &agent);
                 }
                 match reply {
@@ -1881,7 +1881,7 @@ mod tests {
                 _ => {}
             }
         };
-        let said = |user: bool, text: &str| StoredMessage { from_user: user, text: text.into(), meta: String::new() };
+        let said = |user: bool, text: &str| StoredMessage::new(user, text, "");
         write_msg(&mut writer, &ClientMsg::Note { messages: vec![said(true, "Run the phone check"), said(false, "Phone check: OK flashlight: turned on, then off")] }).unwrap();
         // Chats aren't kept on this connection, so there is no chat id.
         assert_eq!(until_done(), "");

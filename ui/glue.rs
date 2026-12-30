@@ -293,7 +293,7 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
     let start = {
         let (send, messages, weak) = (send.clone(), messages.clone(), ui.as_weak());
         Rc::new(move |text: slint::SharedString| {
-            messages.push(shown(Message { from_user: true, text: text.clone(), ..Default::default() }));
+            messages.push(shown(Message { from_user: true, text: text.clone(), time: stamp(ojp_core::reminders::now()), ..Default::default() }));
             messages.push(Message::default());
             if let Some(ui) = weak.upgrade() {
                 ui.global::<Chat>().set_busy(true);
@@ -396,6 +396,45 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
             let Some(mut m) = messages.row_data(index as usize).filter(|m| m.text.contains("||")) else { return };
             m.revealed = !m.revealed;
             messages.set_row_data(index as usize, shown(m));
+        }
+    });
+    // Picking messages to copy: held on a phone, right-click or Ctrl+click on a computer.
+    chat.on_select({
+        let weak = ui.as_weak();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let chat = ui.global::<Chat>();
+            let messages = chat.get_messages();
+            let Some(mut m) = messages.row_data(index as usize) else { return };
+            m.selected = !m.selected;
+            messages.set_row_data(index as usize, m);
+            let picked: Vec<Message> = messages.iter().filter(|m| m.selected).collect();
+            chat.set_selected_count(picked.len() as i32);
+            chat.set_selected_text(picked.first().map(|m| m.text.clone()).unwrap_or_default());
+        }
+    });
+    chat.on_clear_selection({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                unpick(&ui.global::<Chat>());
+            }
+        }
+    });
+    chat.on_copy_selected({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let chat = ui.global::<Chat>();
+            let picked: Vec<Message> = chat.get_messages().iter().filter(|m| m.selected).collect();
+            let text = picked_text(&picked, &chat.get_assistant_name());
+            unpick(&chat);
+            let note = match ojp_core::platform::copy_text(&text) {
+                Ok(()) if picked.len() == 1 => "Copied the message.".to_string(),
+                Ok(()) => format!("Copied {} messages.", picked.len()),
+                Err(e) => format!("Couldn't copy: {e:#}"),
+            };
+            chat.set_status(note.into());
         }
     });
     chat.on_draft_changed({
@@ -851,11 +890,44 @@ fn reply(text: &str, meta: &str) -> Message {
 }
 
 fn to_message(m: &StoredMessage) -> Message {
+    let time = stamp(m.at);
     if m.from_user {
-        shown(Message { from_user: true, text: m.text.as_str().into(), meta: m.meta.as_str().into(), ..Default::default() })
+        shown(Message { from_user: true, text: m.text.as_str().into(), meta: m.meta.as_str().into(), time, ..Default::default() })
     } else {
-        reply(&m.text, &m.meta)
+        Message { time, ..reply(&m.text, &m.meta) }
     }
+}
+
+/// Messages picked for copying as text: one is just its words; several say who said each, and when.
+fn picked_text(picked: &[Message], assistant: &str) -> String {
+    if let [one] = picked {
+        return one.text.to_string();
+    }
+    let said: Vec<String> = picked
+        .iter()
+        .map(|m| {
+            let who = if m.from_user { "You" } else { assistant };
+            let when = if m.time.is_empty() { String::new() } else { format!(" ({})", m.time) };
+            format!("{who}{when}: {}", m.text)
+        })
+        .collect();
+    said.join("\n\n")
+}
+
+fn unpick(chat: &Chat) {
+    let messages = chat.get_messages();
+    for i in 0..messages.row_count() {
+        if let Some(mut m) = messages.row_data(i).filter(|m| m.selected) {
+            m.selected = false;
+            messages.set_row_data(i, m);
+        }
+    }
+    chat.set_selected_count(0);
+}
+
+/// When a message was said, as shown beside it.
+fn stamp(at: u64) -> slint::SharedString {
+    ojp_core::when::stamp(at, ojp_core::reminders::now()).into()
 }
 
 /// Apply `edit` to the newest message (the reply being streamed), then
@@ -883,6 +955,17 @@ fn set_state(ui: &slint::Weak<AppWindow>, busy: bool, status: Option<String>) {
         chat.set_busy(busy);
         if !busy {
             chat.set_thinking(false);
+            // The reply just finished: its time is now.
+            let messages = chat.get_messages();
+            if let Some(last) = messages.row_count().checked_sub(1)
+                && let Some(mut m) = messages.row_data(last)
+                && !m.from_user
+                && m.time.is_empty()
+                && !m.text.is_empty()
+            {
+                m.time = stamp(ojp_core::reminders::now());
+                messages.set_row_data(last, m);
+            }
         }
         if let Some(status) = status {
             chat.set_status(status.into());
@@ -951,7 +1034,7 @@ fn chat_rows(store: &ChatStore, service: &mut Option<Service>) -> Vec<(String, S
 /// there, or they would be gone the next time the chat is shown from ojpd's copy (and the model wouldn't
 /// know of them).
 fn keep_said(chat: &mut StoredChat, store: &ChatStore, service: &mut Option<Service>, asked: String, answer: String, meta: &str) {
-    let said = vec![StoredMessage { from_user: true, text: asked, meta: String::new() }, StoredMessage { from_user: false, text: answer, meta: meta.into() }];
+    let said = vec![StoredMessage::new(true, asked, ""), StoredMessage::new(false, answer, meta)];
     chat.messages.extend(said.iter().cloned());
     chat.refresh_title();
     chat.touch();
@@ -981,6 +1064,7 @@ fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, list: Vec<(String, 
         let model = chat.get_messages();
         let model = model.as_any().downcast_ref::<VecModel<Message>>().expect("VecModel");
         model.set_vec(messages.iter().map(to_message).collect::<Vec<_>>());
+        chat.set_selected_count(0);
         chat.set_current_chat(id.into());
         chat.set_draft(draft.into());
         let list: Vec<ChatSummary> =
@@ -1778,6 +1862,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
             }
             Request::Ask(text) => {
                 let start = Instant::now();
+                let asked_at = ojp_core::reminders::now();
                 let mut meta = Vec::new();
                 ojp_core::model::clear_stop();
                 ojp_core::model::reset_stats();
@@ -1841,16 +1926,16 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 }
                 let meta = meta.join(" · ");
 
-                chat.messages.push(StoredMessage { from_user: true, text, meta: String::new() });
-                chat.messages.push(StoredMessage {
-                    from_user: false,
-                    text: match result {
+                chat.messages.push(StoredMessage { at: asked_at, ..StoredMessage::new(true, text, "") });
+                chat.messages.push(StoredMessage::new(
+                    false,
+                    match result {
                         Ok(text) => text,
                         Err(_) if stopped => "(stopped)".into(),
                         Err(_) => String::new(),
                     },
-                    meta: meta.clone(),
-                });
+                    meta.clone(),
+                ));
                 chat.refresh_title();
                 chat.touch();
                 // ojpd keeps the chat when it can (for every device); otherwise this device does.

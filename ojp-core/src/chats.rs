@@ -14,6 +14,20 @@ pub struct StoredMessage {
     /// The small grey line under a reply (route, timing).
     #[serde(default)]
     pub meta: String,
+    /// When it was said (Unix seconds); 0 in chats kept before this was.
+    #[serde(default, skip_serializing_if = "no_time")]
+    pub at: u64,
+}
+
+fn no_time(n: &u64) -> bool {
+    *n == 0
+}
+
+impl StoredMessage {
+    /// Said just now.
+    pub fn new(from_user: bool, text: impl Into<String>, meta: impl Into<String>) -> StoredMessage {
+        StoredMessage { from_user, text: text.into(), meta: meta.into(), at: crate::reminders::now() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -244,7 +258,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ojp-chats-sync-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = ChatStore::new(&dir);
-        let m = |u: bool, t: &str| StoredMessage { from_user: u, text: t.into(), meta: String::new() };
+        let m = |u: bool, t: &str| StoredMessage::new(u, t, "");
         let a = store.append(None, vec![m(true, "hello there")]).unwrap();
         let a = store.append(Some(&a.id), vec![m(false, "hi")]).unwrap();
         assert_eq!((a.messages.len(), a.title.as_str()), (2, "hello there"));
@@ -279,15 +293,15 @@ mod tests {
     fn transcript_has_every_message_and_its_grey_line() {
         let mut c = StoredChat::new();
         c.title = "Wi-Fi".into();
-        c.messages.push(StoredMessage { from_user: true, text: "hi".into(), meta: String::new() });
-        c.messages.push(StoredMessage { from_user: false, text: "hello".into(), meta: "tool: x · 2 s".into() });
+        c.messages.push(StoredMessage::new(true, "hi", ""));
+        c.messages.push(StoredMessage::new(false, "hello", "tool: x · 2 s"));
         assert_eq!(c.transcript("Jarvis"), "Wi-Fi\n\nYou: hi\n\nJarvis: hello\n(tool: x · 2 s)\n");
     }
 
     use super::*;
 
     fn msg(from_user: bool, text: &str) -> StoredMessage {
-        StoredMessage { from_user, text: text.into(), meta: String::new() }
+        StoredMessage::new(from_user, text, "")
     }
 
     #[test]

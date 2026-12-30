@@ -25,6 +25,10 @@ export struct Message {
     meta: string,
     // Its ||spoilers|| were tapped open.
     revealed: bool,
+    // When it was said ("14:05", "yesterday 09:12"); empty if not known.
+    time: string,
+    // Picked for copying (hold a message, or right-click / Ctrl+click it on a computer).
+    selected: bool,
 }
 
 // A task left for later (ojpd's /task), as shown in Settings.
@@ -88,6 +92,13 @@ export global Chat {
     in-out property <int> suggestion;
     // A message with ||spoilers|| was tapped: show or hide them.
     callback reveal(int);
+    // Messages picked for copying: how many, and the text of the one when it's only one.
+    in-out property <int> selected-count;
+    in-out property <string> selected-text;
+    // Pick or unpick one; copy what is picked (then nothing is); pick nothing.
+    callback select(int);
+    callback copy-selected();
+    callback clear-selection();
     callback stop();
     callback rename-chat(string, string);
     // One-line status under the header (models loaded, errors).
@@ -470,19 +481,28 @@ component Bubble inherits Rectangle {
     // The user's words sit in a tinted bubble; replies are plain text on the page, like a document; a line
     // with only the grey part (a notice) stands alone, quieter still.
     property <bool> note: !message.from-user && message.text == "";
+    // The grey line: when it was said, then the route and timing. A notice alone has no time.
+    property <string> line: message.text == "" || message.time == "" ? message.meta
+        : message.meta == "" ? message.time : message.time + " · " + message.meta;
     property <length> pad-x: message.from-user ? 16px : 2px;
     property <length> pad-y: message.from-user ? 10px : 2px;
     property <length> inner: self.width - 2 * self.pad-x;
     property <length> text-height: message.text == "" ? 0px
         : (!message.from-user && message.blocks.length > 0) ? math.preferred-height : txt.preferred-height;
-    property <length> gap: message.meta != "" && message.text != "" ? 6px : 0px;
-    property <length> meta-height: message.meta == "" ? 0px : meta.preferred-height;
+    property <length> gap: root.line != "" && message.text != "" ? 4px : 0px;
+    property <length> meta-height: root.line == "" ? 0px : meta.preferred-height;
     // A little more than the words measure: at a phone's screen scaling, the exact width rounded down and
     // a one-word message counted as wrapping onto a second line.
-    width: message.from-user ? min(root.column * 0.8, txt.preferred-width + 2 * self.pad-x + 6px) : root.column;
+    width: message.from-user ? min(root.column * 0.8, max(txt.preferred-width, line-width.preferred-width) + 2 * self.pad-x + 6px) : root.column;
     height: self.pad-y * 2 + self.text-height + self.gap + self.meta-height;
     background: message.from-user ? Palette.accent-background.transparentize(78%) : transparent;
     border-radius: Look.material ? 22px : 14px;
+    // Measures the grey line on one line, for the width of the user's bubble.
+    line-width := Text {
+        visible: false;
+        text: root.line;
+        font-size: 0.78rem;
+    }
     Timer {
         interval: 500ms;
         running: root.down && !root.fired;
@@ -538,16 +558,23 @@ component Bubble inherits Rectangle {
         x: root.pad-x;
         y: root.pad-y + root.text-height + root.gap;
         width: root.inner;
-        visible: message.meta != "";
-        text: message.meta;
+        visible: root.line != "";
+        text: root.line;
         wrap: word-wrap;
         font-size: 0.78rem;
         color: Palette.foreground;
         opacity: root.note ? 0.6 : 0.45;
-        horizontal-alignment: root.note ? center : left;
+        horizontal-alignment: root.note ? center : message.from-user ? right : left;
     }
     press := TouchArea {
         clicked => { if (!root.fired) { root.tapped(); } }
+        // On a computer: right-click, or Ctrl+click, picks it at once (as holding it does).
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && (ev.button == PointerEventButton.right || (ev.button == PointerEventButton.left && ev.modifiers.control))) {
+                root.fired = true;
+                root.long-pressed(root.message.text);
+            }
+        }
     }
 }
 
@@ -684,13 +711,21 @@ component ChatPage inherits Rectangle {
                     if message.from-user || message.text != "" || message.meta != "": Rectangle {
                         property <length> top: message.from-user ? 10px : 4px;
                         height: bubble.height + self.top + 4px;
+                        background: message.selected ? Palette.accent-background.transparentize(80%) : transparent;
                         bubble := Bubble {
                             column: list.visible-width - 2 * root.side;
                             x: message.from-user ? parent.width - root.side - self.width : root.side;
                             y: parent.top;
                             message: message;
-                            long-pressed(text) => { root.show-text(text); }
-                            tapped => { Chat.reveal(index); }
+                            // Held (or right-clicked): picked for copying; while some are, a tap picks more.
+                            long-pressed(text) => { if (message.text != "") { Chat.select(index); } }
+                            tapped => {
+                                if (Chat.selected-count > 0) {
+                                    if (message.text != "") { Chat.select(index); }
+                                } else {
+                                    Chat.reveal(index);
+                                }
+                            }
                         }
                     }
                 }
@@ -860,6 +895,39 @@ component ChatPage inherits Rectangle {
                 }
             }
             }
+            }
+        }
+        // Messages picked for copying: copy them (yours and the replies, in order), or one's words in part.
+        if Chat.selected-count > 0: HorizontalLayout {
+            padding-left: root.side;
+            padding-right: root.side;
+            padding-top: 4px;
+            padding-bottom: 4px;
+            spacing: 8px;
+            vertical-stretch: 0;
+            Text {
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                text: Chat.selected-count == 1 ? "1 message picked" : Chat.selected-count + " messages picked";
+                font-size: 0.9rem;
+                opacity: 0.8;
+                overflow: elide;
+            }
+            if Chat.selected-count == 1: AppButton {
+                text: "Select text";
+                clicked => {
+                    root.show-text(Chat.selected-text);
+                    Chat.clear-selection();
+                }
+            }
+            AppButton {
+                text: "Copy";
+                primary: true;
+                clicked => { Chat.copy-selected(); }
+            }
+            AppButton {
+                text: "Cancel";
+                clicked => { Chat.clear-selection(); }
             }
         }
         if Chat.queued.length > 0: VerticalLayout {

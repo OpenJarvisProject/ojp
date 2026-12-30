@@ -472,6 +472,30 @@ pub fn now() -> Local {
     local(crate::reminders::now())
 }
 
+/// When a message was said, as shown beside it: "14:05" today, "yesterday 14:05", "Mon 14:05" this
+/// week, "Dec 29, 14:05" this year, "Dec 29 2025, 14:05" before. Empty for 0 (not known).
+pub fn stamp(at: u64, now: u64) -> String {
+    if at == 0 {
+        return String::new();
+    }
+    let (then, today) = (local(at), local(now));
+    let clock = format!("{:02}:{:02}", then.minute / 60, then.minute % 60);
+    let ago = today.day - then.day;
+    let (y, m, d) = date(then.day);
+    let month = &MONTHS[(m - 1) as usize][..3];
+    let month = format!("{}{}", month[..1].to_uppercase(), &month[1..]);
+    match ago {
+        ..=0 => clock,
+        1 => format!("yesterday {clock}"),
+        2..=6 => {
+            let wd = WEEKDAYS[weekday(then.day) as usize];
+            format!("{}{} {clock}", wd[..1].to_uppercase(), &wd[1..3])
+        }
+        _ if y == date(today.day).0 => format!("{month} {d}, {clock}"),
+        _ => format!("{month} {d} {y}, {clock}"),
+    }
+}
+
 /// A moment (seconds since 1970) on this device's clock.
 pub fn local(epoch: u64) -> Local {
     #[cfg(unix)]
@@ -514,6 +538,18 @@ mod tests {
             let (y, m, d) = date(t.day);
             format!("{y}-{m:02}-{d:02} {:02}:{:02}", t.minute / 60, t.minute % 60)
         })
+    }
+
+    #[test]
+    fn message_times_say_as_little_as_needed() {
+        let at = |y, m, d, h: i64, min: i64| epoch(Local { day: days(y, m, d), minute: h * 60 + min });
+        let now = at(2026, 12, 30, 15, 20);
+        assert_eq!(stamp(at(2026, 12, 30, 9, 5), now), "09:05");
+        assert_eq!(stamp(at(2026, 12, 29, 23, 59), now), "yesterday 23:59");
+        assert_eq!(stamp(at(2026, 12, 26, 14, 0), now), "Sat 14:00");
+        assert_eq!(stamp(at(2026, 3, 4, 8, 30), now), "Mar 4, 08:30");
+        assert_eq!(stamp(at(2025, 12, 29, 8, 30), now), "Dec 29 2025, 08:30");
+        assert_eq!(stamp(0, now), "");
     }
 
     #[test]
