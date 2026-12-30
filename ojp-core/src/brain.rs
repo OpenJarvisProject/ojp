@@ -194,10 +194,25 @@ impl Brain {
             }
         }
         let room = self.room();
-        let free = room.vram;
-        let Some(index) = pick_tier(&self.config.tiers, room) else {
+        let Some(mut index) = pick_tier(&self.config.tiers, room) else {
             bail!("no brain is configured: add [brain] tiers (or a url) to config.toml");
         };
+        loop {
+            let Some(why) = self.start(index, notice)? else { return Ok(()) };
+            // Crashed while loading: most often a game (or something else) took the graphics memory it
+            // was counting on. A smaller tier still gets the request answered.
+            let rest = &self.config.tiers[index + 1..];
+            let Some(next) = pick_tier(rest, self.room()).map(|i| i + index + 1) else {
+                bail!("{why}");
+            };
+            notice(format!("{why}; trying the {} model instead", self.config.tiers[next].name));
+            index = next;
+        }
+    }
+
+    /// Start one tier's server and wait for it. `Ok(Some(why))` when it crashed while loading.
+    fn start(&mut self, index: usize, notice: &mut dyn FnMut(String)) -> Result<Option<String>> {
+        let free = free_vram_mb();
         let tier = self.config.tiers[index].clone();
         if !tier.model.exists() {
             bail!("the {} model isn't there: {}", tier.name, tier.model.display());
@@ -219,13 +234,13 @@ impl Brain {
                     r.vram_mb = Some(before.saturating_sub(after));
                 }
                 notice(format!("{} ready in {:.1} s", tier.name, started.elapsed().as_secs_f32()));
-                return Ok(());
+                return Ok(None);
             }
             if let Some(r) = &mut self.running
                 && let Ok(Some(status)) = r.child.try_wait()
             {
                 self.running = None;
-                bail!("the model server stopped while loading ({status}); see {}", log_path().display());
+                return Ok(Some(format!("the {} model server stopped while loading ({status}); see {}", tier.name, log_path().display())));
             }
             if started.elapsed() > Duration::from_secs(180) {
                 self.unload();

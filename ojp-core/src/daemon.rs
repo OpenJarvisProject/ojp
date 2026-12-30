@@ -777,6 +777,8 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
                 } else {
                     Ok(())
                 };
+                // It may have had to fall back to the processor: too slow for this, the rules do it then.
+                let model = model && ready.is_ok() && guard.on_gpu();
                 let answer = ready.and_then(|()| crate::learn::plan_tidy(model.then_some(&mut *guard), &stop));
                 drop(guard);
                 match answer {
