@@ -46,6 +46,12 @@ pub struct StoredChat {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub summary_covers: usize,
+    /// Out of the chat list (still kept, and found under Archived).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    /// The user's own labels, to sort chats by ("work", "trip").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -58,6 +64,23 @@ pub struct ChatInfo {
     pub id: String,
     pub title: String,
     pub updated: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// Tags as typed ("Work, #trip,  work"): trimmed, without a leading #, each once (whatever the case), a few
+/// short ones.
+pub fn clean_tags<S: AsRef<str>>(typed: &[S]) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for t in typed.iter().flat_map(|t| t.as_ref().split(',')) {
+        let t: String = t.trim().trim_start_matches('#').trim().chars().take(24).collect();
+        if !t.is_empty() && !tags.iter().any(|k| k.eq_ignore_ascii_case(&t)) && tags.len() < 8 {
+            tags.push(t);
+        }
+    }
+    tags
 }
 
 /// Changes to the store are read-change-write: one at a time, for every connection of this process.
@@ -70,7 +93,7 @@ impl StoredChat {
         let mut r = [0u8; 3];
         let _ = getrandom::fill(&mut r);
         let id = format!("{}{:02x}{:02x}{:02x}", now.as_millis(), r[0], r[1], r[2]);
-        StoredChat { id, title: String::new(), updated: now.as_secs(), messages: Vec::new(), renamed: false, summary: None, summary_covers: 0 }
+        StoredChat { id, title: String::new(), updated: now.as_secs(), messages: Vec::new(), renamed: false, summary: None, summary_covers: 0, archived: false, tags: Vec::new() }
     }
 
     /// Title from the first user message, shortened at a word boundary.
@@ -133,7 +156,7 @@ impl ChatStore {
 
     /// The chat list, newest first.
     pub fn infos(&self) -> Vec<ChatInfo> {
-        self.list().into_iter().map(|c| ChatInfo { id: c.id, title: c.title, updated: c.updated }).collect()
+        self.list().into_iter().map(|c| ChatInfo { id: c.id, title: c.title, updated: c.updated, archived: c.archived, tags: c.tags }).collect()
     }
 
     /// Add messages to chat `id` (a new chat when there is none, or it was deleted meanwhile, perhaps on
@@ -241,6 +264,15 @@ impl ChatStore {
         self.save(&chat)
     }
 
+    /// Archive a chat (or bring it back) and set its tags. Its place in the list (by last change) stays.
+    pub fn organize(&self, id: &str, archived: bool, tags: &[String]) -> Result<()> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut chat = self.load(id)?;
+        chat.archived = archived;
+        chat.tags = clean_tags(tags);
+        self.save(&chat)
+    }
+
     pub fn delete(&self, id: &str) -> Result<()> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.path(id);
@@ -286,6 +318,29 @@ mod tests {
         let id = store.import(evil).unwrap();
         assert!(dir.join("chats").join(format!("{id}.json")).exists());
         assert!(store.load("../").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chats_are_archived_and_tagged_without_losing_them() {
+        let dir = std::env::temp_dir().join(format!("ojp-chats-organize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChatStore::new(&dir);
+        let a = store.append(None, vec![StoredMessage::new(true, "plan the trip", "")]).unwrap();
+        let before = store.load(&a.id).unwrap().updated;
+        store.organize(&a.id, true, &["Trip, #work".to_string(), " trip ".to_string(), "".to_string()]).unwrap();
+        let info = store.infos().into_iter().find(|c| c.id == a.id).unwrap();
+        assert!(info.archived);
+        assert_eq!(info.tags, ["Trip", "work"]);
+        let kept = store.load(&a.id).unwrap();
+        assert_eq!((kept.messages.len(), kept.updated), (1, before));
+        store.organize(&a.id, false, &[]).unwrap();
+        let back = store.load(&a.id).unwrap();
+        assert!(!back.archived && back.tags.is_empty());
+        // Chats kept before this read as they were; untouched ones are saved as before.
+        let old: StoredChat = serde_json::from_str(r#"{"id":"1","title":"t","updated":1,"messages":[]}"#).unwrap();
+        assert!(!old.archived && old.tags.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("tags"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

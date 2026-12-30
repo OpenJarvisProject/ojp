@@ -63,6 +63,14 @@ pub enum ClientMsg {
     Rename { id: String, title: String },
     /// Delete a chat on every device; answered with `done`.
     Delete { id: String },
+    /// Archive a chat (or bring it back) and set its tags, on every device; answered with `done`.
+    Organize {
+        id: String,
+        #[serde(default)]
+        archived: bool,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
     /// A chat this device made while it couldn't reach ojpd, to keep with the others; answered with
     /// `done`, whose text is the id it is kept under.
     Import { chat: crate::chats::StoredChat },
@@ -878,6 +886,15 @@ fn session_loop(stream: UnixStream, peer: Option<&str>, config: &Config, brain: 
             ClientMsg::Get { id } => match store.load(&id) {
                 Ok(c) => send(&out, &DaemonMsg::Chat { chat: fit(c) })?,
                 Err(_) => send(&out, &DaemonMsg::Error { text: "that chat isn't kept here any more (deleted on another device?)".into() })?,
+            },
+            ClientMsg::Organize { id, archived, tags } => match store.organize(&id, archived, &tags) {
+                Ok(()) => {
+                    if let Ok(c) = store.load(&id) {
+                        changed(clients, &c, false);
+                    }
+                    send(&out, &DaemonMsg::Done { text: String::new() })?;
+                }
+                Err(e) => send(&out, &DaemonMsg::Error { text: format!("couldn't change the chat: {e:#}") })?,
             },
             ClientMsg::Rename { id, title } => match store.rename(&id, &title) {
                 Ok(()) => {

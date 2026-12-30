@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use ojp_core::chats::{ChatStore, StoredChat, StoredMessage};
+use ojp_core::chats::{ChatInfo, ChatStore, StoredChat, StoredMessage};
 use ojp_core::download::{self, Item};
 use ojp_core::storage::{self, Location};
 use ojp_core::{Config, Engine, Event};
@@ -28,6 +28,8 @@ enum Request {
     OpenChat(String),
     DeleteChat(String),
     RenameChat(String, String),
+    /// Archived or not, and its tags as typed ("work, trip").
+    OrganizeChat(String, bool, String),
     /// Download missing models into `Setup::locations[i]`, or into the
     /// current location for a negative index; the bool is "include the
     /// main model".
@@ -470,6 +472,18 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
     chat.on_rename_chat({
         let send = send.clone();
         move |id, title| send(Request::RenameChat(id.into(), title.into()))
+    });
+    chat.on_organize_chat({
+        let send = send.clone();
+        move |id, archived, tags| send(Request::OrganizeChat(id.into(), archived, tags.into()))
+    });
+    chat.on_filter_changed({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                show_list(&ui.global::<Chat>());
+            }
+        }
     });
     // Not through the worker: it is the one busy generating, so this only sets the flag it checks.
     chat.on_stop(stop_reply);
@@ -1022,12 +1036,53 @@ fn push_row(ui: &slint::Weak<AppWindow>, row: impl FnOnce() -> Message + Send + 
 
 /// Show `chat` on screen and refresh the sidebar list.
 /// The chat list: ojpd's when it keeps the chats, else this device's.
-fn chat_rows(store: &ChatStore, service: &mut Option<Service>) -> Vec<(String, String)> {
+fn chat_rows(store: &ChatStore, service: &mut Option<Service>) -> Vec<ChatInfo> {
     match service.as_mut().filter(|s| s.synced).map(|s| s.chat_list()) {
-        Some(Some(list)) => list.into_iter().map(|c| (c.id, c.title)).collect(),
+        Some(Some(list)) => list,
         Some(None) => Vec::new(),
-        None => store.list().into_iter().map(|c| (c.id, c.title)).collect(),
+        None => store.infos(),
     }
+}
+
+thread_local! {
+    /// Every chat, archived ones too: the list shows those the chosen filter lets through.
+    static ALL_CHATS: std::cell::RefCell<Vec<ChatInfo>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The chat list as the filter at its top has it: not archived (all, or one tag), or only archived.
+fn set_list(chat: &Chat, list: Vec<ChatInfo>) {
+    ALL_CHATS.with(|all| *all.borrow_mut() = list);
+    show_list(chat);
+}
+
+fn show_list(chat: &Chat) {
+    let filter = chat.get_filter().to_string();
+    ALL_CHATS.with(|all| {
+        let all = all.borrow();
+        let mut tags: Vec<String> = Vec::new();
+        for t in all.iter().filter(|c| !c.archived).flat_map(|c| &c.tags) {
+            if !tags.iter().any(|k| k.eq_ignore_ascii_case(t)) {
+                tags.push(t.clone());
+            }
+        }
+        tags.sort_by_key(|t| t.to_lowercase());
+        let archived = all.iter().any(|c| c.archived);
+        // A filter that has nothing left to show goes back to all.
+        let filter = if filter == "archived" && archived || tags.iter().any(|t| *t == filter) { filter } else { String::new() };
+        let rows: Vec<ChatSummary> = all
+            .iter()
+            .filter(|c| match filter.as_str() {
+                "" => !c.archived,
+                "archived" => c.archived,
+                tag => !c.archived && c.tags.iter().any(|t| t == tag),
+            })
+            .map(|c| ChatSummary { id: c.id.as_str().into(), title: c.title.as_str().into(), tags: c.tags.join(", ").into(), archived: c.archived })
+            .collect();
+        chat.set_filter(filter.into());
+        chat.set_tags(Rc::new(VecModel::from(tags.into_iter().map(slint::SharedString::from).collect::<Vec<_>>())).into());
+        chat.set_has_archived(archived);
+        chat.set_chats(Rc::new(VecModel::from(rows)).into());
+    });
 }
 
 /// Keep a request this device answered by itself, and the answer, in the chat. A chat ojpd keeps gets them
@@ -1055,7 +1110,7 @@ fn keep_said(chat: &mut StoredChat, store: &ChatStore, service: &mut Option<Serv
     }
 }
 
-fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, list: Vec<(String, String)>, chat: &StoredChat) {
+fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, list: Vec<ChatInfo>, chat: &StoredChat) {
     let messages: Vec<StoredMessage> = chat.messages.clone();
     let id = if chat.messages.is_empty() { String::new() } else { chat.id.clone() };
     let draft = store.draft(if id.is_empty() { "new" } else { &id });
@@ -1067,9 +1122,7 @@ fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, list: Vec<(String, 
         chat.set_selected_count(0);
         chat.set_current_chat(id.into());
         chat.set_draft(draft.into());
-        let list: Vec<ChatSummary> =
-            list.into_iter().map(|(id, title)| ChatSummary { id: id.into(), title: title.into() }).collect();
-        chat.set_chats(Rc::new(VecModel::from(list)).into());
+        set_list(&chat, list);
     });
 }
 
@@ -1736,6 +1789,17 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                 }
                 refresh_list(&ui, chat_rows(&store, &mut service), &chat);
             }
+            Request::OrganizeChat(id, archived, tags) => {
+                let tags = ojp_core::chats::clean_tags(&[tags]);
+                let done = match service.as_mut().filter(|s| s.synced) {
+                    Some(s) => s.organize(&id, archived, tags).map(|_| ()),
+                    None => store.organize(&id, archived, &tags),
+                };
+                if let Err(e) = done {
+                    push_message(&ui, format!("Couldn't change the chat: {e:#}"), "settings");
+                }
+                refresh_list(&ui, chat_rows(&store, &mut service), &chat);
+            }
             Request::DeleteChat(id) => {
                 match service.as_mut().filter(|s| s.synced) {
                     Some(s) => {
@@ -2014,13 +2078,11 @@ fn meta_note(ui: &slint::Weak<AppWindow>, meta: String) {
     edit_last(ui, move |m| m.meta = meta.into());
 }
 
-fn refresh_list(ui: &slint::Weak<AppWindow>, list: Vec<(String, String)>, chat: &StoredChat) {
+fn refresh_list(ui: &slint::Weak<AppWindow>, list: Vec<ChatInfo>, chat: &StoredChat) {
     let id = chat.id.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
         let c = ui.global::<Chat>();
-        let list: Vec<ChatSummary> =
-            list.into_iter().map(|(id, title)| ChatSummary { id: id.into(), title: title.into() }).collect();
-        c.set_chats(Rc::new(VecModel::from(list)).into());
+        set_list(&c, list);
         c.set_current_chat(id.into());
     });
 }

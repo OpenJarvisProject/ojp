@@ -68,6 +68,9 @@ export struct Suggestion {
 export struct ChatSummary {
     id: string,
     title: string,
+    // Its tags, "work, trip"; empty: none.
+    tags: string,
+    archived: bool,
 }
 
 export global Chat {
@@ -119,6 +122,13 @@ export global Chat {
     callback open-chat(string);
     callback delete-chat(string);
     callback copy-chat(string);
+    // Archived or not, and tags as typed ("work, trip").
+    callback organize-chat(string, bool, string);
+    // Every tag in use, and what the list shows: "" (all but archived), a tag, or "archived".
+    in-out property <[string]> tags;
+    in-out property <bool> has-archived;
+    in-out property <string> filter;
+    callback filter-changed();
     // The chat list was opened (the drawer on a phone): the host brings it up to date.
     callback list-shown();
 
@@ -377,15 +387,27 @@ component AppComboBox inherits Rectangle {
 component AppField inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder-text;
+    // Ready to type in as soon as it shows (in a dialog).
+    in property <bool> autofocus;
     callback accepted(string);
     min-height: 40px;
     preferred-height: Look.material ? 48px : 36px;
-    if !Look.material: LineEdit {
+    if !Look.material: Rectangle {
         width: parent.width;
         height: parent.height;
-        text <=> root.text;
-        placeholder-text: root.placeholder-text;
-        accepted(value) => { root.accepted(value); }
+        line := LineEdit {
+            width: parent.width;
+            height: parent.height;
+            text <=> root.text;
+            placeholder-text: root.placeholder-text;
+            accepted(value) => { root.accepted(value); }
+        }
+        // A moment after it shows: the menu that opened its dialog gives the focus back as it closes.
+        Timer {
+            interval: 80ms;
+            running: root.autofocus;
+            triggered => { self.running = false; line.focus(); }
+        }
     }
     if Look.material: Rectangle {
         width: parent.width;
@@ -394,6 +416,11 @@ component AppField inherits Rectangle {
         border-radius: self.height / 2;
         border-width: 1px;
         border-color: field.has-focus ? Palette.accent-background : Palette.border;
+        Timer {
+            interval: 80ms;
+            running: root.autofocus;
+            triggered => { self.running = false; field.focus(); }
+        }
         field := TextInput {
             x: 18px;
             width: parent.width - 36px;
@@ -1153,9 +1180,33 @@ component ChatPage inherits Rectangle {
     }
 }
 
+// A filter at the top of the chat list: All, a tag, Archived.
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback clicked;
+    height: 32px;
+    width: chip-text.preferred-width + 24px;
+    border-radius: 16px;
+    border-width: 1px;
+    border-color: root.on ? Palette.accent-background : Palette.border;
+    background: root.on ? Palette.accent-background.transparentize(75%) : chip-touch.pressed ? Palette.control-background : transparent;
+    chip-text := Text {
+        text: root.text;
+        font-size: 0.85rem;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+    chip-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component Sidebar inherits Rectangle {
     callback close;
     callback open-settings;
+    callback tags-requested(string, string, bool);
     callback rename-requested(string, string);
     callback delete-requested(string, string);
     callback copy-requested(string);
@@ -1177,17 +1228,42 @@ component Sidebar inherits Rectangle {
                 root.close();
             }
         }
+        // Only once there is something to sort by: a tag on a chat, or an archived one.
+        if Chat.tags.length > 0 || Chat.has-archived: Flickable {
+            height: 32px;
+            vertical-stretch: 0;
+            content-width: chips.preferred-width;
+            content-height: 32px;
+            chips := HorizontalLayout {
+                spacing: 6px;
+                Chip {
+                    text: "All";
+                    on: Chat.filter == "";
+                    clicked => { Chat.filter = ""; Chat.filter-changed(); }
+                }
+                for tag in Chat.tags: Chip {
+                    text: tag;
+                    on: Chat.filter == tag;
+                    clicked => { Chat.filter = tag; Chat.filter-changed(); }
+                }
+                if Chat.has-archived: Chip {
+                    text: "Archived";
+                    on: Chat.filter == "archived";
+                    clicked => { Chat.filter = "archived"; Chat.filter-changed(); }
+                }
+            }
+        }
         ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 alignment: start;
                 spacing: 2px;
                 if Chat.chats.length == 0: Text {
-                    text: "No saved chats yet.";
+                    text: Chat.filter == "archived" ? "No archived chats." : "No saved chats yet.";
                     opacity: 0.6;
                 }
                 for chat in Chat.chats: Rectangle {
-                    height: 44px;
+                    height: chat.tags == "" ? 44px : 54px;
                     border-radius: Look.item;
                     background: chat.id == Chat.current-chat ? Palette.control-background : (row-touch.pressed ? Palette.background : transparent);
                     row-touch := TouchArea {
@@ -1200,11 +1276,19 @@ component Sidebar inherits Rectangle {
                     HorizontalLayout {
                         padding-left: 10px;
                         spacing: 4px;
-                        Text {
+                        VerticalLayout {
                             horizontal-stretch: 1;
-                            text: chat.title;
-                            vertical-alignment: center;
-                            overflow: elide;
+                            alignment: center;
+                            Text {
+                                text: chat.title;
+                                overflow: elide;
+                            }
+                            if chat.tags != "": Text {
+                                text: chat.tags;
+                                font-size: 0.75rem;
+                                opacity: 0.6;
+                                overflow: elide;
+                            }
                         }
                         // Three dots: opens a small menu with Rename and Delete.
                         Rectangle {
@@ -1249,6 +1333,24 @@ component Sidebar inherits Rectangle {
                                             Text { x: 12px; text: "Rename"; vertical-alignment: center; }
                                             rename-touch := TouchArea {
                                                 clicked => { root.rename-requested(chat.id, chat.title); }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 44px;
+                                            border-radius: Look.small;
+                                            background: tags-touch.pressed ? Palette.alternate-background : transparent;
+                                            Text { x: 12px; text: "Tags…"; vertical-alignment: center; }
+                                            tags-touch := TouchArea {
+                                                clicked => { root.tags-requested(chat.id, chat.tags, chat.archived); }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 44px;
+                                            border-radius: Look.small;
+                                            background: archive-touch.pressed ? Palette.alternate-background : transparent;
+                                            Text { x: 12px; text: chat.archived ? "Unarchive" : "Archive"; vertical-alignment: center; }
+                                            archive-touch := TouchArea {
+                                                clicked => { Chat.organize-chat(chat.id, !chat.archived, chat.tags); }
                                             }
                                         }
                                         Rectangle {
@@ -1920,6 +2022,9 @@ export component AppWindow inherits Window {
     property <string> delete-title;
     property <string> rename-id;
     property <string> rename-text;
+    property <string> tags-id;
+    property <string> tags-text;
+    property <bool> tags-archived;
     property <length> drawer-width: min(320px, root.width * 0.82);
     property <bool> drawer-open;
     // Where the drawer rests (0 = closed, drawer-width = open), animated
@@ -1956,6 +2061,10 @@ export component AppWindow inherits Window {
         }
         if (root.rename-id != "") {
             root.rename-id = "";
+            return true;
+        }
+        if (root.tags-id != "") {
+            root.tags-id = "";
             return true;
         }
         if (root.show-settings) {
@@ -2024,6 +2133,11 @@ export component AppWindow inherits Window {
             rename-requested(id, title) => {
                 root.rename-text = title;
                 root.rename-id = id;
+            }
+            tags-requested(id, tags, archived) => {
+                root.tags-text = tags;
+                root.tags-archived = archived;
+                root.tags-id = id;
             }
             delete-requested(id, title) => {
                 root.delete-title = title;
@@ -2116,6 +2230,39 @@ export component AppWindow inherits Window {
             }
         }
     }
+    if root.tags-id != "": Rectangle {
+        background: #000000a0;
+        TouchArea { clicked => { root.tags-id = ""; } }
+        Rectangle {
+            width: min(parent.width - 48px, 420px);
+            height: tdlg.preferred-height;
+            background: Palette.background;
+            border-radius: Look.dialog;
+            TouchArea { }
+            tdlg := VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                Text { text: "Tags"; font-weight: 700; font-size: 1.1rem; }
+                Text { text: "Separate them with commas. The chat list can then show only the chats with one."; font-size: 0.8rem; opacity: 0.65; wrap: word-wrap; }
+                AppField {
+                    text <=> root.tags-text;
+                    autofocus: true;
+                    placeholder-text: "work, trip";
+                    accepted(value) => { Chat.organize-chat(root.tags-id, root.tags-archived, value); root.tags-id = ""; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    AppButton { text: "Cancel"; clicked => { root.tags-id = ""; } }
+                    AppButton {
+                        text: "Save";
+                        primary: true;
+                        clicked => { Chat.organize-chat(root.tags-id, root.tags-archived, root.tags-text); root.tags-id = ""; }
+                    }
+                }
+            }
+        }
+    }
     if root.rename-id != "": Rectangle {
         background: #000000a0;
         TouchArea { clicked => { root.rename-id = ""; } }
@@ -2131,6 +2278,7 @@ export component AppWindow inherits Window {
                 Text { text: "Rename chat"; font-weight: 700; font-size: 1.1rem; }
                 AppField {
                     text <=> root.rename-text;
+                    autofocus: true;
                     placeholder-text: "Chat name";
                     accepted(value) => { Chat.rename-chat(root.rename-id, value); root.rename-id = ""; }
                 }

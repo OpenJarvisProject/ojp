@@ -294,6 +294,11 @@ phone, or the other way round. When a chat changes, every app showing it is told
   chats itself; on reconnecting it hands them over and deletes its copies, so a chat deleted on the
   computer meanwhile can't come back from the phone. A chat both went on with separately is kept twice.
 - An app older than 0.1.0-dev.4 keeps its own chats, as before.
+- Each message shows when it was said. Hold one (right-click or Ctrl+click on a computer) to pick it,
+  tap more to add them, then Copy: one message is copied as it is, several with who said each and when.
+  With one picked, "Select text" copies part of it.
+- A chat's menu can archive it (out of the list, found under the Archived filter, never deleted) and
+  give it tags ("work, trip"); the filters at the top of the list then show one tag's chats.
 
 ### Notifications on the phone
 
@@ -384,6 +389,7 @@ Client to daemon:
 | `get` | `id` | a kept chat without going on with it; answered with `chat` |
 | `rename` | `id`, `title` | empty title: back to the automatic one; answered with `done` |
 | `delete` | `id` | answered with `done` |
+| `organize` | `id`, `archived`, `tags` | archive a chat (or bring it back) and set its tags (a list of words); answered with `done` |
 | `import` | `chat` | a chat made while ojpd couldn't be reached; answered with `done` and the id it is kept under |
 | `presence` | `active` | whether someone is looking at the app (phones send it when the app goes to the background and comes back); not answered. A client that never sends it counts as looking while connected |
 | `push` | `endpoint`, `p256dh`, `auth` | where this paired device wants notifications: a Web Push address, its P-256 public key and 16-byte secret (base64url); an empty endpoint: none any more. Not answered; a problem comes back as an `event` of kind `problem` |

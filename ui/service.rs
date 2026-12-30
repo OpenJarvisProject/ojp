@@ -226,6 +226,10 @@ impl Service {
         self.call(ClientMsg::Rename { id: id.into(), title: title.into() })
     }
 
+    pub fn organize(&mut self, id: &str, archived: bool, tags: Vec<String>) -> anyhow::Result<String> {
+        self.call(ClientMsg::Organize { id: id.into(), archived, tags })
+    }
+
     pub fn delete(&mut self, id: &str) -> anyhow::Result<String> {
         self.call(ClientMsg::Delete { id: id.into() })
     }
