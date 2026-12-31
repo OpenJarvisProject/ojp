@@ -1274,12 +1274,12 @@ impl Connection {
                 let how = proxy.map_or_else(String::new, |p| format!(" through the proxy at {p}"));
                 // Nothing listening on a proxy port is the usual case, not worth reporting over a real failure.
                 let quiet = proxy.is_some() && attempt.as_ref().err().is_some_and(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused));
-                let _ = tx.send((quiet, attempt.map_err(|e| e.context(format!("trying {addr}{how}")))));
+                let _ = tx.send((ip, quiet, attempt.map_err(|e| e.context(format!("trying {addr}{how}")))));
             });
         }
         drop(tx);
         let mut last = anyhow::anyhow!("no answer");
-        for (quiet, attempt) in rx {
+        for (used, quiet, attempt) in rx {
             match attempt {
                 Ok(mut ch) => {
                     ch.set_timeout(Some(Duration::from_secs(20)))?;
@@ -1289,7 +1289,7 @@ impl Connection {
                         _ => anyhow::bail!("{device} hung up"),
                     };
                     if let Ok(DaemonMsg::Hello { ips, .. }) = serde_json::from_str::<DaemonMsg>(&first) {
-                        keep_addresses(&peer.public, &ips, port);
+                        keep_addresses(&peer.public, &ips, port, used);
                     }
                     ch.set_timeout(None)?;
                     let (local, mut bridge) = UnixStream::pair()?;
@@ -1333,30 +1333,31 @@ impl Connection {
     }
 }
 
-/// Add the addresses a paired device gave (`ips`, reached on `port`) to the ones kept for it: new ones after
-/// the known ones, at most 8, one per address.
-fn keep_addresses(public: &str, ips: &[String], port: u16) {
-    let mut peers = crate::link::Peers::load();
-    let Some(p) = peers.peers.iter_mut().find(|p| p.public == public) else { return };
-    let before = p.addrs.clone();
+/// Keep the addresses a paired device gave (`ips`, reached on `port`) as the ones to try for it: they are
+/// where it says it can be reached now (its `[link] share`), so older ones it no longer gives are dropped.
+/// The one this connection came through (`used`) stays too, since it works. At most 8; an empty list
+/// changes nothing.
+fn keep_addresses(public: &str, ips: &[String], port: u16, used: std::net::IpAddr) {
+    let mut given: Vec<String> = Vec::new();
     for ip in ips {
         let Ok(ip) = ip.parse::<std::net::IpAddr>() else { continue };
-        if !p.addrs.iter().any(|a| a.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip() == ip)) {
-            p.addrs.push(std::net::SocketAddr::new(ip, port).to_string());
+        let addr = std::net::SocketAddr::new(ip, port).to_string();
+        if !given.contains(&addr) && given.len() < 8 {
+            given.push(addr);
         }
     }
-    // The oldest go first when there are too many, but never all the ones that were just given.
-    while p.addrs.len() > 8 {
-        match p.addrs.iter().position(|a| !ips.iter().any(|ip| a.starts_with(&format!("{ip}:")))) {
-            Some(i) => {
-                p.addrs.remove(i);
-            }
-            None => {
-                p.addrs.remove(0);
-            }
-        }
+    if given.is_empty() {
+        return;
     }
-    if p.addrs != before {
+    let used = std::net::SocketAddr::new(used, port).to_string();
+    if !given.contains(&used) {
+        given.truncate(7);
+        given.push(used);
+    }
+    let mut peers = crate::link::Peers::load();
+    let Some(p) = peers.peers.iter_mut().find(|p| p.public == public) else { return };
+    if p.addrs != given {
+        p.addrs = given;
         let _ = peers.save();
     }
 }
@@ -1588,10 +1589,11 @@ mod tests {
         let Some(DaemonMsg::Hello { ips, .. }) = conn.recv().unwrap() else { panic!("no hello") };
         assert_eq!(ips, crate::link::net::local_ips().iter().map(|ip| ip.to_string()).collect::<Vec<_>>());
         let kept = crate::link::Peers::load().by_name("pc").unwrap().addrs.clone();
-        assert_eq!(kept[..2], ["10.255.255.1:47610", "127.0.0.1:47610"]);
+        // What the computer gave now, and the address that worked; the dead one is dropped.
         for ip in &ips {
             assert!(kept.contains(&format!("{ip}:{port}")), "{ip} in {kept:?}");
         }
+        assert!(kept.contains(&format!("127.0.0.1:{port}")) && !kept.iter().any(|a| a.starts_with("10.255.255.1:")), "{kept:?}");
         conn.send(&ClientMsg::Status).unwrap();
         assert!(matches!(conn.recv().unwrap(), Some(DaemonMsg::Status { .. })), "the rest goes through as before");
         let _ = std::fs::remove_dir_all(&dir);

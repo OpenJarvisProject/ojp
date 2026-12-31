@@ -30,18 +30,53 @@ fn real_interface(name: &str) -> bool {
     !(name == "lo" || ["docker", "br-", "veth", "virbr", "lxc", "vmnet", "podman"].iter().any(|p| name.starts_with(p)))
 }
 
-/// This device's own IPv4 addresses worth sharing with a peer: LAN and VPN (Tailscale, Netbird),
-/// not loopback, link-local or container bridges.
+/// `[link] share`: which interfaces or addresses to give paired devices (empty: chosen by itself).
+static SHARE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Set `[link] share` (from the settings file).
+pub fn set_share(list: &[String]) {
+    *SHARE.lock().unwrap_or_else(|e| e.into_inner()) = list.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+}
+
+/// The interfaces that carry a default route (a way out to the internet), from /proc/net/route.
+fn default_route_interfaces() -> Vec<String> {
+    let text = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() > 7 && f[1] == "00000000" && f[7] == "00000000").then(|| f[0].to_string())
+        })
+        .collect()
+}
+
+/// This device's own IPv4 addresses worth sharing with a peer, so it can reach this device later.
+/// Never loopback, link-local or container bridges. With `[link] share` set, only the interfaces
+/// (`enp5s0`, `wt0`) or addresses named there. Otherwise: networks with a default route plus VPN
+/// addresses (Tailscale, Netbird), leaving out networks that lead nowhere else; and if no default
+/// route can be seen (as on Android), every real interface.
 pub fn local_ips() -> Vec<Ipv4Addr> {
-    if_addrs::get_if_addrs()
+    let all: Vec<(String, Ipv4Addr)> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter(|i| real_interface(&i.name) && !i.is_loopback())
         .filter_map(|i| match i.addr {
-            if_addrs::IfAddr::V4(a) if !a.ip.is_link_local() => Some(a.ip),
+            if_addrs::IfAddr::V4(a) if !a.ip.is_link_local() => Some((i.name, a.ip)),
             _ => None,
         })
-        .collect()
+        .collect();
+    let share = SHARE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    pick_shared(all, &share, &default_route_interfaces())
+}
+
+fn pick_shared(all: Vec<(String, Ipv4Addr)>, share: &[String], internet: &[String]) -> Vec<Ipv4Addr> {
+    let keep = |name: &str, ip: &Ipv4Addr| {
+        if !share.is_empty() {
+            return share.iter().any(|s| s == name || s.parse::<Ipv4Addr>().is_ok_and(|a| a == *ip));
+        }
+        internet.is_empty() || internet.iter().any(|i| i == name) || is_vpn(&IpAddr::V4(*ip))
+    };
+    all.into_iter().filter(|(name, ip)| keep(name, ip)).map(|(_, ip)| ip).collect()
 }
 
 /// An address on a VPN such as Tailscale or Netbird (100.64.0.0/10, or Tailscale's fd7a:115c:a1e0::/48).
@@ -552,6 +587,25 @@ impl Presence {
 mod tests {
     use super::*;
     use crate::link::Perms;
+
+    #[test]
+    fn shares_the_internet_network_and_vpns_or_what_is_named() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let all = || {
+            vec![
+                ("enp5s0".to_string(), ip("192.168.4.32")),
+                ("enp6s0f3u2".to_string(), ip("10.84.1.3")),
+                ("tailscale0".to_string(), ip("100.80.153.89")),
+                ("wt0".to_string(), ip("100.64.103.250")),
+            ]
+        };
+        let internet = ["enp5s0".to_string()];
+        assert_eq!(pick_shared(all(), &[], &internet), vec![ip("192.168.4.32"), ip("100.80.153.89"), ip("100.64.103.250")]);
+        assert_eq!(pick_shared(all(), &["enp5s0".into(), "wt0".into()], &internet), vec![ip("192.168.4.32"), ip("100.64.103.250")]);
+        assert_eq!(pick_shared(all(), &["100.64.103.250".into()], &internet), vec![ip("100.64.103.250")]);
+        // No default route to be seen (Android): every real interface.
+        assert_eq!(pick_shared(all(), &[], &[]).len(), 4);
+    }
 
     #[test]
     fn paired_devices_talk_unpaired_are_refused_and_permissions_hold() {

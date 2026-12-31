@@ -274,8 +274,10 @@ Userspace mode needs no special rights at all.)
 Then:
 
 1. Open the app once while the phone can reach the computer (at home, or with the VPN on). Every time
-   a phone connects, ojpd tells it every address the computer has right now (home network and VPN), and
-   the phone keeps them with the pairing, so it doesn't have to be paired again.
+   a phone connects, ojpd tells it the computer's addresses right now (home network and VPN), and
+   the phone keeps them with the pairing, so it doesn't have to be paired again. Which ones: every
+   network with a default route, plus VPN addresses; to name them yourself, set `share` under `[link]`
+   in the settings file, such as `share = ["enp5s0", "wt0"]` (interfaces from `ip -br addr`, or addresses).
 2. From then on the app tries all of them at once (VPN addresses also through a proxy, if one listens)
    and uses whichever answers. When the phone changes networks, a broken connection is noticed within
    about a minute and a new one is made.

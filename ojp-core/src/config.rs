@@ -64,6 +64,10 @@ enabled = true
 # bigger model only when this device has none. "remote": a paired device's model whenever one is reachable.
 # "ojpd" uses the assistant daemon (ojpd) of a paired computer whenever it can be reached.
 brain = "local"
+# The addresses paired devices are given, so they can reach this one later (from elsewhere too). Empty:
+# networks with a default route, plus VPN addresses (Tailscale, Netbird). Or name interfaces or addresses,
+# such as ["enp5s0", "wt0"] (`ip -br addr` lists them). Container and loopback interfaces are never given.
+share = []
 
 [tts]
 # Speak replies aloud. Also a switch in the app's settings; the voice files
@@ -297,11 +301,13 @@ pub struct Link {
     /// On a phone with Shizuku: keep a helper running apart from the app, so the paired computer can use
     /// the phone's tools while the app is closed.
     pub phone_agent: bool,
+    /// Which interfaces or addresses to give paired devices; empty: chosen by itself (see DEFAULT_CONFIG).
+    pub share: Vec<String>,
 }
 
 impl Default for Link {
     fn default() -> Self {
-        Link { enabled: true, brain: "local".into(), phone_agent: true }
+        Link { enabled: true, brain: "local".into(), phone_agent: true, share: Vec::new() }
     }
 }
 
@@ -618,6 +624,8 @@ impl Config {
     }
 
     fn resolve_paths(&mut self, data_dir: &Path) {
+        // Not a path, but every loaded config passes here: the link's address list follows the file.
+        crate::link::net::set_share(&self.link.share);
         let base = self.models.location.clone().unwrap_or_else(|| data_dir.to_path_buf());
         for model in [&mut self.models.router, &mut self.models.main, &mut self.models.router_probe].into_iter().flatten() {
             if model.is_relative() {

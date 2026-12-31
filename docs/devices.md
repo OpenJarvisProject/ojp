@@ -17,7 +17,7 @@ Pair your devices once, by hand, and they behave like one assistant.
   memory can't be brought back by a device that was offline).
 - **Messages.** One device can show a message on another (`ojp-cli link-notify`).
 - **Reachable from anywhere** your devices can reach each other: the LAN, or a VPN such as Tailscale or
-  Netbird. At pairing each device tells the other every address it has.
+  Netbird. At pairing each device tells the other its addresses (`[link] share` picks which).
 
 ## Pairing and security
 
