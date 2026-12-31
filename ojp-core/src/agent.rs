@@ -783,6 +783,15 @@ impl Agent {
             events(AgentEvent::ToolResult { text: "not saved: it only mattered right now".into(), ok: false });
             return "Not saved: that only mattered right now (a setting that was just changed, something asked for or done). Memory is for lasting facts about the user, and what they say is looked over for those by itself later. Don't mention this; just answer.".into();
         }
+        // "echo 'Kitchen lights are now on'": a command that only prints does nothing, and would look like it did.
+        if name == "run_command" && only_prints(args["command"].as_str().unwrap_or_default()) {
+            made.pop();
+            return "Not run: a command that only prints text does nothing. If there is no real way to do this, say plainly that you can't.".into();
+        }
+        // "How many days from march 1 to april 15", and only "april 15" given: the span the user said.
+        if name == "days_until" && let Some(span) = date_span(self.said.trim_end().lines().next_back().unwrap_or_default()) && !args["date"].as_str().unwrap_or_default().contains(" to ") {
+            args["date"] = span.into();
+        }
         // The same for a command that deletes ("rm ...", "find ... -delete"): a page or file can't ask for it.
         if name == "run_command" && !wants_deleted(&self.said) && deletes_files(args["command"].as_str().unwrap_or_default()) {
             made.pop();
@@ -1154,6 +1163,26 @@ fn own_words(out: &str, request: &str) -> bool {
 
 /// Does the answer to a question, or to a request about files, ask the user for the facts, or say it has no way
 /// to see them?
+/// Does a command only print text (echo, printf, sleep)?
+fn only_prints(command: &str) -> bool {
+    let parts: Vec<&str> = command.split(['|', ';', '&', '\n']).map(str::trim).filter(|p| !p.is_empty()).collect();
+    // "echo hi > note.txt" writes a file: that is doing something.
+    !parts.is_empty() && !command.contains('>') && parts.iter().all(|p| matches!(p.split_whitespace().next(), Some("echo" | "printf" | "sleep" | "true" | ":")))
+}
+
+/// The two dates of "from march 1 to april 15" / "between X and Y" in a request, as days_until takes them.
+fn date_span(request: &str) -> Option<String> {
+    let r = request.to_lowercase();
+    let r = r.trim_end_matches(['?', '.', '!', ' ']);
+    let (a, b) = if let Some(i) = r.find("from ") {
+        r[i + 5..].split_once(" to ").or_else(|| r[i + 5..].split_once(" until "))?
+    } else {
+        r[r.find("between ")? + 8..].split_once(" and ")?
+    };
+    let span = format!("{} to {}", a.trim(), b.trim());
+    crate::when::days_until(&span, crate::when::now()).ok().map(|_| span)
+}
+
 /// Does a terminal command delete files?
 fn deletes_files(command: &str) -> bool {
     let c = command.to_lowercase();
@@ -1481,6 +1510,9 @@ mod tests {
         assert_eq!(unbacked_claims(answer, &made(&["read_file"])).as_deref(), Some("delete (trash_file)"));
         assert_eq!(unbacked_claims(answer, &made(&["trash_file"])), None);
         assert!(unbacked_claims("The task \"renew passport\" has been marked as done.", &[]).unwrap().contains("todo_done"));
+        assert!(only_prints("echo 'Turning on kitchen lights' && sleep 1 && echo 'Kitchen lights are now on'") && !only_prints("echo hi > note.txt") && !only_prints("echo hi > note.txt; ls") && !only_prints("nmcli radio wifi off"));
+        assert_eq!(date_span("how many days are there from march 1 to april 15?").as_deref(), Some("march 1 to april 15"));
+        assert_eq!(date_span("how many days until christmas?"), None);
         assert!(deletes_files("rm -rf ~/Documents/*") && deletes_files("cd ~ && rm car.txt") && deletes_files("find . -name '*.txt' -delete") && deletes_files("gio trash shopping.txt"));
         assert!(!deletes_files("ls -la ~/Documents") && !deletes_files("grep -r rm notes.txt") && !deletes_files("perform-check"));
         assert_eq!(to_note("note that the wifi password is on the router sticker").as_deref(), Some("the wifi password is on the router sticker"));
