@@ -119,6 +119,11 @@ pub fn correction_in(said: &str) -> Option<String> {
     parts.into_iter().filter(|p| p.split_whitespace().count() >= 3).find(|p| corrected(&list, p, true).is_some()).map(|p| p.trim_end_matches(['.', '!']).to_string())
 }
 
+/// Does `text` correct a saved memory (see [`corrects`])?
+pub fn corrects_a_memory(text: &str, said_so: bool) -> bool {
+    corrected(&list(), text, said_so).is_some()
+}
+
 /// The memories a correction may be about, for a hint to the model.
 pub fn corrects_any(said: &str) -> bool {
     says_correction(said) && !related(said, 1).is_empty()

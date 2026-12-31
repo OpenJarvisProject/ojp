@@ -396,6 +396,9 @@ impl Agent {
         if let Some((id, text)) = crate::todo::maybe_done(request) {
             s.push_str(&format!(" The user may be saying that todo item {id} ({text}) is done. If so, call todo_done with item {id} before you answer."));
         }
+        if about_my_day(request) {
+            s.push_str(" For what the user has on today, look at todo_list and reminders_list.");
+        }
         if crate::memory::corrects_any(request) {
             s.push_str(" If the user is correcting something remembered, call remember with the corrected fact: it replaces the old one.");
         }
@@ -470,6 +473,7 @@ impl Agent {
         let mut searched = false;
         let mut checked = false;
         let mut ticked = false;
+        let mut counted = false;
         self.declined.clear();
         let mut nudges = 0;
         let mut hinted = self.hints(request).1;
@@ -543,6 +547,18 @@ impl Agent {
                 self.history.push(json!({"role": "user", "content": "[Go on: do that now with the tools.]"}));
                 continue;
             }
+            // "1500 minus 23% is 1165": worked out in its head, and wrong. Once, it uses the calculator.
+            if reply.tool_calls.is_empty()
+                && !counted
+                && made.is_empty()
+                && is_arithmetic(request)
+                && reply.content.chars().any(|c| c.is_ascii_digit())
+            {
+                counted = true;
+                self.history.push(reply.to_message());
+                self.history.push(json!({"role": "user", "content": "[Work this out with the calculate tool (or convert for units), then answer with its result.]"}));
+                continue;
+            }
             // "I renewed my passport" with "renew passport" open, and only congratulations: once, it checks it off.
             if reply.tool_calls.is_empty()
                 && !ticked
@@ -588,6 +604,8 @@ impl Agent {
                 && made.is_empty()
                 && tools::exists("search_text")
                 && wants_to_be_told(request, &reply.content)
+                // Their day is in the todo list and reminders, not in what their files say.
+                && !about_my_day(request)
                 && let Some(query) = search_words(request)
             {
                 searched = true;
@@ -726,7 +744,17 @@ impl Agent {
         }
         made.push((name.to_string(), args.clone()));
         if name == "remember" {
-            crate::memory::set_correcting(self.said.trim_end().lines().next_back().is_some_and(crate::memory::says_correction));
+            let said = self.said.trim_end().lines().next_back().unwrap_or_default().to_string();
+            let correcting = crate::memory::says_correction(&said);
+            crate::memory::set_correcting(correcting);
+            // "User's locker code was wrongly given as 7319; it is 7391" corrects nothing as worded; the user's
+            // own "my locker code is 7391" does.
+            if correcting
+                && !crate::memory::corrects_a_memory(args["text"].as_str().unwrap_or_default(), true)
+                && let Some(fact) = crate::memory::correction_in(&said)
+            {
+                args["text"] = fact.into();
+            }
         }
         if name == "todo_add" && self.said.trim_end().lines().next_back().is_some_and(crate::todo::is_report) {
             return "Not added: the user said they already did this, so it isn't a task. Just answer them.".into();
@@ -956,7 +984,9 @@ fn announces_more(answer: &str) -> bool {
     let text = answer.trim().to_lowercase().replace('\u{2019}', "'");
     // The last sentence or two.
     let tail: String = text.chars().rev().take(160).collect::<Vec<_>>().into_iter().rev().collect();
-    !tail.trim_end().ends_with('?') && ["i will now ", "i'll now ", "now i will ", "now i'll ", "next, i will ", "next, i'll ", "let me now ", "i'm going to ", "i am going to "].iter().any(|p| tail.contains(p))
+    // "I'll check your current todo list for you." and nothing more.
+    let checks = ["i'll check ", "i will check ", "let me check ", "i'll look ", "let me look ", "i'll take a look", "let me take a look"].iter().any(|p| tail.contains(p));
+    !tail.trim_end().ends_with('?') && (checks || ["i will now ", "i'll now ", "now i will ", "now i'll ", "next, i will ", "next, i'll ", "let me now ", "i'm going to ", "i am going to "].iter().any(|p| tail.contains(p)))
 }
 
 /// What an answer says was done that no call in `made` did (tried calls count, also declined ones).
@@ -1081,6 +1111,21 @@ fn own_words(out: &str, request: &str) -> bool {
 
 /// Does the answer to a question, or to a request about files, ask the user for the facts, or say it has no way
 /// to see them?
+/// Does the user ask what they have on today ("what's on my plate today?")?
+fn about_my_day(request: &str) -> bool {
+    let r = request.to_lowercase().replace('\u{2019}', "'");
+    ["on my plate", "my day look", "plans for today", "today's plan", "my agenda", "agenda for today", "what do i have today", "what have i got today", "what's on today", "on for today", "what's on my schedule", "my schedule today", "anything today", "to do today"]
+        .iter()
+        .any(|p| r.contains(p))
+}
+
+/// Arithmetic that a model should hand to `calculate`, not work out in its head ("1500 minus 23%").
+fn is_arithmetic(request: &str) -> bool {
+    let r = request.to_lowercase();
+    r.chars().filter(|c| c.is_ascii_digit()).count() >= 2
+        && (r.contains('%') || [" plus ", " minus ", " times ", "divided by", "percent", " squared", "square root", "to the power"].iter().any(|w| r.contains(w)) || r.contains(['*', '+', '/', '^']))
+}
+
 fn wants_to_be_told(request: &str, answer: &str) -> bool {
     let request = request.trim().to_lowercase();
     let first = request.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
@@ -1365,6 +1410,9 @@ mod tests {
         assert_eq!(unbacked_claims(answer, &made(&["read_file"])).as_deref(), Some("delete (trash_file)"));
         assert_eq!(unbacked_claims(answer, &made(&["trash_file"])), None);
         assert!(unbacked_claims("The task \"renew passport\" has been marked as done.", &[]).unwrap().contains("todo_done"));
+        assert!(about_my_day("good morning! what's on my plate today?") && !about_my_day("what's the plate number?"));
+        assert!(is_arithmetic("what's 1500 minus 23%?") && is_arithmetic("what's 3 + 4 * 2?") && !is_arithmetic("remind me in 45 minutes") && !is_arithmetic("what's on 5th avenue at 9"));
+        assert!(announces_more("I'll check your current todo list for you.") && !announces_more("Shall I check it?"));
         // Seen with the 8B: no note had been saved.
         assert!(unbacked_claims("I've noted that the WiFi password is on the router sticker.", &[]).unwrap().contains("note_add"));
     }
