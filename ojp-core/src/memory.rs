@@ -116,7 +116,63 @@ pub fn correction_in(said: &str) -> Option<String> {
     let list = list();
     let mut parts: Vec<&str> = said.split([':', ';', ',', '\u{2014}']).map(str::trim).collect();
     parts.push(said.trim());
-    parts.into_iter().filter(|p| p.split_whitespace().count() >= 3).find(|p| corrected(&list, p, true).is_some()).map(|p| p.trim_end_matches(['.', '!']).to_string())
+    if let Some(p) = parts.into_iter().filter(|p| p.split_whitespace().count() >= 3).find(|p| corrected(&list, p, true).is_some()) {
+        return Some(p.trim_end_matches(['.', '!']).to_string());
+    }
+    swapped_value(&list, said)
+}
+
+/// "I don't work from home on mondays anymore, it's tuesdays now": a memory sentence that says Mondays, which
+/// the user names with a new one of the same kind (a weekday, a month, a number), with the old swapped for it.
+fn swapped_value(list: &[Memory], said: &str) -> Option<String> {
+    const WEEKDAYS: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+    const MONTHS: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    let kind = |w: &str| -> Option<u8> {
+        let w = w.trim_end_matches('s');
+        if WEEKDAYS.contains(&w) {
+            Some(0)
+        } else if MONTHS.contains(&w) {
+            Some(1)
+        } else if !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()) {
+            Some(2)
+        } else {
+            None
+        }
+    };
+    let words = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let said_words = words(said);
+    for m in list.iter().rev() {
+        for sentence in m.text.split(". ") {
+            let have = words(sentence);
+            // About the same thing: two words of it said again, besides the values.
+            let shared = subject_words(sentence).intersection(&subject_words(said)).count();
+            if shared < 2 {
+                continue;
+            }
+            // One value of the sentence named again, and one new value of the same kind.
+            let old: Vec<&String> = have.iter().filter(|w| kind(w).is_some() && said_words.contains(w)).collect();
+            let new: Vec<&String> = said_words.iter().filter(|w| kind(w).is_some() && !have.contains(w)).collect();
+            if let ([old], [new]) = (&old[..], &new[..]) && kind(old) == kind(new) {
+                // Keeping how it was written: "Mondays" becomes "Tuesdays".
+                let swap = |w: &str| -> String {
+                    if !w.eq_ignore_ascii_case(old) {
+                        return w.to_string();
+                    }
+                    let mut n = new.to_string();
+                    if w.starts_with(char::is_uppercase) {
+                        n = n[..1].to_uppercase() + &n[1..];
+                    }
+                    n
+                };
+                let text: String = sentence.split_inclusive(|c: char| !c.is_alphanumeric()).map(|piece| {
+                    let word = piece.trim_end_matches(|c: char| !c.is_alphanumeric());
+                    format!("{}{}", swap(word), &piece[word.len()..])
+                }).collect();
+                return Some(text.trim_end_matches(['.', '!']).to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Does `text` correct a saved memory (see [`corrects`])?
@@ -1108,6 +1164,10 @@ mod tests {
         add("User's locker code is 7391").unwrap();
         assert_eq!(correction_in("sorry, I got it wrong: my locker code is 7319").as_deref(), Some("my locker code is 7319"));
         assert_eq!(correction_in("my locker code is 7319"), None);
+        // Said as "not this anymore, that now": the value of the same kind is swapped in.
+        add("User works from home on Mondays").unwrap();
+        assert_eq!(correction_in("I don't work from home on mondays anymore, it's tuesdays now").as_deref(), Some("User works from home on Tuesdays"));
+        assert_eq!(correction_in("I don't work from home anymore"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
