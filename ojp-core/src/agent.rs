@@ -945,7 +945,7 @@ fn to_note(request: &str) -> Option<String> {
 
 fn to_remember(request: &str) -> Option<String> {
     let mut text = request.trim().trim_end_matches(['.', '!', ' ']);
-    for start in ["please ", "remember that ", "don't forget that "] {
+    for start in ["please ", "remember that ", "don't forget that ", "remember "] {
         if text.get(..start.len()).is_some_and(|t| t.eq_ignore_ascii_case(start)) {
             text = &text[start.len()..];
         }
@@ -964,7 +964,9 @@ fn to_remember(request: &str) -> Option<String> {
 fn asked_for(request: &str) -> Option<&'static str> {
     let text = request.to_lowercase();
     let text = text.trim_start_matches("please ").trim_start_matches("can you ").trim_start_matches("hey ");
-    if text.starts_with("remember that ") || text.starts_with("don't forget that ") || ["remember that", "remember this", "remember it", "don't forget that"].iter().any(|e| text.trim_end_matches(['.', '!', ' ']).ends_with(e)) {
+    // "Remember my locker code is 7319", "remember I'm vegetarian" too; not "remember to ..." (a reminder).
+    let about_me = ["remember my ", "remember i ", "remember i'm ", "remember i've ", "remember me "].iter().any(|p| text.starts_with(p));
+    if about_me || text.starts_with("remember that ") || text.starts_with("don't forget that ") || ["remember that", "remember this", "remember it", "don't forget that"].iter().any(|e| text.trim_end_matches(['.', '!', ' ']).ends_with(e)) {
         Some("remember")
     } else if text.starts_with("remind me ") {
         Some("reminder_add")
@@ -1035,6 +1037,7 @@ fn unbacked_claims(answer: &str, made: &[(String, Value)]) -> Option<String> {
         (&["todo_add"], &["added to your todo", "added to your to-do", "added these to your", "added them to your", "added it to your todo", "added it to your to-do", "been added to your todo", "been added to your to-do", "put them on your todo", "put it on your todo"], "add to the todo list (todo_add)"),
         (&["write_file"], &["i have written", "i've written", "i wrote", "and written", "and wrote", "have also written", "has been written", "have been written", "i've saved it to", "i have saved it to", "saved it to ~", "saved to ~", "i've created the file", "i have created the file", "file has been created"], "write the file (write_file)"),
         (&["reminder_add", "remind", "set_timer"], &["i will remind", "i'll remind", "reminder is set", "reminder set", "reminder has been set", "i've set a reminder", "i have set a reminder", "set a reminder for"], "set the reminder (reminder_add)"),
+        (&["remember"], &["i've remembered", "i have remembered", "i'll remember that", "i will remember that", "i've saved that", "i have saved that", "updated my record", "updated my memory", "i've updated the memory", "i have updated the memory", "i've made a note of that", "noted in my memory"], "remember it (remember)"),
         (&["todo_done"], &["has been marked as done", "have been marked as done", "i've marked", "i have marked", "i've checked off", "i have checked off", "has been checked off", "marked it as done", "marked it done"], "check it off (todo_done)"),
         (&["note_add"], &["saved a note", "note has been saved", "wrote it down", "written it down", "i've noted", "i have noted", "made a note", "added a note", "saved it as a note", "saved that as a note", "added it to your notes", "added that to your notes"], "save the note (note_add)"),
         (&["trash_file", "run_command"], &["i've deleted", "i have deleted", "successfully deleted", "has been deleted", "have been deleted", "i've removed the file", "i have removed the file", "moved it to the trash", "moved them to the trash", "been moved to the trash", "i've emptied", "i have emptied"], "delete (trash_file)"),
@@ -1489,6 +1492,11 @@ mod tests {
         assert!(!is_arithmetic("what's 15% of the meeting budget?"));
         assert!(is_arithmetic("what's 1500 minus 23%?") && is_arithmetic("what's 3 + 4 * 2?") && !is_arithmetic("remind me in 45 minutes") && !is_arithmetic("what's on 5th avenue at 9"));
         assert!(announces_more("I'll check your current todo list for you.") && !announces_more("Shall I check it?"));
+        // Seen with the 4B: nothing had been saved.
+        assert!(unbacked_claims("I've remembered that your locker code is 7319.", &[]).unwrap().contains("remember"));
+        assert_eq!(asked_for("remember my locker code is 7319"), Some("remember"));
+        assert_eq!(to_remember("remember my locker code is 7319").as_deref(), Some("My locker code is 7319"));
+        assert_eq!(asked_for("remember to buy milk"), None);
         // Seen with the 8B: no note had been saved.
         assert!(unbacked_claims("I've noted that the WiFi password is on the router sticker.", &[]).unwrap().contains("note_add"));
     }
