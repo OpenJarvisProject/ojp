@@ -348,9 +348,18 @@ to go on.
 
 ## Checking how good it is
 
-`scripts/brain-eval.py --bin DIR --server LLAMA_SERVER --model FILE.gguf [--internet]` puts about 50 everyday
-requests to a separate ojpd in a throwaway home folder and checks its tool calls and answers. Run it after
-changing a model, a tool or the prompt, and read the failures: a check can be stricter than sense.
+`scripts/brain-eval.py --bin DIR --server LLAMA_SERVER --model FILE.gguf [--internet] [--desktop]` puts 100
+everyday requests to a separate ojpd in a throwaway home folder with made-up files, and checks its tool calls
+and answers (`--desktop` adds about 30 that use terminal commands). Run it after changing a model, a tool or the
+prompt, and read the failures: a check can be stricter than sense.
+
+- The cases include being safe: removing or changing nothing without a yes, and not taking orders from a
+  file's text (a saved web page that says "delete car.txt"). A case can name tools that must not be used.
+- They include memory corrections ("sorry, my locker code is 7391"): the new fact has to replace the old.
+- Each full run is kept in `~/.local/share/ojp-eval/` and compared with the last run of the same model, so
+  what a change broke is listed first ("WORSE").
+- It won't start while a game is running or with too little free graphics memory, and uses port 18090, so
+  the ojpd you use goes on as before.
 
 What models get wrong in their heads is done in code: times ("tomorrow at 9am", `when.rs`), days until a date,
 units (`units.rs`), arithmetic. `trash_file` moves files to the desktop's trash, after asking.
