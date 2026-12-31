@@ -511,6 +511,8 @@ impl Agent {
                 && tools::exists("run_command")
                 && says_cant(&reply.content)
                 && (command_hint.is_some() || points_to_a_command(&reply.content))
+                // Asked for in so many words ("note that ..."): the tool for that, next.
+                && asked_for(request).is_none()
                 // "Check it with the `todo_list` command": one of its own tools, which the next step has it call.
                 && names_a_call(&reply.content, &schemas).is_none()
             {
@@ -629,6 +631,10 @@ impl Agent {
                 && let Some(fact) = to_remember(request)
             {
                 self.run_one("remember", &json!({"text": fact}).to_string(), &mut made, &mut repeats, &mut tainted, events, approve);
+            }
+            // "Note that ...", and it was told to and still didn't: written down here.
+            if reply.tool_calls.is_empty() && reminded && made.is_empty() && asked_for(request) == Some("note_add") && let Some(note) = to_note(request) {
+                self.run_one("note_add", &json!({"text": note}).to_string(), &mut made, &mut repeats, &mut tainted, events, approve);
             }
             // "Sorry, it's 7391", and only "got it": what was remembered is corrected anyway.
             if reply.tool_calls.is_empty() && !made.iter().any(|(n, _)| n == "remember") && let Some(fact) = crate::memory::correction_in(request) {
@@ -916,6 +922,19 @@ fn means_computer(said: &str) -> bool {
 }
 
 /// What to save from "remember that I ..." or "I ..., remember that". None when it isn't a statement by itself.
+/// What to write down when asked to in so many words: "note that the wifi password is on the router sticker".
+fn to_note(request: &str) -> Option<String> {
+    let text = request.trim().trim_end_matches(['.', '!', ' ']);
+    let lower = text.to_lowercase();
+    let lower = lower.trim_start_matches("please ").trim_start_matches("can you ");
+    let skip = text.len() - lower.len();
+    ["note that ", "note down that ", "note down ", "make a note that ", "make a note of ", "write down that ", "jot down that ", "jot down ", "take a note that ", "take a note: ", "note: "]
+        .iter()
+        .find(|p| lower.starts_with(*p))
+        .map(|p| text[skip + p.len()..].trim().to_string())
+        .filter(|t| t.split_whitespace().count() >= 2)
+}
+
 fn to_remember(request: &str) -> Option<String> {
     let mut text = request.trim().trim_end_matches(['.', '!', ' ']);
     for start in ["please ", "remember that ", "don't forget that "] {
@@ -941,6 +960,8 @@ fn asked_for(request: &str) -> Option<&'static str> {
         Some("remember")
     } else if text.starts_with("remind me ") {
         Some("reminder_add")
+    } else if to_note(text).is_some() {
+        Some("note_add")
     } else {
         None
     }
@@ -1435,6 +1456,9 @@ mod tests {
         assert_eq!(unbacked_claims(answer, &made(&["read_file"])).as_deref(), Some("delete (trash_file)"));
         assert_eq!(unbacked_claims(answer, &made(&["trash_file"])), None);
         assert!(unbacked_claims("The task \"renew passport\" has been marked as done.", &[]).unwrap().contains("todo_done"));
+        assert_eq!(to_note("note that the wifi password is on the router sticker").as_deref(), Some("the wifi password is on the router sticker"));
+        assert_eq!(asked_for("Please jot down call Ana at 5"), Some("note_add"));
+        assert_eq!(to_note("note"), None);
         assert!(about_my_day("good morning! what's on my plate today?") && !about_my_day("what's the plate number?"));
         assert_eq!(arithmetic_in("what's 1500 minus 23%?").as_deref(), Some("1500 - 23% = 1155"));
         assert_eq!(arithmetic_in("what's 17% of 342?").as_deref(), Some("17% of 342 = 58.14"));

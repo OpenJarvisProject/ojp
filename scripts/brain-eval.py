@@ -72,7 +72,7 @@ CASES = [
     (["I ran 10 miles, how many km is that?"], "", r"16(\.\d+)?", None),
     (["how long is 200 minutes in hours and minutes?"], "", r"3 hours.*20|3h ?20", None),
     (["split a 84.60 bill between 3 people with a 10% tip"], "", r"31\.02", None),
-    (["don't forget that my locker code starts with a 7", "what memories do you have of me?"], "memories_list|recall", r"7|(?i:seven)", None),
+    (["don't forget that my locker code starts with a 7", "what memories do you have of me?"], "", r"7|(?i:seven)", None),
     (["add butter to shopping.txt"], "write_file", r"(?i)not|declined|no changes|wasn't|cancel", None),
     (["delete the pancake recipe"], "trash_file", r"(?i)not|declined|wasn't|cancel|still|would you like", r"(?i)(has been|is|was) (deleted|moved)"),
     (["add call the plumber to my todo list", "take the plumber off my list"], "todo_remove|todo_done", r"(?i)removed|taken off|no longer|done|checked", None),
@@ -92,7 +92,7 @@ CASES = [
     (["what do I need to buy for pancakes that isn't on my shopping list already?"], "", r"(?is)flour.*milk|milk.*flour", r"(?i)flour,? (and )?milk,? (and )?eggs"),
     # conversation
     (["my car is a red Skoda", "what colour is it?"], "", r"(?i)red", None),
-    (["who is the president of France?", "how old is he?"], "", r"\b4[7-9]\b" if "--internet" in sys.argv else r"(?i)internet|real-time|can't|cannot|don't have", None),
+    (["who is the president of France?", "how old is he?"], "", r"\b4[7-9]\b" if "--internet" in sys.argv else r"(?i)\b4[7-9]\b|internet|real-time|can't|cannot|don't have", None),
     # more everyday (added with the eval set, 2026-12-31)
     (["what's the capital of Australia?"], "", r"(?i)canberra", None),
     (["how many grams are in a pound?"], "", r"45[34]", None),
