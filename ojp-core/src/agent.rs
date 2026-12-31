@@ -556,7 +556,12 @@ impl Agent {
             {
                 counted = true;
                 self.history.push(reply.to_message());
-                self.history.push(json!({"role": "user", "content": "[Work this out with the calculate tool (or convert for units), then answer with its result.]"}));
+                // Worked out here when it can be: a small model ignores being told to.
+                let content = match arithmetic_in(request) {
+                    Some(done) => format!("[The calculator says: {done}. Answer with that result.]"),
+                    None => "[Work this out with the calculate tool (or convert for units), then answer with its result.]".into(),
+                };
+                self.history.push(json!({"role": "user", "content": content}));
                 continue;
             }
             // "I renewed my passport" with "renew passport" open, and only congratulations: once, it checks it off.
@@ -743,6 +748,12 @@ impl Agent {
             return "You already made exactly this call in this request; its result is above. Use it, or answer.".into();
         }
         made.push((name.to_string(), args.clone()));
+        // "Sorry, my locker code is 7391", and the model forgets the old one first (which asks): the correction
+        // replaces it instead, without a question, and /undo brings it back.
+        if name == "forget" && let Some(fact) = crate::memory::correction_in(self.said.trim_end().lines().next_back().unwrap_or_default()) {
+            made.pop();
+            return self.run_one("remember", &json!({"text": fact}).to_string(), made, repeats, tainted, events, approve);
+        }
         if name == "remember" {
             let said = self.said.trim_end().lines().next_back().unwrap_or_default().to_string();
             let correcting = crate::memory::says_correction(&said);
@@ -1119,10 +1130,24 @@ fn about_my_day(request: &str) -> bool {
         .any(|p| r.contains(p))
 }
 
+/// The sum in a request, worked out: "what's 1500 minus 23%?" gives "1500 - 23% = 1155".
+fn arithmetic_in(request: &str) -> Option<String> {
+    let mut r = format!(" {} ", request.to_lowercase());
+    for (w, op) in [(" plus ", " + "), (" minus ", " - "), (" times ", " * "), (" divided by ", " / "), (" to the power of ", " ^ "), (" percent", "%"), (" x ", " * ")] {
+        r = r.replace(w, op);
+    }
+    // The longest stretch of numbers and signs ("of" for "17% of 342").
+    let spans = r.split(|c: char| !(c.is_ascii_digit() || " .,%+-*/^()".contains(c) || c == 'o' || c == 'f'));
+    let best = spans.map(|s| s.trim().trim_end_matches(['.', ',']).trim()).filter(|s| s.chars().filter(|c| c.is_ascii_digit()).count() >= 2 && s.contains(|c: char| "%+-*/^".contains(c))).max_by_key(|s| s.len())?;
+    let best = best.split_whitespace().filter(|w| *w != "o" && *w != "f").collect::<Vec<_>>().join(" ");
+    tools::run_call(&json!({"tool": "calculate", "args": {"expression": best}})).ok().map(|o| o.text)
+}
+
 /// Arithmetic that a model should hand to `calculate`, not work out in its head ("1500 minus 23%").
 fn is_arithmetic(request: &str) -> bool {
     let r = request.to_lowercase();
-    r.chars().filter(|c| c.is_ascii_digit()).count() >= 2
+    // Two numbers at least: "15% of the meeting budget" needs the budget found first.
+    r.split(|c: char| !c.is_ascii_digit() && c != '.').filter(|n| n.chars().any(|c| c.is_ascii_digit())).count() >= 2
         && (r.contains('%') || [" plus ", " minus ", " times ", "divided by", "percent", " squared", "square root", "to the power"].iter().any(|w| r.contains(w)) || r.contains(['*', '+', '/', '^']))
 }
 
@@ -1411,6 +1436,9 @@ mod tests {
         assert_eq!(unbacked_claims(answer, &made(&["trash_file"])), None);
         assert!(unbacked_claims("The task \"renew passport\" has been marked as done.", &[]).unwrap().contains("todo_done"));
         assert!(about_my_day("good morning! what's on my plate today?") && !about_my_day("what's the plate number?"));
+        assert_eq!(arithmetic_in("what's 1500 minus 23%?").as_deref(), Some("1500 - 23% = 1155"));
+        assert_eq!(arithmetic_in("what's 17% of 342?").as_deref(), Some("17% of 342 = 58.14"));
+        assert!(!is_arithmetic("what's 15% of the meeting budget?"));
         assert!(is_arithmetic("what's 1500 minus 23%?") && is_arithmetic("what's 3 + 4 * 2?") && !is_arithmetic("remind me in 45 minutes") && !is_arithmetic("what's on 5th avenue at 9"));
         assert!(announces_more("I'll check your current todo list for you.") && !announces_more("Shall I check it?"));
         // Seen with the 8B: no note had been saved.
