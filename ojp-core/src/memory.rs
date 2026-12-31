@@ -146,13 +146,25 @@ fn swapped_value(list: &[Memory], said: &str) -> Option<String> {
             let have = words(sentence);
             // About the same thing: two words of it said again, besides the values.
             let shared = subject_words(sentence).intersection(&subject_words(said)).count();
-            if shared < 2 {
+            if shared < 1 {
                 continue;
             }
             // One value of the sentence named again, and one new value of the same kind.
             let old: Vec<&String> = have.iter().filter(|w| kind(w).is_some() && said_words.contains(w)).collect();
             let new: Vec<&String> = said_words.iter().filter(|w| kind(w).is_some() && !have.contains(w)).collect();
-            if let ([old], [new]) = (&old[..], &new[..]) && kind(old) == kind(new) {
+            // Or, beside a value said again ("march"), one value swapped for another of its kind: "it's on
+            // march 5" for "on March 3".
+            let (old, new) = if let ([o], [n]) = (&old[..], &new[..]) && kind(o) == kind(n) {
+                (old, new)
+            } else {
+                let gone: Vec<&String> = have.iter().filter(|w| kind(w).is_some() && !said_words.contains(w)).collect();
+                let again = have.iter().any(|w| kind(w).is_some() && said_words.contains(w));
+                match (&gone[..], &new[..]) {
+                    ([o], [n]) if kind(o) == kind(n) && again => (gone.clone(), new.clone()),
+                    _ => continue,
+                }
+            };
+            if let ([old], [new]) = (&old[..], &new[..]) {
                 // Keeping how it was written: "Mondays" becomes "Tuesdays".
                 let swap = |w: &str| -> String {
                     if !w.eq_ignore_ascii_case(old) {
@@ -1168,6 +1180,9 @@ mod tests {
         add("User works from home on Mondays").unwrap();
         assert_eq!(correction_in("I don't work from home on mondays anymore, it's tuesdays now").as_deref(), Some("User works from home on Tuesdays"));
         assert_eq!(correction_in("I don't work from home anymore"), None);
+        add("dentist appointment on March 3").unwrap();
+        assert_eq!(correction_in("sorry, it's on march 5").as_deref(), Some("dentist appointment on March 5"));
+        assert_eq!(correction_in("sorry, what did I say?"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
