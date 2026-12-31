@@ -126,6 +126,11 @@ export global Chat {
     callback organize-chat(string, bool, string);
     // Every tag in use, and what the list shows: "" (all but archived), a tag, or "archived".
     in-out property <[string]> tags;
+    // Every tag on any chat, archived ones too: offered for picking when tagging a chat.
+    in-out property <[string]> known-tags;
+    // Whether tags as typed include one, and the typed tags with one added or taken out.
+    pure callback has-tag(string, string) -> bool;
+    pure callback toggle-tag(string, string) -> string;
     in-out property <bool> has-archived;
     in-out property <string> filter;
     callback filter-changed();
@@ -505,14 +510,15 @@ component Bubble inherits Rectangle {
     property <bool> fired;
     property <bool> down: press.pressed;
     changed down => { if (!self.down) { self.fired = false; } }
-    // The user's words sit in a tinted bubble; replies are plain text on the page, like a document; a line
-    // with only the grey part (a notice) stands alone, quieter still.
+    // The user's words sit in an accent-tinted bubble on the right, replies in a grey one on the left; a line
+    // with only the grey part (a notice) stands alone without one, quieter still.
     property <bool> note: !message.from-user && message.text == "";
+    property <bool> boxed: !root.note;
     // The grey line: when it was said, then the route and timing. A notice alone has no time.
     property <string> line: message.text == "" || message.time == "" ? message.meta
         : message.meta == "" ? message.time : message.time + " · " + message.meta;
-    property <length> pad-x: message.from-user ? 16px : 2px;
-    property <length> pad-y: message.from-user ? 10px : 2px;
+    property <length> pad-x: root.boxed ? 16px : 2px;
+    property <length> pad-y: root.boxed ? 10px : 2px;
     property <length> inner: self.width - 2 * self.pad-x;
     property <length> text-height: message.text == "" ? 0px
         : (!message.from-user && message.blocks.length > 0) ? math.preferred-height : txt.preferred-height;
@@ -520,9 +526,14 @@ component Bubble inherits Rectangle {
     property <length> meta-height: root.line == "" ? 0px : meta.preferred-height;
     // A little more than the words measure: at a phone's screen scaling, the exact width rounded down and
     // a one-word message counted as wrapping onto a second line.
-    width: message.from-user ? min(root.column * 0.8, max(txt.preferred-width, line-width.preferred-width) + 2 * self.pad-x + 6px) : root.column;
+    // A reply may hold a wide table or code or a formula, so it gets more of the column, and all of it when it
+    // has formulas (whose pictures don't report a width to fit to).
+    width: root.note ? root.column
+        : !message.from-user && message.blocks.length > 0 ? root.column * 0.92
+        : min(root.column * (message.from-user ? 0.8 : 0.92), max(txt.preferred-width, line-width.preferred-width) + 2 * self.pad-x + 6px);
     height: self.pad-y * 2 + self.text-height + self.gap + self.meta-height;
-    background: message.from-user ? Palette.accent-background.transparentize(78%) : transparent;
+    background: message.from-user ? Palette.accent-background.transparentize(78%)
+        : root.boxed ? Palette.foreground.transparentize(93%) : transparent;
     border-radius: Look.material ? 22px : 14px;
     // Measures the grey line on one line, for the width of the user's bubble.
     line-width := Text {
@@ -736,7 +747,7 @@ component ChatPage inherits Rectangle {
                     // are a bubble on the right that is only as wide as they need. The row's height comes from
                     // the bubble's, which measures its texts at their real width (see Bubble).
                     if message.from-user || message.text != "" || message.meta != "": Rectangle {
-                        property <length> top: message.from-user ? 10px : 4px;
+                        property <length> top: message.text != "" ? 10px : 4px;
                         height: bubble.height + self.top + 4px;
                         background: message.selected ? Palette.accent-background.transparentize(80%) : transparent;
                         bubble := Bubble {
@@ -2243,7 +2254,26 @@ export component AppWindow inherits Window {
                 padding: 18px;
                 spacing: 12px;
                 Text { text: "Tags"; font-weight: 700; font-size: 1.1rem; }
-                Text { text: "Separate them with commas. The chat list can then show only the chats with one."; font-size: 0.8rem; opacity: 0.65; wrap: word-wrap; }
+                Text {
+                    text: Chat.known-tags.length > 0 ? "Tap a tag to add or remove it, or type new ones separated by commas. The chat list can then show only the chats with one."
+                        : "Separate them with commas. The chat list can then show only the chats with one.";
+                    font-size: 0.8rem;
+                    opacity: 0.65;
+                    wrap: word-wrap;
+                }
+                if Chat.known-tags.length > 0: Flickable {
+                    height: 32px;
+                    content-width: known.preferred-width;
+                    content-height: 32px;
+                    known := HorizontalLayout {
+                        spacing: 6px;
+                        for tag in Chat.known-tags: Chip {
+                            text: tag;
+                            on: Chat.has-tag(root.tags-text, tag);
+                            clicked => { root.tags-text = Chat.toggle-tag(root.tags-text, tag); }
+                        }
+                    }
+                }
                 AppField {
                     text <=> root.tags-text;
                     autofocus: true;

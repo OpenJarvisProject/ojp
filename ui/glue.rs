@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use ojp_core::chats::{ChatInfo, ChatStore, StoredChat, StoredMessage};
+use ojp_core::chats::{ChatInfo, ChatStore, StoredChat, StoredMessage, clean_tags};
 use ojp_core::download::{self, Item};
 use ojp_core::storage::{self, Location};
 use ojp_core::{Config, Engine, Event};
@@ -476,6 +476,16 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
     chat.on_organize_chat({
         let send = send.clone();
         move |id, archived, tags| send(Request::OrganizeChat(id.into(), archived, tags.into()))
+    });
+    chat.on_has_tag(|typed, tag| clean_tags(&[typed.as_str()]).iter().any(|t| t.eq_ignore_ascii_case(&tag)));
+    chat.on_toggle_tag(|typed, tag| {
+        let mut tags = clean_tags(&[typed.as_str()]);
+        let before = tags.len();
+        tags.retain(|t| !t.eq_ignore_ascii_case(&tag));
+        if tags.len() == before {
+            tags.push(tag.to_string());
+        }
+        tags.join(", ").into()
     });
     chat.on_filter_changed({
         let weak = ui.as_weak();
@@ -1059,13 +1069,18 @@ fn show_list(chat: &Chat) {
     let filter = chat.get_filter().to_string();
     ALL_CHATS.with(|all| {
         let all = all.borrow();
-        let mut tags: Vec<String> = Vec::new();
-        for t in all.iter().filter(|c| !c.archived).flat_map(|c| &c.tags) {
-            if !tags.iter().any(|k| k.eq_ignore_ascii_case(t)) {
-                tags.push(t.clone());
+        let gather = |archived_too: bool| {
+            let mut tags: Vec<String> = Vec::new();
+            for t in all.iter().filter(|c| archived_too || !c.archived).flat_map(|c| &c.tags) {
+                if !tags.iter().any(|k| k.eq_ignore_ascii_case(t)) {
+                    tags.push(t.clone());
+                }
             }
-        }
-        tags.sort_by_key(|t| t.to_lowercase());
+            tags.sort_by_key(|t| t.to_lowercase());
+            tags
+        };
+        let tags = gather(false);
+        let known = gather(true);
         let archived = all.iter().any(|c| c.archived);
         // A filter that has nothing left to show goes back to all.
         let filter = if filter == "archived" && archived || tags.iter().any(|t| *t == filter) { filter } else { String::new() };
@@ -1080,6 +1095,7 @@ fn show_list(chat: &Chat) {
             .collect();
         chat.set_filter(filter.into());
         chat.set_tags(Rc::new(VecModel::from(tags.into_iter().map(slint::SharedString::from).collect::<Vec<_>>())).into());
+        chat.set_known_tags(Rc::new(VecModel::from(known.into_iter().map(slint::SharedString::from).collect::<Vec<_>>())).into());
         chat.set_has_archived(archived);
         chat.set_chats(Rc::new(VecModel::from(rows)).into());
     });

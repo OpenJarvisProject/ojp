@@ -298,7 +298,8 @@ phone, or the other way round. When a chat changes, every app showing it is told
   tap more to add them, then Copy: one message is copied as it is, several with who said each and when.
   With one picked, "Select text" copies part of it.
 - A chat's menu can archive it (out of the list, found under the Archived filter, never deleted) and
-  give it tags ("work, trip"); the filters at the top of the list then show one tag's chats.
+  give it tags: tap tags already used on other chats to add or remove them, or type new ones ("work, trip").
+  The filters at the top of the list then show one tag's chats.
 
 ### Notifications on the phone
 
