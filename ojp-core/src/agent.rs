@@ -1066,7 +1066,7 @@ fn shows_itself(request: &str, said: &str) -> bool {
 /// Has the user spoken of deleting anything in this conversation?
 fn wants_deleted(said: &str) -> bool {
     let said = said.to_lowercase();
-    said.split(|c: char| !c.is_alphanumeric()).any(|w| ["delet", "remov", "trash", "eras", "clean", "clear", "bin", "wipe", "dump", "rid", "throw", "toss", "discard", "tidy"].iter().any(|d| w.starts_with(d)))
+    said.split(|c: char| !c.is_alphanumeric()).any(|w| ["delet", "remov", "trash", "eras", "clean", "clear", "bin", "wipe", "dump", "rid", "throw", "toss", "discard", "tidy", "empty", "emptie"].iter().any(|d| w.starts_with(d)))
 }
 
 /// A tool call written as the whole answer: `{"name": "open_app", "arguments": {"name": "Firefox"}}`.
