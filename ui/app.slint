@@ -1551,10 +1551,18 @@ component SettingsPage inherits Rectangle {
                 horizontal-stretch: 1;
             }
         }
-        ScrollView {
+        settings-scroll := ScrollView {
             vertical-stretch: 1;
             mouse-drag-pan-enabled: true;
+            // As far down as the last item really is (see the width below).
+            viewport-height: max(self.visible-height, settings-end.y + settings-end.height);
+            viewport-width: self.visible-width;
             VerticalLayout {
+                // Its width given, not left to the layout: a wrapped text measured without it counts as one
+                // long line, the page comes out shorter than it is, and its end can't be scrolled to.
+                width: settings-scroll.visible-width;
+                height: self.preferred-height;
+                y: 0px;
                 padding: 16px;
                 spacing: 14px;
                 alignment: start;
@@ -1993,7 +2001,7 @@ component SettingsPage inherits Rectangle {
                     opacity: 0.65;
                 }
                 // Room under the last item, so it can be scrolled clear of the phone's navigation bar.
-                Rectangle { height: 140px; }
+                settings-end := Rectangle { height: 140px; }
             }
         }
     }
