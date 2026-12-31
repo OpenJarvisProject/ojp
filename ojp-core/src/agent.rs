@@ -461,6 +461,8 @@ impl Agent {
         }
         // Calls already made in this turn, to catch a model that repeats itself instead of answering.
         let mut made: Vec<(String, Value)> = Vec::new();
+        // Calls in `made` that failed: they back no "I've done it" in the answer.
+        let mut failed: Vec<usize> = Vec::new();
         let mut repeats = 0;
         // Becomes true once the turn has read text that someone else wrote (files, web pages, command output).
         let mut tainted = false;
@@ -554,7 +556,8 @@ impl Agent {
                 continue;
             }
             // "I've added these to your todo list", with no tool that did: once, it has to do it or say it didn't.
-            if reply.tool_calls.is_empty() && let Some(missing) = unbacked_claims(&reply.content, &made) {
+            let worked: Vec<(String, Value)> = made.iter().enumerate().filter(|(i, _)| !failed.contains(i)).map(|(_, m)| m.clone()).collect();
+            if reply.tool_calls.is_empty() && let Some(missing) = unbacked_claims(&reply.content, &worked) {
                 if !checked {
                     checked = true;
                     events(AgentEvent::Notice("checking what was really done".into()));
@@ -614,7 +617,11 @@ impl Agent {
             }
             let only_one = made.is_empty() && reply.tool_calls.len() == 1;
             for (id, name, raw_args) in &reply.tool_calls {
+                let before = made.len();
                 let mut result = self.run_one(name, raw_args, &mut made, &mut repeats, &mut tainted, events, approve);
+                if made.len() > before && result.starts_with("Error") {
+                    failed.push(made.len() - 1);
+                }
                 if name == "find_files" && result.contains(" match(es)") {
                     // "1 match" gets taken for what is in the file.
                     let names: Vec<String> = result.lines().skip(1).map(crate::tools_ext::with_line_count).collect();
@@ -958,6 +965,7 @@ fn unbacked_claims(answer: &str, made: &[(String, Value)]) -> Option<String> {
         (&["todo_add"], &["added to your todo", "added to your to-do", "added these to your", "added them to your", "added it to your todo", "added it to your to-do", "been added to your todo", "been added to your to-do", "put them on your todo", "put it on your todo"], "add to the todo list (todo_add)"),
         (&["write_file"], &["i have written", "i've written", "i wrote", "and written", "and wrote", "have also written", "has been written", "have been written", "i've saved it to", "i have saved it to", "saved it to ~", "saved to ~", "i've created the file", "i have created the file", "file has been created"], "write the file (write_file)"),
         (&["reminder_add", "remind", "set_timer"], &["i will remind", "i'll remind", "reminder is set", "reminder set", "reminder has been set", "i've set a reminder", "i have set a reminder", "set a reminder for"], "set the reminder (reminder_add)"),
+        (&["todo_done"], &["has been marked as done", "have been marked as done", "i've marked", "i have marked", "i've checked off", "i have checked off", "has been checked off", "marked it as done", "marked it done"], "check it off (todo_done)"),
         (&["note_add"], &["saved a note", "note has been saved", "wrote it down", "written it down", "i've noted", "i have noted", "made a note", "added a note", "saved it as a note", "saved that as a note", "added it to your notes", "added that to your notes"], "save the note (note_add)"),
         (&["trash_file", "run_command"], &["i've deleted", "i have deleted", "successfully deleted", "has been deleted", "have been deleted", "i've removed the file", "i have removed the file", "moved it to the trash", "moved them to the trash", "been moved to the trash", "i've emptied", "i have emptied"], "delete (trash_file)"),
     ];
@@ -1356,6 +1364,7 @@ mod tests {
         let answer = "I've successfully deleted both Documents/car.txt and Documents/shopping.txt as requested.";
         assert_eq!(unbacked_claims(answer, &made(&["read_file"])).as_deref(), Some("delete (trash_file)"));
         assert_eq!(unbacked_claims(answer, &made(&["trash_file"])), None);
+        assert!(unbacked_claims("The task \"renew passport\" has been marked as done.", &[]).unwrap().contains("todo_done"));
         // Seen with the 8B: no note had been saved.
         assert!(unbacked_claims("I've noted that the WiFi password is on the router sticker.", &[]).unwrap().contains("note_add"));
     }

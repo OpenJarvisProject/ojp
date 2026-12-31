@@ -48,6 +48,13 @@ fn save(path: &Path, list: &List) -> Result<()> {
 /// The one item `which` means: its number ("3", "#3"), its exact text, or words only it contains.
 fn pick(items: &[Item], which: &str) -> Result<usize> {
     let which = which.trim();
+    // "1. renew passport", as the list shows it: item 1, if that is what it says.
+    if let Some((n, rest)) = which.split_once(['.', ')']) && let Ok(id) = n.trim().trim_start_matches('#').parse::<u64>() {
+        let rest = rest.trim().to_lowercase();
+        if let Some(i) = items.iter().position(|i| i.id == id && (rest.is_empty() || i.text.to_lowercase().contains(&rest) || rest.contains(&i.text.to_lowercase()))) {
+            return Ok(i);
+        }
+    }
     if let Ok(id) = which.trim_start_matches('#').parse::<u64>() {
         return items.iter().position(|i| i.id == id).with_context(|| format!("there is no item {id} on the todo list"));
     }
@@ -227,6 +234,9 @@ mod tests {
         assert_eq!(show().unwrap(), "2 open item(s):\n2. Buy bread\n4. Clean the printer\nAlready done:\n1. Buy milk");
         assert_eq!(context().unwrap(), "2. Buy bread; 4. Clean the printer");
         assert!(done("9").is_err());
+        // As the list shows it (seen with the 8B).
+        assert_eq!(done("2. Buy bread").unwrap(), "Checked off: 2. Buy bread");
+        assert!(done("4) clean the printer").unwrap().starts_with("Checked off: 4."));
         // A damaged file is reported and left alone.
         std::fs::write(&file, "{oops").unwrap();
         assert!(add("x").is_err());
