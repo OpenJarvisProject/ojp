@@ -132,7 +132,10 @@ pub fn is_report(said: &str) -> bool {
     let mut start = words.iter().skip_while(|w| matches!(**w, "ok" | "okay" | "hey" | "so" | "and" | "well" | "yay")).copied();
     matches!(start.next(), Some("i" | "i've" | "we" | "we've"))
         && start.find(|w| !matches!(*w, "have" | "just" | "finally" | "already" | "also")).is_some_and(|w| {
-            matches!(w, "finished" | "did" | "completed" | "done" | "bought" | "called" | "paid" | "cleaned" | "fixed" | "sent" | "made" | "got" | "went" | "washed" | "wrote")
+            // "renewed", "watered": any regular past tense, and the common irregular ones.
+            // Not those that say something is still to be done ("I decided to learn Rust").
+            (w.len() > 4 && w.ends_with("ed") && !matches!(w, "decided" | "wanted" | "planned" | "needed" | "started" | "promised" | "hoped" | "tried" | "agreed" | "offered" | "intended" | "managed" | "used" | "seemed" | "noticed" | "realised" | "realized" | "remembered"))
+                || matches!(w, "finished" | "did" | "completed" | "done" | "bought" | "called" | "paid" | "cleaned" | "fixed" | "sent" | "made" | "got" | "went" | "washed" | "wrote" | "took" | "gave" | "ran" | "read" | "sold" | "found" | "met" | "brought" | "picked")
         })
         && !words.iter().any(|w| matches!(*w, "add" | "todo" | "list" | "task" | "need" | "remind" | "but" | "now" | "next" | "should" | "must"))
 }
@@ -184,10 +187,10 @@ mod tests {
 
     #[test]
     fn a_report_is_not_a_new_task() {
-        for yes in ["I finished my homework", "ok I just cleaned the kitchen", "I've finally paid the rent!"] {
+        for yes in ["I finished my homework", "ok I just cleaned the kitchen", "I've finally paid the rent!", "I renewed my passport", "I watered the plants"] {
             assert!(is_report(yes), "{yes}");
         }
-        for no in ["add finish my homework", "I need to call Dana", "I bought paint, now I need brushes", "I got a task for my list: call Dana", "buy milk", "I did the sink but the tub is left", "what did I do"] {
+        for no in ["add finish my homework", "I need to call Dana", "I bought paint, now I need brushes", "I got a task for my list: call Dana", "buy milk", "I did the sink but the tub is left", "what did I do", "I decided to learn Rust", "I need to renew my passport"] {
             assert!(!is_report(no), "{no}");
         }
     }

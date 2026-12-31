@@ -251,7 +251,16 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
                 print!("{question} [y/N] ");
                 out.flush()?;
                 let mut answer = String::new();
-                std::io::stdin().lock().read_line(&mut answer)?;
+                // Scripted (OJPC_APPROVE=no or yes): answered without reading a line, which is the next request.
+                match std::env::var("OJPC_APPROVE") {
+                    Ok(given) if !given.is_empty() => {
+                        println!("{given}");
+                        answer = given;
+                    }
+                    _ => {
+                        std::io::stdin().lock().read_line(&mut answer)?;
+                    }
+                }
                 let yes = matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "ok" | "sure" | "go" | "do it");
                 client.conn.send(&ClientMsg::Approve { yes })?;
             }

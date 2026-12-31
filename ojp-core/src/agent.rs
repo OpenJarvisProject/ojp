@@ -464,6 +464,7 @@ impl Agent {
         let mut reminded = false;
         let mut searched = false;
         let mut checked = false;
+        let mut ticked = false;
         self.declined.clear();
         let mut nudges = 0;
         let mut hinted = self.hints(request).1;
@@ -501,6 +502,8 @@ impl Agent {
                 && tools::exists("run_command")
                 && says_cant(&reply.content)
                 && (command_hint.is_some() || points_to_a_command(&reply.content))
+                // "Check it with the `todo_list` command": one of its own tools, which the next step has it call.
+                && names_a_call(&reply.content, &schemas).is_none()
             {
                 reminded = true;
                 events(AgentEvent::Notice("trying again, with a command".into()));
@@ -533,6 +536,18 @@ impl Agent {
                 nudges += 1;
                 self.history.push(reply.to_message());
                 self.history.push(json!({"role": "user", "content": "[Go on: do that now with the tools.]"}));
+                continue;
+            }
+            // "I renewed my passport" with "renew passport" open, and only congratulations: once, it checks it off.
+            if reply.tool_calls.is_empty()
+                && !ticked
+                && !made.iter().any(|(n, _)| n == "todo_done")
+                && crate::todo::is_report(request)
+                && let Some((id, text)) = crate::todo::maybe_done(request)
+            {
+                ticked = true;
+                self.history.push(reply.to_message());
+                self.history.push(json!({"role": "user", "content": format!("[The user said they did open todo item {id} ({text}). Call todo_done with item {id} now, then answer briefly.]")}));
                 continue;
             }
             // "I've added these to your todo list", with no tool that did: once, it has to do it or say it didn't.
@@ -696,6 +711,9 @@ impl Agent {
             return "You already made exactly this call in this request; its result is above. Use it, or answer.".into();
         }
         made.push((name.to_string(), args.clone()));
+        if name == "remember" {
+            crate::memory::set_correcting(self.said.trim_end().lines().next_back().is_some_and(crate::memory::says_correction));
+        }
         if name == "todo_add" && self.said.trim_end().lines().next_back().is_some_and(crate::todo::is_report) {
             return "Not added: the user said they already did this, so it isn't a task. Just answer them.".into();
         }
@@ -969,6 +987,11 @@ fn wants_deleted(said: &str) -> bool {
 /// A tool call written as the whole answer: `{"name": "open_app", "arguments": {"name": "Firefox"}}`.
 fn written_call(text: &str) -> Option<(String, String)> {
     let text = text.trim().trim_start_matches("<tool_call>").trim_end_matches("</tool_call>").trim();
+    // Only the name of a tool that needs nothing: "notes_list", "`todo_list()`".
+    let bare = text.trim_matches('`').trim_end_matches("()");
+    if tools::takes_nothing(bare) {
+        return Some((bare.to_string(), "{}".into()));
+    }
     let call: Value = serde_json::from_str(text).ok()?;
     let name = call["name"].as_str().filter(|n| tools::exists(n) || n.starts_with("phone_"))?;
     Some((name.to_string(), call.get("arguments").filter(|a| a.is_object())?.to_string()))
@@ -1327,6 +1350,10 @@ mod tests {
         assert!(!about_itself("what are your opening hours, Joe's Pizza? search it"));
         assert_eq!(written_call(r#"{"name": "get_time", "arguments": {}}"#), Some(("get_time".into(), "{}".into())));
         assert!(written_call(r#"{"name": "launch_rockets", "arguments": {}}"#).is_none() && written_call("Hello.").is_none());
+        // Seen with the 8B: the answer was only the name of the tool.
+        assert_eq!(written_call("notes_list"), Some(("notes_list".into(), "{}".into())));
+        assert_eq!(written_call("`todo_list()`"), Some(("todo_list".into(), "{}".into())));
+        assert!(written_call("read_file").is_none());
         assert!(wants_deleted("get rid of the old list") && !wants_deleted("zip up my Documents folder"));
         assert!(shows_itself("give a test of your capabilities", "") && shows_itself("try all of them", "what can you do?\ntry all of them\n"));
         assert!(!shows_itself("try the other file", "read my notes\ntry the other file\n") && !shows_itself("what can you do?", "what can you do?\n"));

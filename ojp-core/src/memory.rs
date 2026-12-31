@@ -64,6 +64,57 @@ pub fn set_chat(chat: u64) {
     CHAT.with(|c| c.set(chat));
 }
 
+thread_local! {
+    /// The user's words say they are correcting something ("sorry, it's Mira"): see [`corrects`].
+    static CORRECTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the last [`add`] on this thread replaced, if it corrected a memory.
+    static REPLACED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether what the user just said corrects something (set before the model's `remember` runs).
+pub fn set_correcting(yes: bool) {
+    CORRECTING.with(|c| c.set(yes));
+}
+
+/// What the last save on this thread replaced: the old words, when it was a correction.
+pub fn take_replaced() -> Option<String> {
+    REPLACED.with(|r| r.borrow_mut().take())
+}
+
+/// Does the user say they are correcting or changing something they told before?
+pub fn says_correction(said: &str) -> bool {
+    let t = format!(" {} ", said.to_lowercase().replace('\u{2019}', "'"));
+    [" sorry", " actually", "wrong", "mistake", "mistaken", " i meant", " not ", "n't", "anymore", "no longer", "instead", "correction", " correct ", "changed", " now", " moved"]
+        .iter()
+        .any(|p| t.contains(p))
+}
+
+/// Is `new` the same fact as `old` with its value changed: "locker code is 7391" for "locker code is 7319",
+/// "sister is called Mira" for "... Mara"? The same words but one or two swapped for others. Swapped numbers
+/// (only digits) are always a correction; swapped words only when the user says so (`said_so`), or "I like cats" would replace
+/// "I like dogs".
+fn corrects(old: &str, new: &str, said_so: bool) -> bool {
+    // Words that only say that something is corrected.
+    const SAYS: &[&str] = &["sorry", "actually", "wrong", "mistake", "mistaken", "correct", "correction", "instead", "anymore", "longer", "meant", "now", "not", "no", "changed", "new", "don", "doesn", "isn", "t", "user"];
+    let set = |t: &str| terms(t).into_iter().filter(|w| !SAYS.contains(&w.as_str())).collect::<HashSet<String>>();
+    let (o, n) = (set(old), set(new));
+    let gone: Vec<&String> = o.difference(&n).collect();
+    let added: Vec<&String> = n.difference(&o).collect();
+    let shared = o.intersection(&n).any(|w| w.chars().count() >= 3 && !w.chars().all(|c| c.is_ascii_digit()));
+    if !shared || gone.is_empty() || gone.len() != added.len() || gone.len() > 2 {
+        return false;
+    }
+    said_so || gone.iter().chain(&added).all(|w| w.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The memory, and the sentence in it, that `text` corrects. A memory added to in one conversation holds
+/// several sentences ("A. B"); only the one that is no longer true is replaced.
+fn corrected(list: &[Memory], text: &str, said_so: bool) -> Option<(usize, String)> {
+    list.iter().enumerate().rev().find_map(|(i, m)| {
+        m.text.split(". ").map(|s| s.trim().trim_end_matches(['.', '!'])).find(|s| corrects(s, text, said_so)).map(|s| (i, s.to_string()))
+    })
+}
+
 fn current_chat() -> u64 {
     CHAT.with(|c| c.get())
 }
@@ -353,6 +404,33 @@ pub fn add(text: &str) -> Result<Memory> {
     }
     let created = now().max(list.iter().map(|m| m.created + 1).max().unwrap_or(0));
     let mut tombs = read_tombstones();
+    REPLACED.with(|r| r.borrow_mut().take());
+    // A correction replaces what it corrects (`/undo` brings that back), instead of being kept beside it.
+    if let Some((i, part)) = corrected(&list, &text, CORRECTING.with(|c| c.get())) {
+        let m = &mut list[i];
+        let mut old = m.clone();
+        old.was = None;
+        tombs.retain(|t| t.key != key_of(&old.text));
+        tombs.push(Tombstone { key: key_of(&old.text), at: created });
+        let whole = m.text.trim().trim_end_matches(['.', '!']) == part;
+        m.text = if whole {
+            text.clone()
+        } else {
+            m.text.split(". ").map(|s| if s.trim().trim_end_matches(['.', '!']) == part { text.trim_end_matches(['.', '!']) } else { s }).collect::<Vec<_>>().join(". ")
+        };
+        m.summary = auto_summary(&m.text);
+        if whole {
+            m.tags = auto_tags(&m.text);
+        }
+        m.was = Some(Box::new(old));
+        m.created = created;
+        m.reviewed = false;
+        let memory = m.clone();
+        write(&list)?;
+        write_tombstones(&tombs)?;
+        REPLACED.with(|r| *r.borrow_mut() = Some(part));
+        return Ok(memory);
+    }
     if let Some(i) = same_talk(&list, &text, chat) {
         let memory = join(&mut list, i, &text, created, &mut tombs);
         write(&list)?;
@@ -970,6 +1048,41 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         unsafe { std::env::set_var("OJP_MEMORY_FILE", dir.join("memory.jsonl")) };
         (guard, dir)
+    }
+
+    #[test]
+    fn a_correction_replaces_what_it_corrects() {
+        let (_g, dir) = fresh();
+        let texts = || list().into_iter().map(|m| m.text).collect::<Vec<_>>();
+        // A number swapped: a correction, said so or not.
+        set_correcting(false);
+        add("User's locker code is 7319").unwrap();
+        add("User's locker code is 7391").unwrap();
+        assert_eq!(take_replaced().as_deref(), Some("User's locker code is 7319"));
+        // A name swapped only counts when the user says it's a correction.
+        add("User likes dogs").unwrap();
+        add("User likes cats").unwrap();
+        assert_eq!(take_replaced(), None);
+        set_correcting(says_correction("I made a mistake, my sister is called Mira"));
+        add("User's sister is called Mara").unwrap();
+        add("User's sister is called Mira").unwrap();
+        set_correcting(false);
+        let now = texts();
+        assert!(now.contains(&"User's locker code is 7391".to_string()) && !now.iter().any(|t| t.contains("7319")), "{now:?}");
+        assert!(now.iter().any(|t| t.contains("dogs")) && now.iter().any(|t| t.contains("cats")), "{now:?}");
+        assert!(now.iter().any(|t| t.contains("Mira")) && !now.iter().any(|t| t.contains("Mara")), "{now:?}");
+        // /undo brings back what was corrected.
+        undo().unwrap();
+        assert!(texts().iter().any(|t| t.contains("Mara")), "{:?}", texts());
+        // More about a thing is no correction: "Mara lives in Oslo" keeps "called Mara".
+        assert!(!corrects("User's sister is called Mara", "User's sister Mara lives in Oslo", true));
+        assert!(!corrects("User's flight is at 7am", "User's train is at 9am", false));
+        assert!(!corrects("Ana's birthday is March 3", "Ben's birthday is March 3", false));
+        // In a memory of several sentences, only the one corrected changes.
+        let joined = vec![Memory { id: 9, text: "User works from home on Mondays. User's boss is Ann".into(), ..Default::default() }];
+        assert_eq!(corrected(&joined, "User works from home on Tuesdays", true).map(|(_, s)| s).as_deref(), Some("User works from home on Mondays"));
+        assert!(says_correction("I don't work from home on mondays anymore") && !says_correction("remember my birthday is in june"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

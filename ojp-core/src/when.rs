@@ -391,6 +391,35 @@ impl Every {
 
 /// How far away a date is, in words.
 pub fn days_until(text: &str, now: Local) -> Result<String> {
+    // Two dates, "march 1 to april 15": the days between them, not from today.
+    let lower = text.to_lowercase();
+    for sep in [" to ", " until ", " till ", " and "] {
+        if let Some((a, b)) = lower.split_once(sep) {
+            let a = a.trim().trim_start_matches("from ").trim_start_matches("between ").trim();
+            let start = on_day(a, now)?;
+            let mut end = on_day(b.trim(), now)?;
+            // "december 1 to january 5": the January after that December.
+            if end.day < start.day {
+                end = on_day(b.trim(), start)?;
+            }
+            let n = end.day - start.day;
+            let (from, to) = (say(start, now), say(end, now));
+            let (from, to) = (from.split(" at ").next().unwrap_or(&from), to.split(" at ").next().unwrap_or(&to));
+            return Ok(format!("{n} day{} from {from} to {to}.", if n == 1 { "" } else { "s" }));
+        }
+    }
+    let at = on_day(text, now)?;
+    let on = say(at, now);
+    let on = on.split(" at ").next().unwrap_or(&on);
+    Ok(match at.day - now.day {
+        0 => "That is today.".into(),
+        1 => format!("1 day: it is {on}."),
+        n => format!("{n} days: it is on {on}."),
+    })
+}
+
+/// The day `text` names (holidays by name too), the next one after `now`.
+fn on_day(text: &str, now: Local) -> Result<Local> {
     // Only the day counts; by the end of it, so that today isn't over.
     let lower = text.to_lowercase();
     let named = lower.trim().trim_end_matches(" day").trim_end_matches(" eve");
@@ -403,14 +432,7 @@ pub fn days_until(text: &str, now: Local) -> Result<String> {
         "valentine's" | "valentines" => "february 14",
         _ => text,
     };
-    let at = parse(&format!("{text} 23:59"), now).or_else(|_| parse(text, now))?;
-    let on = say(at, now);
-    let on = on.split(" at ").next().unwrap_or(&on);
-    Ok(match at.day - now.day {
-        0 => "That is today.".into(),
-        1 => format!("1 day: it is {on}."),
-        n => format!("{n} days: it is on {on}."),
-    })
+    parse(&format!("{text} 23:59"), now).or_else(|_| parse(text, now))
 }
 
 fn number_word(w: &str) -> Option<f64> {
@@ -619,6 +641,10 @@ mod tests {
         assert_eq!(d("2026-12-20"), "1 day: it is tomorrow (Sunday, December 20).");
         assert_eq!(d("december 19"), "That is today.");
         assert!(days_until("easter", now).is_err());
+        // Between two dates, not from today.
+        assert!(d("march 1 to april 15").starts_with("45 days from"), "{}", d("march 1 to april 15"));
+        assert!(d("from december 1 to january 5").starts_with("35 days"), "{}", d("from december 1 to january 5"));
+        assert!(d("between christmas and new year's day").starts_with("7 days"), "{}", d("between christmas and new year's day"));
     }
 
     #[test]

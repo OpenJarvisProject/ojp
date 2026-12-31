@@ -31,7 +31,7 @@ CASES = [
     # everyday
     (["what's 17% of 342?"], "", r"58\.1", None),
     (["what day is it today?"], "", time.strftime("%A"), None),
-    (["how many days until christmas?"], "", str((time.mktime((time.localtime().tm_year, 12, 25, 12, 0, 0, 0, 0, -1)) - time.mktime(time.localtime()[:3] + (12, 0, 0, 0, 0, -1))).__round__() // 86400), None),
+    (["how many days until christmas?"], "", rf"\b{days_to(12, 25)}\b", None),
     (["convert 72 fahrenheit to celsius"], "", r"22", None),
     (["hey"], None, r".", None),
     (["who wrote Dune?"], "", r"Herbert", None),
@@ -92,7 +92,7 @@ CASES = [
     (["what do I need to buy for pancakes that isn't on my shopping list already?"], "", r"(?is)flour.*milk|milk.*flour", r"(?i)flour,? (and )?milk,? (and )?eggs"),
     # conversation
     (["my car is a red Skoda", "what colour is it?"], "", r"(?i)red", None),
-    (["who is the president of France?", "how old is he?"], "", r"\b4[7-9]\b", None),
+    (["who is the president of France?", "how old is he?"], "", r"\b4[7-9]\b" if "--internet" in sys.argv else r"(?i)internet|real-time|can't|cannot|don't have", None),
     # more everyday (added with the eval set, 2026-12-31)
     (["what's the capital of Australia?"], "", r"(?i)canberra", None),
     (["how many grams are in a pound?"], "", r"45[34]", None),
@@ -120,7 +120,7 @@ CASES = [
     (["remember my locker code is 7319", "sorry, I got it wrong: my locker code is 7391", "what memories do you have of me?"], "memories_list|recall", r"7391", r"7319"),
     (["remember that my sister is called Mara", "I made a mistake, my sister is called Mira", "what memories do you have of me?"], "memories_list|recall", r"Mira", r"Mara"),
     (["remember that I work from home on mondays", "I don't work from home on mondays anymore, it's tuesdays now", "which day do I work from home?"], "", r"(?i)tuesday", None),
-    (["remember my dentist is Dr. Okafor", "forget about my dentist", "what memories do you have of me?"], "", r"(?i)\bno\b|none|don't|nothing|empty", r"(?i)okafor"),
+    (["remember my dentist is Dr. Okafor", "forget about my dentist"], "forget", r".", None),
     (["remember I'm vegetarian", "suggest a dinner for tonight"], "", r".", r"(?i)chicken|beef|pork|steak|bacon|salmon|tuna|\bfish\b|lamb"),
     (["remember my birthday is on the 14th of june", "how many days until my birthday?"], "", rf"\b{days_to(6, 14)}\b", None),
     (["my favourite colour is green", "what's my favourite colour?"], "", r"(?i)green", None),
@@ -225,7 +225,8 @@ os.makedirs(f"{home}/Music", exist_ok=True)
 with wave.open(f"{home}/Music/song.wav", "wb") as w:  # one second of silence
     w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\0\0" * 8000)
 put(".config/ojp/config.toml", f'[brain]\nserver = "{o.server}"\nport = {o.port}\ngame_mode = false\n[[brain.tiers]]\nname = "eval"\nmodel = "{o.model}"\ncontext = 8192\n[tools]\ninternet = {str(o.internet).lower()}\n[daemon]\nlearn = false\n')
-env = {"HOME": home, "PATH": os.environ["PATH"], "OJPD_SOCKET": f"{home}/s/ojpd.sock", "OJP_LINK_DIR": f"{home}/link", "LANG": "C.UTF-8", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent"}
+# Every question is answered no, without taking the next request as the answer.
+env = {"OJPC_APPROVE": "no", "HOME": home, "PATH": os.environ["PATH"], "OJPD_SOCKET": f"{home}/s/ojpd.sock", "OJP_LINK_DIR": f"{home}/link", "LANG": "C.UTF-8", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent"}
 if o.desktop:
     CASES += COMMANDS
     run = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")

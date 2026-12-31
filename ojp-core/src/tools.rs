@@ -105,7 +105,7 @@ const BRAIN_ONLY: &[Tool] = &[
     Tool { name: "site_info", doc: "find out how a web site is set up and hosted, from outside: its addresses and name servers (DNS), who owns the server it runs on, its HTTPS certificate (who issued it, until when), what its web server says and who the domain is registered with. Give the site's address or domain. Never use terminal commands like dig, curl or whois for this", args: &[Arg { name: "address", kind: ArgKind::Text { max: 300 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| crate::site::site_info(text(a, "address")?) },
     Tool { name: "reminder_add", doc: "remind the user of something at a time. Give the time in the user's own words (\"tomorrow at 9am\", \"in 2 hours\", \"friday 18:30\", \"every weekday at 7:30\"); it is worked out for you", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }, Arg { name: "when", kind: ArgKind::Text { max: 60 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| reminder_add(text(a, "text")?, text(a, "when")?) },
     Tool { name: "reminder_cancel", doc: "cancel a pending reminder or timer; item is words from it, or \"timer\"", args: &[Arg { name: "item", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| crate::reminders::remove(text(a, "item")?).map(|r| format!("Cancelled: {}{}", r.text, r.repeats().map_or_else(String::new, |e| format!(" ({e})")))) },
-    Tool { name: "days_until", doc: "how many days it is until a date, and its weekday; date like \"december 25\", \"friday\" or \"2027-03-01\"", args: &[Arg { name: "date", kind: ArgKind::Text { max: 60 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::when::days_until(text(a, "date")?, crate::when::now()) },
+    Tool { name: "days_until", doc: "how many days it is until a date, and its weekday; date like \"december 25\", \"friday\" or \"2027-03-01\"; for the days between two dates give both: \"march 1 to april 15\"", args: &[Arg { name: "date", kind: ArgKind::Text { max: 60 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::when::days_until(text(a, "date")?, crate::when::now()) },
     Tool { name: "task_add", doc: "leave a longer job to do later on your own, when the computer is free (the user says later, in the background, overnight, while I'm away). Give the whole job in the user's words", args: &[Arg { name: "text", kind: ArgKind::Text { max: 1000 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| task_add(text(a, "text")?) },
     Tool { name: "tasks_list", doc: "the jobs left for later, how they're going, and what waits for the user's OK", args: &[], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |_| Ok(crate::tasks::list().iter().rev().take(10).map(|t| t.details()).collect::<Vec<_>>().join("\n\n")).map(|s| if s.is_empty() { "No tasks.".to_string() } else { s }) },
     Tool { name: "convert", doc: "convert between units: temperature, length, weight, volume, speed, area, data, time, energy", args: &[Arg { name: "value", kind: ArgKind::Text { max: 30 } }, Arg { name: "from", kind: ArgKind::Text { max: 30 } }, Arg { name: "to", kind: ArgKind::Text { max: 30 } }], kind: Kind::Read, risk: Risk::Safe, explore: false, run: |a| crate::units::convert(text(a, "value")?, text(a, "from")?, text(a, "to")?) },
@@ -261,6 +261,11 @@ fn schemas_of(tools: Vec<&'static Tool>) -> Vec<Value> {
 /// Whether this device has a tool of that name.
 pub fn exists(name: &str) -> bool {
     brain_tools().iter().any(|t| t.name == name)
+}
+
+/// Is there a tool of this name that takes no arguments (`notes_list`)?
+pub fn takes_nothing(name: &str) -> bool {
+    brain_tools().iter().any(|t| t.name == name && t.args.is_empty())
 }
 
 /// Shorten a tool result to at most `max` characters, keeping the start and the end (where errors and
@@ -1332,6 +1337,9 @@ fn remember(what: &str) -> Result<String> {
         return Ok("I'll remember that.".into());
     }
     let m = crate::memory::add(what)?;
+    if let Some(old) = crate::memory::take_replaced() {
+        return Ok(format!("Updated what I remembered: \"{old}\" is no longer kept; now: {} (/undo brings the old one back).", m.text));
+    }
     Ok(format!("I'll remember that: {} (filed under {}; /forget #{} removes it).", m.text, m.tags.join(", "), m.id))
 }
 
@@ -1657,12 +1665,20 @@ impl Calc {
     fn expr(&mut self) -> Result<f64> {
         let mut v = self.term()?;
         loop {
-            if self.eat('+') {
-                v += self.term()?;
+            let sign = if self.eat('+') {
+                1.0
             } else if self.eat('-') {
-                v -= self.term()?;
+                -1.0
             } else {
                 return Ok(v);
+            };
+            let start = self.pos;
+            let t = self.term()?;
+            // "1500 - 23%" is 23% off 1500 (1155), as on a calculator; not 1500 - 0.23.
+            if let [Token::Num(p), Token::Op('%')] = &self.tokens[start..self.pos] {
+                v += sign * v * p / 100.0;
+            } else {
+                v += sign * t;
             }
         }
     }
@@ -1843,6 +1859,10 @@ mod tests {
         assert_eq!(calc("15 % of 240 + 4"), "15 % of 240 + 4 = 40");
         assert_eq!(calc("50%"), "50% = 0.5");
         assert_eq!(calc("200 * 15%"), "200 * 15% = 30");
+        // Plus or minus a percentage: of what is before it, as on a calculator.
+        assert_eq!(calc("1500 - 23%"), "1500 - 23% = 1155");
+        assert_eq!(calc("80 + 10%"), "80 + 10% = 88");
+        assert_eq!(calc("100 - 17 % 5"), "100 - 17 % 5 = 98");
     }
 
     #[test]
