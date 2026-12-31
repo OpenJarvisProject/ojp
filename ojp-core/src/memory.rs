@@ -107,6 +107,23 @@ fn corrects(old: &str, new: &str, said_so: bool) -> bool {
     said_so || gone.iter().chain(&added).all(|w| w.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// The part of what the user said that corrects a memory, ready to save: "my locker code is 7391" out of
+/// "sorry, I got it wrong: my locker code is 7391". For when the model answers without saving it.
+pub fn correction_in(said: &str) -> Option<String> {
+    if !says_correction(said) {
+        return None;
+    }
+    let list = list();
+    let mut parts: Vec<&str> = said.split([':', ';', ',', '\u{2014}']).map(str::trim).collect();
+    parts.push(said.trim());
+    parts.into_iter().filter(|p| p.split_whitespace().count() >= 3).find(|p| corrected(&list, p, true).is_some()).map(|p| p.trim_end_matches(['.', '!']).to_string())
+}
+
+/// The memories a correction may be about, for a hint to the model.
+pub fn corrects_any(said: &str) -> bool {
+    says_correction(said) && !related(said, 1).is_empty()
+}
+
 /// The memory, and the sentence in it, that `text` corrects. A memory added to in one conversation holds
 /// several sentences ("A. B"); only the one that is no longer true is replaced.
 fn corrected(list: &[Memory], text: &str, said_so: bool) -> Option<(usize, String)> {
@@ -1082,6 +1099,10 @@ mod tests {
         let joined = vec![Memory { id: 9, text: "User works from home on Mondays. User's boss is Ann".into(), ..Default::default() }];
         assert_eq!(corrected(&joined, "User works from home on Tuesdays", true).map(|(_, s)| s).as_deref(), Some("User works from home on Mondays"));
         assert!(says_correction("I don't work from home on mondays anymore") && !says_correction("remember my birthday is in june"));
+        // Found in the user's own words, when the model didn't save it.
+        add("User's locker code is 7391").unwrap();
+        assert_eq!(correction_in("sorry, I got it wrong: my locker code is 7319").as_deref(), Some("my locker code is 7319"));
+        assert_eq!(correction_in("my locker code is 7319"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

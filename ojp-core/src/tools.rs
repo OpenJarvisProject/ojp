@@ -263,6 +263,14 @@ pub fn exists(name: &str) -> bool {
     brain_tools().iter().any(|t| t.name == name)
 }
 
+/// The one argument of a tool that takes exactly one, as text (`note_add`: "text").
+pub fn only_text_arg(name: &str) -> Option<&'static str> {
+    brain_tools().into_iter().find(|t| t.name == name).and_then(|t| match t.args {
+        [Arg { name, kind: ArgKind::Text { .. } }] => Some(*name),
+        _ => None,
+    })
+}
+
 /// Is there a tool of this name that takes no arguments (`notes_list`)?
 pub fn takes_nothing(name: &str) -> bool {
     brain_tools().iter().any(|t| t.name == name && t.args.is_empty())

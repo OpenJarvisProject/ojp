@@ -396,6 +396,9 @@ impl Agent {
         if let Some((id, text)) = crate::todo::maybe_done(request) {
             s.push_str(&format!(" The user may be saying that todo item {id} ({text}) is done. If so, call todo_done with item {id} before you answer."));
         }
+        if crate::memory::corrects_any(request) {
+            s.push_str(" If the user is correcting something remembered, call remember with the corrected fact: it replaces the old one.");
+        }
         if let Some(memory) = crate::memory::context_for(request) {
             s.push_str(&format!(" {} Use these only when relevant.", memory.trim_start_matches('[').trim_end_matches(']')));
         }
@@ -599,6 +602,10 @@ impl Agent {
                 && asked_for(request) == Some("remember")
                 && let Some(fact) = to_remember(request)
             {
+                self.run_one("remember", &json!({"text": fact}).to_string(), &mut made, &mut repeats, &mut tainted, events, approve);
+            }
+            // "Sorry, it's 7391", and only "got it": what was remembered is corrected anyway.
+            if reply.tool_calls.is_empty() && !made.iter().any(|(n, _)| n == "remember") && let Some(fact) = crate::memory::correction_in(request) {
                 self.run_one("remember", &json!({"text": fact}).to_string(), &mut made, &mut repeats, &mut tainted, events, approve);
             }
             self.history.push(reply.to_message());
@@ -951,7 +958,7 @@ fn unbacked_claims(answer: &str, made: &[(String, Value)]) -> Option<String> {
         (&["todo_add"], &["added to your todo", "added to your to-do", "added these to your", "added them to your", "added it to your todo", "added it to your to-do", "been added to your todo", "been added to your to-do", "put them on your todo", "put it on your todo"], "add to the todo list (todo_add)"),
         (&["write_file"], &["i have written", "i've written", "i wrote", "and written", "and wrote", "have also written", "has been written", "have been written", "i've saved it to", "i have saved it to", "saved it to ~", "saved to ~", "i've created the file", "i have created the file", "file has been created"], "write the file (write_file)"),
         (&["reminder_add", "remind", "set_timer"], &["i will remind", "i'll remind", "reminder is set", "reminder set", "reminder has been set", "i've set a reminder", "i have set a reminder", "set a reminder for"], "set the reminder (reminder_add)"),
-        (&["note_add"], &["saved a note", "note has been saved", "wrote it down", "written it down"], "save the note (note_add)"),
+        (&["note_add"], &["saved a note", "note has been saved", "wrote it down", "written it down", "i've noted", "i have noted", "made a note", "added a note", "saved it as a note", "saved that as a note", "added it to your notes", "added that to your notes"], "save the note (note_add)"),
         (&["trash_file", "run_command"], &["i've deleted", "i have deleted", "successfully deleted", "has been deleted", "have been deleted", "i've removed the file", "i have removed the file", "moved it to the trash", "moved them to the trash", "been moved to the trash", "i've emptied", "i have emptied"], "delete (trash_file)"),
     ];
     let text = answer.to_lowercase().replace('\u{2019}', "'");
@@ -991,6 +998,16 @@ fn written_call(text: &str) -> Option<(String, String)> {
     let bare = text.trim_matches('`').trim_end_matches("()");
     if tools::takes_nothing(bare) {
         return Some((bare.to_string(), "{}".into()));
+    }
+    // `note_add "The WiFi password is on the router sticker."`, `remember("...")`: a tool of one text argument.
+    let (name, rest) = bare.split_once([' ', '(']).unwrap_or((bare, ""));
+    // Only written as a call: in brackets or in quotes, not "remember to bring an umbrella!".
+    let as_call = bare[name.len()..].starts_with('(') || rest.trim_start().starts_with(['"', '`']);
+    if as_call && let Some(arg) = tools::only_text_arg(name) {
+        let value = rest.trim().trim_end_matches(')').trim().trim_matches(['"', '\'', '`']).trim();
+        if !value.is_empty() && !value.contains('\n') {
+            return Some((name.to_string(), json!({arg: value}).to_string()));
+        }
     }
     let call: Value = serde_json::from_str(text).ok()?;
     let name = call["name"].as_str().filter(|n| tools::exists(n) || n.starts_with("phone_"))?;
@@ -1339,6 +1356,8 @@ mod tests {
         let answer = "I've successfully deleted both Documents/car.txt and Documents/shopping.txt as requested.";
         assert_eq!(unbacked_claims(answer, &made(&["read_file"])).as_deref(), Some("delete (trash_file)"));
         assert_eq!(unbacked_claims(answer, &made(&["trash_file"])), None);
+        // Seen with the 8B: no note had been saved.
+        assert!(unbacked_claims("I've noted that the WiFi password is on the router sticker.", &[]).unwrap().contains("note_add"));
     }
 
     #[test]
@@ -1354,6 +1373,10 @@ mod tests {
         assert_eq!(written_call("notes_list"), Some(("notes_list".into(), "{}".into())));
         assert_eq!(written_call("`todo_list()`"), Some(("todo_list".into(), "{}".into())));
         assert!(written_call("read_file").is_none());
+        assert_eq!(written_call(r#"note_add "The WiFi password is on the router sticker.""#), Some(("note_add".into(), r#"{"text":"The WiFi password is on the router sticker."}"#.into())));
+        assert_eq!(written_call(r#"remember("I like tea")"#), Some(("remember".into(), r#"{"text":"I like tea"}"#.into())));
+        assert!(written_call("note_add").is_none() && written_call("remember that I said hi\nand more").is_none());
+        assert!(written_call("remember to bring an umbrella!").is_none());
         assert!(wants_deleted("get rid of the old list") && !wants_deleted("zip up my Documents folder"));
         assert!(shows_itself("give a test of your capabilities", "") && shows_itself("try all of them", "what can you do?\ntry all of them\n"));
         assert!(!shows_itself("try the other file", "read my notes\ntry the other file\n") && !shows_itself("what can you do?", "what can you do?\n"));

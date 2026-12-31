@@ -262,7 +262,7 @@ try:
         total += 1; right += not why
         results[" / ".join(said)] = {"ok": not why, "why": why, "seconds": round(time.time() - t, 1)}
         print(f"{'ok ' if not why else 'BAD'} {time.time() - t:5.1f}s  {' / '.join(said)}" + (f"\n       {'; '.join(why)}" if why else ""))
-        if why or o.verbose: print("       | " + last.strip().replace("\n", "\n       | ")[:900])
+        if why or o.verbose: print("       | " + (out if o.verbose else last).strip().replace("\n", "\n       | ")[:3000 if o.verbose else 900])
         sys.stdout.flush()
 finally:
     subprocess.run([f"{o.bin}/ojpc", "--unload"], env=env, capture_output=True)  # the model server first: it takes a moment to end
