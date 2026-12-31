@@ -272,7 +272,7 @@ print(f"{right} of {total} right")
 if total and not o.only and o.part == "1/1":
     os.makedirs(o.results, exist_ok=True)
     model = os.path.basename(o.model).removesuffix(".gguf")
-    try: commit = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() or "?"
+    try: commit = os.environ.get("OJP_EVAL_COMMIT") or subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() or "?"
     except OSError: commit = "?"
     before = sorted(glob.glob(f"{o.results}/*--{model}.json"))
     path = f"{o.results}/{time.strftime('%Y-%m-%d-%H%M')}-{commit}--{model}.json"
