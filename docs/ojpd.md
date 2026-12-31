@@ -158,6 +158,12 @@ at the time is never saved, whether the model looks back or calls `remember` in 
 setting that was just changed ("Phone brightness set to 0%"), what you asked for, what is going on right now.
 Asked in so many words ("remember that ..."), it is saved anyway.
 
+A correction replaces what it corrects instead of being kept beside it: "sorry, my locker code is 7391" after
+"7319", "I made a mistake, my sister is called Mira", "I don't work from home on Mondays anymore, it's
+Tuesdays". A swapped number always counts as a correction; a swapped word only when you say it is one ("sorry",
+"actually", "not", "anymore", ...), so "I like cats" doesn't replace "I like dogs". In a memory of several
+sentences only the corrected one changes. `/undo` brings the old version back.
+
 These commands work in `ojpc` and the app, and don't use the model (except `/tidy` and `/compact`). In the
 app, typing `/` lists them: tap one, or on a computer pick with the arrow keys and Tab.
 
