@@ -119,7 +119,41 @@ pub fn correction_in(said: &str) -> Option<String> {
     if let Some(p) = parts.into_iter().filter(|p| p.split_whitespace().count() >= 3).find(|p| corrected(&list, p, true).is_some()) {
         return Some(p.trim_end_matches(['.', '!']).to_string());
     }
-    swapped_value(&list, said)
+    swapped_value(&list, said).or_else(|| moved_place(&list, said))
+}
+
+/// "He moved to Bergen last month" after "My brother lives in Oslo": the newest memory that says where
+/// someone lives, with the new place. When the user names who moved ("my sister moved to ..."), the
+/// memory has to be about them.
+fn moved_place(list: &[Memory], said: &str) -> Option<String> {
+    let lower = said.to_lowercase();
+    let at = lower.find("moved to ")? + "moved to ".len();
+    // The place: the words after "moved to", up to "last month", "in May", a comma ...
+    let place: Vec<&str> = said[at..]
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+        .take_while(|w| !w.is_empty() && w.chars().next().is_some_and(char::is_uppercase))
+        .take(3)
+        .collect();
+    if place.is_empty() {
+        return None;
+    }
+    let who = subject_words(&lower[..at - "moved to ".len()]);
+    for m in list.iter().rev() {
+        for sentence in m.text.split(". ") {
+            let s = sentence.to_lowercase();
+            let Some(from) = [" lives in ", " live in ", " living in "].iter().find_map(|p| s.find(p).map(|i| i + p.len())) else {
+                continue;
+            };
+            if !who.is_empty() && who.intersection(&subject_words(&s[..from])).next().is_none() {
+                continue;
+            }
+            // The old place: to the end of the sentence or the next comma.
+            let end = s[from..].find([',', '.', ';']).map_or(s.len(), |i| from + i);
+            return Some(format!("{}{}{}", &sentence[..from], place.join(" "), &sentence[end..]).trim_end_matches('.').to_string());
+        }
+    }
+    None
 }
 
 /// "I don't work from home on mondays anymore, it's tuesdays now": a memory sentence that says Mondays, which
@@ -1068,6 +1102,31 @@ pub fn merge(remote: SyncState) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn moving_elsewhere_updates_where_they_live() {
+        use super::{Memory, moved_place};
+        let list = |texts: &[&str]| texts.iter().map(|t| Memory { text: t.to_string(), ..Default::default() }).collect::<Vec<_>>();
+        let brother = list(&["I like dogs", "My brother lives in Oslo"]);
+        assert_eq!(moved_place(&brother, "he moved to Bergen last month").as_deref(), Some("My brother lives in Bergen"));
+        assert_eq!(moved_place(&list(&["I live in Paris, near the river"]), "I moved to New York in May").as_deref(), Some("I live in New York, near the river"));
+        // Someone else moved: not the brother's memory.
+        assert_eq!(moved_place(&brother, "my sister moved to Rome"), None);
+        // No place named.
+        assert_eq!(moved_place(&brother, "he moved to a bigger flat"), None);
+    }
+
+    #[test]
+    fn a_move_replaces_the_old_place() {
+        let (_g, _dir) = fresh();
+        add("My brother lives in Oslo").unwrap();
+        let fact = correction_in("he moved to Bergen last month").unwrap();
+        set_correcting(true);
+        add(&fact).unwrap();
+        set_correcting(false);
+        let texts: Vec<String> = list().into_iter().map(|m| m.text).collect();
+        assert_eq!(texts, ["My brother lives in Bergen"]);
+    }
 
     #[test]
     fn a_damaged_memory_file_loses_nothing_that_can_be_read() {
