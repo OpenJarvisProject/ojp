@@ -121,6 +121,9 @@ export global Chat {
     in-out property <string> current-chat;
     // Goes up each time a chat is put on screen, so the list starts at its newest message.
     in-out property <int> shown;
+    // Older messages of the chat on screen that aren't in `messages` yet (a long chat shows its newest first).
+    in-out property <int> earlier;
+    callback show-earlier();
     callback open-chat(string);
     callback delete-chat(string);
     callback copy-chat(string);
@@ -733,12 +736,18 @@ component ChatPage inherits Rectangle {
                 self.follow = true;
                 self.content-y = min(0px, self.visible-height - self.content-height);
             }
+            // Older messages put in above: what was on screen stays where it was (measured from the end).
+            property <bool> keep-place;
+            property <length> from-end;
             scrolled => {
                 self.follow = self.content-y <= self.visible-height - self.content-height + 24px;
+                self.keep-place = false;
             }
             changed content-height => {
                 if (self.follow) {
                     self.content-y = min(0px, self.visible-height - self.content-height);
+                } else if (self.keep-place) {
+                    self.content-y = min(0px, self.from-end - self.content-height);
                 }
             }
             // A bar appearing under the list (picked messages, a question) makes it shorter: stay at the bottom.
@@ -753,6 +762,18 @@ component ChatPage inherits Rectangle {
                 padding-top: 4px;
                 padding-bottom: 4px;
                 alignment: start;
+                if Chat.earlier > 0: HorizontalLayout {
+                    alignment: center;
+                    padding: 8px;
+                    AppButton {
+                        text: Chat.earlier > 200 ? "Show 200 earlier messages" : Chat.earlier == 1 ? "Show 1 earlier message" : "Show " + Chat.earlier + " earlier messages";
+                        clicked => {
+                            list.from-end = list.content-height + list.content-y;
+                            list.keep-place = true;
+                            Chat.show-earlier();
+                        }
+                    }
+                }
                 for message[index] in Chat.messages: VerticalLayout {
                     // The assistant's empty bubble that waits for the first word is not drawn: the thinking
                     // indicator under the list stands in for it.

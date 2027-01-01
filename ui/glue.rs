@@ -349,9 +349,21 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
             if weak.upgrade().is_some_and(|ui| ui.global::<Chat>().get_thinking()) {
                 stop_reply();
                 drop_stream();
+                EARLIER.set(Vec::new());
+                if let Some(ui) = weak.upgrade() {
+                    ui.global::<Chat>().set_earlier(0);
+                }
                 messages.set_vec(Vec::new());
             }
             send(Request::NewChat);
+        }
+    });
+    chat.on_show_earlier({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                show_earlier(&ui);
+            }
         }
     });
     chat.on_open_chat({
@@ -1193,8 +1205,29 @@ fn keep_said(chat: &mut StoredChat, store: &ChatStore, service: &mut Option<Serv
     }
 }
 
+/// How many of a chat's messages are put on screen at first, and then with each "Show earlier messages": every
+/// message shown costs memory (about 30 KB) and layout work, and a long chat is read from its end.
+const SHOWN_AT_ONCE: usize = 200;
+
+thread_local! {
+    /// The older messages of the chat on screen, not shown yet (see `Chat.earlier`).
+    static EARLIER: std::cell::RefCell<Vec<StoredMessage>> = Default::default();
+}
+
+/// Put the next older messages of the chat on screen above the ones shown.
+fn show_earlier(ui: &AppWindow) {
+    let more = EARLIER.with_borrow_mut(|earlier| earlier.split_off(earlier.len().saturating_sub(SHOWN_AT_ONCE)));
+    let chat = ui.global::<Chat>();
+    chat.set_earlier(EARLIER.with_borrow(Vec::len) as i32);
+    let model = chat.get_messages();
+    let model = model.as_any().downcast_ref::<VecModel<Message>>().expect("VecModel");
+    let rows: Vec<Message> = more.iter().map(to_message).chain(model.iter()).collect();
+    model.set_vec(rows);
+}
+
 fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, list: Vec<ChatInfo>, chat: &StoredChat) {
-    let messages: Vec<StoredMessage> = chat.messages.clone();
+    let mut messages: Vec<StoredMessage> = chat.messages.clone();
+    let earlier: Vec<StoredMessage> = messages.drain(..messages.len().saturating_sub(SHOWN_AT_ONCE)).collect();
     let id = if chat.messages.is_empty() { String::new() } else { chat.id.clone() };
     let draft = store.draft(if id.is_empty() { "new" } else { &id });
     let _ = ui.upgrade_in_event_loop(move |ui| {
@@ -1202,6 +1235,8 @@ fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, list: Vec<ChatInfo>
         let model = chat.get_messages();
         let model = model.as_any().downcast_ref::<VecModel<Message>>().expect("VecModel");
         drop_stream();
+        chat.set_earlier(earlier.len() as i32);
+        EARLIER.set(earlier);
         model.set_vec(messages.iter().map(to_message).collect::<Vec<_>>());
         chat.set_selected_count(0);
         chat.set_current_chat(id.into());
