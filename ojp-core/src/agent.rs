@@ -994,6 +994,14 @@ impl Agent {
         };
         let said = self.said.trim_end().lines().next_back().unwrap_or_default().to_string();
         let mut pin = None;
+        let mut sources: Vec<String> = self.links.iter().rev().take(5).cloned().collect();
+        // After reading others' text: do trusted sources, independently and recently, recommend this same
+        // command for this job? Then it needn't wait for the user.
+        let researched = (class == crate::root::Class::Auto && steered).then(|| {
+            events(AgentEvent::Notice("checking that trusted sources recommend this command".into()));
+            crate::research::check(&command, &why)
+        });
+        let research_ok = researched.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|v| v.ok));
         let how = match class {
             crate::root::Class::Refuse(reason) => {
                 not_done(events, "refused by the root helper");
@@ -1015,8 +1023,17 @@ impl Agent {
                 }
                 "review, with the PIN"
             }
+            crate::root::Class::Auto if steered && research_ok => {
+                sources = researched.as_ref().and_then(|r| r.as_ref().ok()).map(|v| v.urls.clone()).unwrap_or_default();
+                "auto, after research"
+            }
             crate::root::Class::Auto if steered => {
-                let plan = format!("run this as root: {command} (I read pages or files others wrote while working on this, so I'm checking with you first)");
+                let found = match &researched {
+                    Some(Ok(v)) => format!(" Trusted sources: {}.", v.summary),
+                    Some(Err(e)) => format!(" (I couldn't check trusted sources: {e:#}.)"),
+                    None => String::new(),
+                };
+                let plan = format!("run this as root: {command} (I read pages or files others wrote while working on this, so I'm checking with you first.{found})");
                 if let Some(later) = self.deferred.as_mut() {
                     let call = json!({"tool": "root_command", "args": args});
                     if !later.iter().any(|(_, c)| *c == call) {
@@ -1056,7 +1073,7 @@ impl Agent {
                     code,
                     output: tools::clip(output.trim(), 2000),
                     checks: results.clone(),
-                    sources: self.links.iter().rev().take(5).cloned().collect(),
+                    sources,
                     review: None,
                 };
                 if let Err(e) = crate::actions::record(&action) {

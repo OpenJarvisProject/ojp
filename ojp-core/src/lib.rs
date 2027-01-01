@@ -36,6 +36,7 @@ pub mod platform;
 pub mod push;
 pub mod site;
 pub mod reminders;
+pub mod research;
 pub mod root;
 pub mod router;
 pub mod storage;
