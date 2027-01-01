@@ -976,6 +976,9 @@ fn to_note(request: &str) -> Option<String> {
 
 fn to_remember(request: &str) -> Option<String> {
     let mut text = request.trim().trim_end_matches(['.', '!', ' ']);
+    if let Some(name) = called(text) {
+        return Some(format!("The user wants to be called {name}"));
+    }
     for start in ["please ", "remember that ", "don't forget that ", "remember "] {
         if text.get(..start.len()).is_some_and(|t| t.eq_ignore_ascii_case(start)) {
             text = &text[start.len()..];
@@ -991,13 +994,26 @@ fn to_remember(request: &str) -> Option<String> {
     (text.split_whitespace().count() >= 3).then(|| text.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default() + text.chars().skip(1).collect::<String>().as_str()).filter(|t| !t.contains('?'))
 }
 
+/// "Call me Captain from now on", "from now on, call me Sam": the name the user wants to be called.
+fn called(request: &str) -> Option<String> {
+    let text = request.trim().trim_end_matches(['.', '!', ' ']);
+    let lower = text.to_lowercase();
+    if !lower.contains("from now on") || lower.contains('?') {
+        return None;
+    }
+    let at = lower.find("call me ")? + "call me ".len();
+    let name = text[at..].split(" from now on").next()?.trim_matches([' ', ',', '.', '!', '"', '\'']);
+    let first = name.split_whitespace().next()?.to_lowercase();
+    (name.split_whitespace().count() <= 3 && !["a", "an", "the", "back", "when", "if", "at"].contains(&first.as_str())).then(|| name.to_string())
+}
+
 /// The tool that what the user plainly asks for can't do without.
 fn asked_for(request: &str) -> Option<&'static str> {
     let text = request.to_lowercase();
     let text = text.trim_start_matches("please ").trim_start_matches("can you ").trim_start_matches("hey ");
     // "Remember my locker code is 7319", "remember I'm vegetarian" too; not "remember to ..." (a reminder).
     let about_me = ["remember my ", "remember i ", "remember i'm ", "remember i've ", "remember me "].iter().any(|p| text.starts_with(p));
-    if about_me || text.starts_with("remember that ") || text.starts_with("don't forget that ") || ["remember that", "remember this", "remember it", "don't forget that"].iter().any(|e| text.trim_end_matches(['.', '!', ' ']).ends_with(e)) {
+    if about_me || called(text).is_some() || text.starts_with("my name is ") || text.starts_with("remember that ") || text.starts_with("don't forget that ") || ["remember that", "remember this", "remember it", "don't forget that"].iter().any(|e| text.trim_end_matches(['.', '!', ' ']).ends_with(e)) {
         Some("remember")
     } else if text.starts_with("remind me ") {
         Some("reminder_add")
@@ -1697,6 +1713,13 @@ mod tests {
         assert_eq!(to_remember("please remember that my sister lives in Oslo.").as_deref(), Some("My sister lives in Oslo"));
         assert_eq!(to_remember("remember that"), None);
         assert_eq!(asked_for("what did you remind me of?"), None);
+        // What to call the user: kept as a fact about them.
+        assert_eq!(asked_for("call me Captain from now on"), Some("remember"));
+        assert_eq!(to_remember("call me Captain from now on").as_deref(), Some("The user wants to be called Captain"));
+        assert_eq!(to_remember("From now on, call me Sam.").as_deref(), Some("The user wants to be called Sam"));
+        assert_eq!(asked_for("my name is Robin"), Some("remember"));
+        assert_eq!(asked_for("call me at 5"), None);
+        assert_eq!(asked_for("call me a taxi from now on?"), None);
     }
 
     #[test]
