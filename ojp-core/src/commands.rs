@@ -109,6 +109,15 @@ pub fn refusal(command: &str) -> Option<String> {
     })
 }
 
+/// What a lookup printed, when it worked and printed something; run like [`check`], where nothing can be changed.
+pub fn output_of(command: &str) -> Option<String> {
+    if !locked_service_works() {
+        return None;
+    }
+    let done = finish(locked(command).ok()?, CHECK_SECONDS, None).ok()?;
+    (done.code == Some(0) && !done.late && !done.out.trim().is_empty()).then(|| done.out)
+}
+
 /// Look something up. Nothing the command does can change the computer or leave it.
 pub fn check(command: &str) -> Result<String> {
     let command = command.trim();
@@ -452,6 +461,45 @@ fn plain(command: &str) -> bool {
     !command.chars().any(|c| ";|&`$<>\n\r\\(){}*?[]~!#'\"".contains(c))
 }
 
+/// Commands the user answered "always" for, kept beside the config's `allow`.
+fn always_file() -> PathBuf {
+    crate::config::desktop_paths().1.join("allowed-commands.json")
+}
+
+/// The commands answered "always" for.
+pub fn always_allowed() -> Vec<String> {
+    std::fs::read_to_string(always_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// May the user be offered "always" for this command? Only one that [`allowed`] can match later.
+pub fn can_always(command: &str) -> bool {
+    let c = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    !c.is_empty() && plain(&c) && refusal(&c).is_none()
+}
+
+/// The user answered "always": this exact command runs without asking from now on.
+pub fn allow_always(command: &str) -> Result<()> {
+    let c = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    anyhow::ensure!(can_always(&c), "only a plain command can be allowed for good");
+    let mut all = always_allowed();
+    if !all.contains(&c) {
+        all.push(c);
+    }
+    std::fs::create_dir_all(crate::config::desktop_paths().1)?;
+    std::fs::write(always_file(), serde_json::to_string_pretty(&all)?)?;
+    Ok(())
+}
+
+/// Take a command off the "always" list.
+pub fn disallow(command: &str) -> Result<bool> {
+    let c = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut all = always_allowed();
+    let before = all.len();
+    all.retain(|a| *a != c);
+    std::fs::write(always_file(), serde_json::to_string_pretty(&all)?)?;
+    Ok(all.len() != before)
+}
+
 /// May this command run without asking? Never with sudo and the like.
 pub fn allowed(command: &str) -> bool {
     let c = command.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -462,10 +510,11 @@ pub fn allowed(command: &str) -> bool {
         return true;
     }
     plain(&c)
-        && ALLOWED.read().unwrap_or_else(|e| e.into_inner()).iter().any(|p| match p.strip_suffix(" *") {
+        && (always_allowed().contains(&c)
+            || ALLOWED.read().unwrap_or_else(|e| e.into_inner()).iter().any(|p| match p.strip_suffix(" *") {
             Some(head) => c == head || c.strip_prefix(head).is_some_and(|rest| rest.starts_with(' ')),
             None => c == *p,
-        })
+        }))
 }
 
 /// Where the assistant keeps scripts it wrote: ~/.local/share/ojp/scripts.

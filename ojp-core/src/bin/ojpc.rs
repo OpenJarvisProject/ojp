@@ -243,12 +243,15 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
                 let first = text.lines().next().unwrap_or("").chars().take(100).collect::<String>();
                 grey(&mut out, &mut mid_line, format!("    {} {first}", if ok { "→" } else { "✗" }));
             }
-            DaemonMsg::Ask { question } => {
+            DaemonMsg::Ask { question, always } => {
                 if mid_line {
                     println!();
                     mid_line = false;
                 }
-                print!("{question} [y/N] ");
+                match &always {
+                    Some(what) => print!("{question} [y/N, a = yes and {what}] "),
+                    None => print!("{question} [y/N] "),
+                }
                 out.flush()?;
                 let mut answer = String::new();
                 // Scripted (OJPC_APPROVE=no or yes): answered without reading a line, which is the next request.
@@ -261,8 +264,10 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
                         std::io::stdin().lock().read_line(&mut answer)?;
                     }
                 }
-                let yes = matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "ok" | "sure" | "go" | "do it");
-                client.conn.send(&ClientMsg::Approve { yes })?;
+                let answer = answer.trim().to_lowercase();
+                let always = always.is_some() && matches!(answer.as_str(), "a" | "always");
+                let yes = always || matches!(answer.as_str(), "y" | "yes" | "ok" | "sure" | "go" | "do it");
+                client.conn.send(&ClientMsg::Approve { yes, always })?;
             }
             DaemonMsg::Done { text } => {
                 if !streamed && !text.is_empty() {

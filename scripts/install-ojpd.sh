@@ -125,14 +125,12 @@ echo
 "$HOME/.local/bin/ojpd" --check || { echo; echo "Fix that in $conf, then run this again."; exit 1; }
 
 # --- service ---
-# Desktops that run under systemd (KDE, GNOME, ...) have graphical-session.target; starting with it means
-# ojpd can open apps and show notifications. Others get it at login.
+# It starts with your user's services: at boot when "linger" is on (below), so it can be reached from your
+# phone after a restart before anyone logs in, otherwise at login. Logging out doesn't stop it.
 target=default.target
-if systemctl --user is-active -q graphical-session.target; then target=graphical-session.target; fi
 {
     echo "[Unit]"
     echo "Description=OpenJarvisProject assistant daemon"
-    if [[ $target == graphical-session.target ]]; then echo "PartOf=$target"; echo "After=$target"; fi
     echo
     echo "[Service]"
     echo "ExecStart=%h/.local/bin/ojpd"
@@ -145,8 +143,25 @@ if systemctl --user is-active -q graphical-session.target; then target=graphical
     echo "[Install]"
     echo "WantedBy=$target"
 } | install -Dm644 /dev/stdin "$units/ojpd.service"
+# Started before the desktop, it can't open apps or show notifications there: once you log in to a desktop
+# that runs under systemd (KDE, GNOME, ...), it is restarted to get them.
+if systemctl --user is-active -q graphical-session.target; then
+    printf '%s\n' "[Unit]" "Description=Give ojpd the desktop once you log in" "After=graphical-session.target" "PartOf=graphical-session.target" "" \
+        "[Service]" "Type=oneshot" "ExecStart=systemctl --user try-restart ojpd.service" "" "[Install]" "WantedBy=graphical-session.target" \
+        | install -Dm644 /dev/stdin "$units/ojpd-desktop.service"
+fi
 systemctl --user daemon-reload
 systemctl --user reenable -q ojpd.service
+[[ ! -f $units/ojpd-desktop.service ]] || systemctl --user reenable -q ojpd-desktop.service
+# Linger: your services start at boot, not only once you log in. Allowed without a password from your own
+# desktop session on most systems.
+if [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null) == yes ]]; then
+    echo "ojpd starts at boot (linger is on)."
+elif loginctl enable-linger "$USER" 2>/dev/null; then
+    echo "ojpd starts at boot now, before you log in (linger turned on; loginctl disable-linger undoes it)."
+else
+    echo "ojpd starts when you log in. To have it start at boot, run once: sudo loginctl enable-linger $USER"
+fi
 echo
 if ((start)); then
     systemctl --user restart ojpd.service

@@ -26,8 +26,12 @@ use crate::config::Config;
 pub enum ClientMsg {
     /// Something the user said.
     Say { text: String },
-    /// The answer to the last `ask`.
-    Approve { yes: bool },
+    /// The answer to the last `ask`. `always`: yes, and from now on without asking (when the ask offered it).
+    Approve {
+        yes: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        always: bool,
+    },
     /// Stop the current reply.
     Stop,
     /// Start a new conversation.
@@ -125,8 +129,13 @@ pub enum DaemonMsg {
     /// A tool is being run.
     Tool { call: String },
     ToolResult { text: String, ok: bool },
-    /// "Shall I go ahead?": answer with `approve`.
-    Ask { question: String },
+    /// "Shall I go ahead?": answer with `approve`. `always`: what "always" would allow from now on, when the
+    /// user may answer that (a button such as "Always allow"); missing when not.
+    Ask {
+        question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        always: Option<String>,
+    },
     /// Run this tool of yours; answer with `result`.
     Call { id: u64, tool: String, args: serde_json::Value },
     /// The request is finished; `text` is the whole final answer.
@@ -1161,8 +1170,24 @@ impl SessionClient<'_> {
 
 impl crate::agent::Client for SessionClient<'_> {
     fn approve(&mut self, question: &str) -> bool {
-        if send(self.out, &DaemonMsg::Ask { question: question.to_string() }).is_err() {
-            return false;
+        self.ask(question, None) != crate::agent::Answer::No
+    }
+
+    fn approve_always(&mut self, question: &str, always: &str) -> crate::agent::Answer {
+        self.ask(question, Some(always.to_string()))
+    }
+
+    fn call(&mut self, tool: &str, args: &serde_json::Value) -> Result<String> {
+        self.call_tool(tool, args)
+    }
+}
+
+impl SessionClient<'_> {
+    fn ask(&mut self, question: &str, always: Option<String>) -> crate::agent::Answer {
+        use crate::agent::Answer;
+        let offered = always.is_some();
+        if send(self.out, &DaemonMsg::Ask { question: question.to_string(), always }).is_err() {
+            return Answer::No;
         }
         // Anything else that arrives meanwhile counts as "no". Waits up to a day; if nobody is looking
         // at the app (now or later), the question goes to the paired devices as a notification, once.
@@ -1174,21 +1199,21 @@ impl crate::agent::Client for SessionClient<'_> {
                 crate::push::notify(crate::push::Kind::Ask, &format!("{} needs your OK", self.title), question, None, &self.clients.attending());
             }
             if self.stop.load(Ordering::Relaxed) {
-                return false;
+                return Answer::No;
             }
             match self.rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(ClientMsg::Result { .. }) => continue,
-                Ok(ClientMsg::Approve { yes }) => return yes,
-                Ok(_) => return false,
+                Ok(ClientMsg::Approve { yes: true, always }) => return if always && offered { Answer::Always } else { Answer::Yes },
+                Ok(_) => return Answer::No,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 // The client is gone: nobody can say yes.
-                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Answer::No,
             }
         }
-        false
+        Answer::No
     }
 
-    fn call(&mut self, tool: &str, args: &serde_json::Value) -> Result<String> {
+    fn call_tool(&mut self, tool: &str, args: &serde_json::Value) -> Result<String> {
         if !self.borrow.is_empty() {
             // Which phone: the one named in the call, else the main one.
             let wanted = args.get("phone").and_then(|p| p.as_str()).map(str::to_lowercase);
@@ -1499,9 +1524,9 @@ mod tests {
         let mut seen = Vec::new();
         let answer = loop {
             match conn.recv().unwrap().expect("the daemon keeps the connection") {
-                DaemonMsg::Ask { question } => {
+                DaemonMsg::Ask { question, .. } => {
                     assert!(question.contains("ojp-daemon-test-never-written.txt"), "{question}");
-                    conn.send(&ClientMsg::Approve { yes: false }).unwrap();
+                    conn.send(&ClientMsg::Approve { yes: false, always: false }).unwrap();
                     seen.push("ask".to_string());
                 }
                 DaemonMsg::Done { text } => break text,
@@ -1732,7 +1757,7 @@ mod tests {
         let (_guard, home) = crate::tools_ext::tests::fake_home();
         let data = std::env::var_os("XDG_DATA_HOME");
         unsafe { std::env::set_var("XDG_DATA_HOME", home.join(".local/share")) };
-        let long = "word ".repeat(700);
+        let long = "word ".repeat(600);
         let (port, requests) = fake_model(vec![
             sse_text("Hello!"),
             sse_text("- The user greeted me.\n- Phone brightness was 40%, set to 0%."),
@@ -1945,7 +1970,7 @@ mod tests {
         let mut until_done = |writer: &mut UnixStream| loop {
             match read_msg(&mut reader).unwrap().expect("open") {
                 DaemonMsg::Done { text } => return text,
-                DaemonMsg::Ask { .. } => write_msg(writer, &ClientMsg::Approve { yes: false }).unwrap(),
+                DaemonMsg::Ask { .. } => write_msg(writer, &ClientMsg::Approve { yes: false, always: false }).unwrap(),
                 DaemonMsg::Error { text } | DaemonMsg::Event { text, .. } => panic!("{text}"),
                 _ => {}
             }
@@ -2015,7 +2040,9 @@ mod tests {
         let m = serde_json::to_string(&ClientMsg::Say { text: "hi".into() }).unwrap();
         assert_eq!(m, r#"{"type":"say","text":"hi"}"#);
         assert_eq!(serde_json::from_str::<ClientMsg>(r#"{"type":"stop"}"#).unwrap(), ClientMsg::Stop);
-        assert_eq!(serde_json::from_str::<ClientMsg>(r#"{"type":"approve","yes":true}"#).unwrap(), ClientMsg::Approve { yes: true });
+        assert_eq!(serde_json::from_str::<ClientMsg>(r#"{"type":"approve","yes":true}"#).unwrap(), ClientMsg::Approve { yes: true, always: false });
+        assert_eq!(serde_json::to_string(&ClientMsg::Approve { yes: true, always: false }).unwrap(), r#"{"type":"approve","yes":true}"#);
+        assert_eq!(serde_json::to_string(&DaemonMsg::Ask { question: "q".into(), always: None }).unwrap(), r#"{"type":"ask","question":"q"}"#);
         let d = serde_json::to_string(&DaemonMsg::ToolResult { text: "ok".into(), ok: true }).unwrap();
         assert_eq!(d, r#"{"type":"tool_result","text":"ok","ok":true}"#);
     }

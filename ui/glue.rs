@@ -519,6 +519,16 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
             service::answer(yes);
         }
     });
+    chat.on_answer_always({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Chat>().set_question("".into());
+                ui.global::<Chat>().set_always("".into());
+            }
+            service::answer_always();
+        }
+    });
     settings.on_pair_host({
         let (weak, send) = (ui.as_weak(), send.clone());
         move || pair_in_background(weak.clone(), send.clone(), None)
@@ -844,14 +854,20 @@ fn ask_service(service: &mut Service, ui: &slint::Weak<AppWindow>, text: &str) -
                 last.push_str(if text == "declined" { " (you said no)" } else { " (didn't work)" });
             }
         }
-        DaemonMsg::Ask { question } => {
+        DaemonMsg::Ask { question, always } => {
             set_stage(ui, "Waiting for your yes or no".into());
-            let _ = ui.upgrade_in_event_loop(move |ui| ui.global::<Chat>().set_question(question.into()));
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                ui.global::<Chat>().set_always(always.unwrap_or_default().into());
+                ui.global::<Chat>().set_question(question.into());
+            });
         }
         _ => {}
     });
     let shown = result.as_ref().ok().cloned();
-    let _ = ui.upgrade_in_event_loop(|ui| ui.global::<Chat>().set_question("".into()));
+    let _ = ui.upgrade_in_event_loop(|ui| {
+        ui.global::<Chat>().set_question("".into());
+        ui.global::<Chat>().set_always("".into());
+    });
     if let Some(text) = shown {
         edit_last(ui, move |m| m.text = text.into());
     }

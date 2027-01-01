@@ -572,7 +572,8 @@ pub fn protect_data_dir() {
 /// $XDG_DATA_HOME/ojp), defaulting to ~/.config and ~/.local/share.
 pub fn desktop_paths() -> (PathBuf, PathBuf) {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let xdg = |var: &str, fallback: &str| std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| home.join(fallback));
+    // Set but empty counts as not set (the XDG rule), or the paths would be relative to wherever it was started.
+    let xdg = |var: &str, fallback: &str| std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(fallback));
     (xdg("XDG_CONFIG_HOME", ".config").join("ojp/config.toml"), xdg("XDG_DATA_HOME", ".local/share").join("ojp"))
 }
 

@@ -294,6 +294,16 @@ pub fn command(line: &str) -> Option<Result<String>> {
         }
         "forget" if rest.is_empty() => Ok("Forget what? For example: /forget #12".into()),
         "forget" => run("forget", json!({"query": rest})),
+        "allowed" => {
+            let always = crate::commands::always_allowed();
+            Ok(if always.is_empty() {
+                "No commands run without asking. Answer \"Always allow\" when asked, or list some under allow in [tools] of the config.".into()
+            } else {
+                format!("These run without asking (/disallow <command> takes one back):\n{}", always.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n"))
+            })
+        }
+        "disallow" if rest.is_empty() => Ok("Which command? /allowed lists them.".into()),
+        "disallow" => crate::commands::disallow(rest).map(|gone| if gone { format!("`{rest}` asks again from now on.") } else { format!("`{rest}` wasn't on the list; /allowed shows it (ones in the config are changed there).") }),
         "undo" => memory::undo().map(|gone| if gone.is_empty() { "There is nothing to take back.".into() } else { format!("Taken back: {}", gone.join("; ")) }),
         "tidy" if rest == "ok" => {
             let plan: memory::Tidy = match std::fs::read(tidy_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
@@ -505,6 +515,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/add ", "save something yourself"),
     ("/forget ", "remove a memory (/forget #12)"),
     ("/undo", "take back what was saved last"),
+    ("/allowed", "commands that run without asking"),
+    ("/disallow ", "ask again before running this command"),
     ("/tidy", "find memories not worth keeping, and ones that belong together"),
     ("/tidy ok", "do the clean-up /tidy found"),
     ("/tidy no", "leave the memories as they are"),

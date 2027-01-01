@@ -119,6 +119,9 @@ export global Chat {
     // "Shall I go ahead?": shown with Yes and No while not empty.
     in-out property <string> question;
     callback answer(bool);
+    // When not empty, the question also offers "Always allow": this says what that allows from now on.
+    in-out property <string> always;
+    callback answer-always();
     // Messages typed while the assistant is busy wait here and are sent one after another.
     in-out property <[string]> queued;
     callback send-queued();
@@ -975,10 +978,20 @@ component ChatPage inherits Rectangle {
                     primary: true;
                     clicked => { Chat.answer(true); }
                 }
+                if Chat.always != "": AppButton {
+                    text: "Always allow";
+                    clicked => { Chat.answer-always(); }
+                }
                 AppButton {
                     text: "No";
                     clicked => { Chat.answer(false); }
                 }
+            }
+            if Chat.always != "": Text {
+                text: "Always allow: " + Chat.always + ". /disallow takes it back.";
+                wrap: word-wrap;
+                font-size: 12px;
+                color: Palette.foreground.transparentize(35%);
             }
             }
             }

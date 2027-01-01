@@ -27,6 +27,15 @@ pub enum AgentEvent {
     ToolResult { text: String, ok: bool },
 }
 
+/// The user's answer to "shall I go ahead?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    No,
+    Yes,
+    /// Yes, and the same from now on without asking.
+    Always,
+}
+
 /// What a client answers when asked "shall I go ahead?".
 pub type Approve<'a> = &'a mut dyn Client;
 
@@ -34,6 +43,11 @@ pub type Approve<'a> = &'a mut dyn Client;
 pub trait Client {
     /// "Shall I go ahead?"
     fn approve(&mut self, question: &str) -> bool;
+    /// "Shall I go ahead?", where the user may also say "always": `always` says what that would allow from
+    /// now on. Clients without such a choice only say yes or no.
+    fn approve_always(&mut self, question: &str, _always: &str) -> Answer {
+        if self.approve(question) { Answer::Yes } else { Answer::No }
+    }
     /// Run one of the tools the client offered ([`Agent::set_offered`]), on its device.
     fn call(&mut self, tool: &str, _args: &Value) -> Result<String> {
         anyhow::bail!("{tool} can't be used from here")
@@ -867,6 +881,8 @@ impl Agent {
         let shown = tools::describe_call(&call);
         events(AgentEvent::Tool(shown.clone()));
 
+        // "Always allow": only for a plain command asked about for itself (not for what it would send out).
+        let mut always = None;
         // Text someone else wrote must not be able to plant memories without the user seeing it.
         let ask = if *tainted && tools::writes_memory(&call) {
             Some(Ok(format!("save this to memory: \"{}\" (it came from something I just read)", call["args"]["text"].as_str().unwrap_or(""))))
@@ -882,6 +898,10 @@ impl Agent {
             // Nobody asked for sound or a window just now; they may be in the middle of something.
             Some(Ok(format!("use {shown}")))
         } else {
+            let command = call["args"]["command"].as_str().unwrap_or_default();
+            if call["tool"] == "run_command" && crate::commands::can_always(command) {
+                always = Some(format!("run `{}` without asking from now on", command.split_whitespace().collect::<Vec<_>>().join(" ")));
+            }
             tools::needs_confirmation(&call)
         };
         let outcome = match ask {
@@ -895,7 +915,18 @@ impl Agent {
                 return "Not done: this needs the user's OK, and they aren't here. It is on their list to approve later, exactly as you asked for it. Don't try to do it another way; go on with the rest, and say in your report that it waits for their OK.".into();
             }
             Some(Ok(plan)) => {
-                if approve.approve(&format!("I'd like to {plan}. Shall I go ahead?")) {
+                let question = format!("I'd like to {plan}. Shall I go ahead?");
+                let answer = match &always {
+                    Some(what) => approve.approve_always(&question, what),
+                    None if approve.approve(&question) => Answer::Yes,
+                    None => Answer::No,
+                };
+                if answer == Answer::Always
+                    && let Err(e) = crate::commands::allow_always(call["args"]["command"].as_str().unwrap_or_default())
+                {
+                    events(AgentEvent::Notice(format!("couldn't keep that for next time: {e}")));
+                }
+                if answer != Answer::No {
                     tools::run_confirmed(&call)
                 } else {
                     events(AgentEvent::ToolResult { text: "declined".into(), ok: false });

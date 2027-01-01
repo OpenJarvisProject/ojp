@@ -27,6 +27,7 @@ pub mod chatmark;
 pub mod format;
 pub mod learn;
 pub mod link;
+pub mod manual;
 pub mod math;
 pub mod memory;
 pub mod model;

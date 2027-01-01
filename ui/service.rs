@@ -86,7 +86,14 @@ pub fn stop() {
 
 pub fn answer(yes: bool) {
     if !answer_here(yes) {
-        send_now(&ClientMsg::Approve { yes });
+        send_now(&ClientMsg::Approve { yes, always: false });
+    }
+}
+
+/// Yes, and from now on without asking (only offered by ojpd, never for this phone's own tools).
+pub fn answer_always() {
+    if !answer_here(true) {
+        send_now(&ClientMsg::Approve { yes: true, always: true });
     }
 }
 
@@ -101,7 +108,7 @@ fn run_here(tool: &str, args: &ojp_core::serde_json::Value, on: &mut dyn FnMut(D
     if let Some(plan) = tools::needs_confirmation(&call) {
         let (tx, rx) = mpsc::channel();
         *HERE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-        on(DaemonMsg::Ask { question: format!("I'd like to {}. Shall I go ahead?", plan?) });
+        on(DaemonMsg::Ask { question: format!("I'd like to {}. Shall I go ahead?", plan?), always: None });
         if !rx.recv_timeout(Duration::from_secs(110)).unwrap_or(false) {
             HERE.lock().unwrap_or_else(|e| e.into_inner()).take();
             anyhow::bail!("the user said no");
