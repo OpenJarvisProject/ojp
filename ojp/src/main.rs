@@ -6,6 +6,11 @@ slint::include_modules!();
 mod glue;
 
 fn main() -> anyhow::Result<()> {
+    // Slint's software renderer, unless SLINT_BACKEND says otherwise (winit-femtovg for OpenGL): it redraws
+    // only what changed, and saves the graphics driver, ~35 MB against ~170 MB resident under Mesa.
+    if std::env::var_os("SLINT_BACKEND").is_none() {
+        let _ = slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select();
+    }
     let (config_path, data_dir) = ojp_core::config::desktop_paths();
     ojp_core::config::protect_data_dir();
     let (config, warning) = ojp_core::Config::load_or_default(&config_path, &data_dir);
