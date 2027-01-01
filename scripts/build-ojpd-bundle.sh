@@ -16,12 +16,13 @@ NAME=ojpd-$VERSION-linux-$ARCH
 BIN=${BIN:-target/release}
 OUT=target/bundle/$NAME
 rm -rf "$OUT" && mkdir -p "$OUT/models"
-for f in ojpd ojpc openjarvis; do
+for f in ojpd ojpc openjarvis ojp-root; do
     [[ -x $BIN/$f ]] || { echo "missing $BIN/$f: build it first (see the top of this script)"; exit 1; }
     install -m755 "$BIN/$f" "$OUT/$f"
 done
 install -m755 scripts/install-ojpd.sh "$OUT/"
 install -m755 scripts/update-ojp.sh "$OUT/"
+install -m755 scripts/install-ojp-root.sh "$OUT/"
 install -m644 assets/openjarvis.svg "$OUT/"
 cat > "$OUT/tiers.toml" <<'EOF'
 # Which model to run, picked by how much graphics memory is free right now.
@@ -54,6 +55,7 @@ OpenJarvis $VERSION (development build of the ojpd line)
 ojpd       the assistant, running in the background as a user service
 ojpc       talk to it in a terminal
 openjarvis the desktop app (a window onto ojpd)
+ojp-root   the root helper: system work for ojpd, a snapshot first (optional)
 
 Before installing:
 1. Get llama.cpp's llama-server, built with Vulkan (or CUDA/ROCm) for your
@@ -68,7 +70,16 @@ Then, as yourself (no root):
 (--internet lets it search the web; --folder DIR lets it look in DIR as well
 as your home folder.) Run it again to update; your settings are kept.
 
-More: docs/ojpd.md in the repository.
+Optional, once, with sudo: let ojpd do system work (updates, packages,
+services, reboot) through the root helper. Each command gets a btrfs snapshot
+first, so it can be undone; disks, the bootloader, firmware, accounts and sudo
+rules wait for a PIN you choose; ojpd can never change the helper's rules.
+  sudo ./install-ojp-root.sh
+It shows the one-time snapshot setup for this machine without changing
+anything; carry it out with: sudo ojp-root setup
+Turn it off any time: sudo systemctl stop ojp-root
+
+More: docs/ojpd.md and docs/root-helper.md in the repository.
 EOF
 tar -C target/bundle -czf "target/bundle/$NAME.tar.gz" "$NAME"
 echo "target/bundle/$NAME.tar.gz"
