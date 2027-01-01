@@ -394,7 +394,7 @@ component AppComboBox inherits Rectangle {
 component AppField inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder-text;
-    // Ready to type in as soon as it shows (in a dialog).
+    // Ready to type in as soon as it shows (in a dialog), with what it holds selected: typing replaces it.
     in property <bool> autofocus;
     callback accepted(string);
     min-height: 40px;
@@ -413,7 +413,7 @@ component AppField inherits Rectangle {
         Timer {
             interval: 80ms;
             running: root.autofocus;
-            triggered => { self.running = false; line.focus(); }
+            triggered => { self.running = false; line.focus(); line.select-all(); }
         }
     }
     if Look.material: Rectangle {
@@ -426,7 +426,7 @@ component AppField inherits Rectangle {
         Timer {
             interval: 80ms;
             running: root.autofocus;
-            triggered => { self.running = false; field.focus(); }
+            triggered => { self.running = false; field.focus(); field.select-all(); }
         }
         field := TextInput {
             x: 18px;
@@ -2020,6 +2020,21 @@ component SettingsPage inherits Rectangle {
     }
 }
 
+// A dialog's dimmed background. Escape closes the dialog even while its text field has the keyboard
+// (the window's own key handler doesn't see keys a dialog's field doesn't use).
+component Backdrop inherits FocusScope {
+    callback escaped;
+    key-pressed(event) => {
+        if (event.text == Key.Escape) {
+            root.escaped();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle { background: #000000a0; }
+    @children
+}
+
 export component AppWindow inherits Window {
     // App name; the assistant's own name (persona) is shown in the header.
     title: "OpenJarvis";
@@ -2187,8 +2202,8 @@ export component AppWindow inherits Window {
     }
 
     // Dialogs on top of everything.
-    if root.sheet-open: Rectangle {
-        background: #000000a0;
+    if root.sheet-open: Backdrop {
+        escaped => { root.go-back(); }
         TouchArea { clicked => { root.sheet-open = false; } }
         Rectangle {
             width: min(parent.width - 32px, 560px);
@@ -2236,8 +2251,8 @@ export component AppWindow inherits Window {
             }
         }
     }
-    if root.delete-id != "": Rectangle {
-        background: #000000a0;
+    if root.delete-id != "": Backdrop {
+        escaped => { root.go-back(); }
         TouchArea { clicked => { root.delete-id = ""; } }
         Rectangle {
             width: min(parent.width - 48px, 420px);
@@ -2266,8 +2281,8 @@ export component AppWindow inherits Window {
             }
         }
     }
-    if root.tags-id != "": Rectangle {
-        background: #000000a0;
+    if root.tags-id != "": Backdrop {
+        escaped => { root.go-back(); }
         TouchArea { clicked => { root.tags-id = ""; } }
         Rectangle {
             width: min(parent.width - 48px, 420px);
@@ -2318,8 +2333,8 @@ export component AppWindow inherits Window {
             }
         }
     }
-    if root.rename-id != "": Rectangle {
-        background: #000000a0;
+    if root.rename-id != "": Backdrop {
+        escaped => { root.go-back(); }
         TouchArea { clicked => { root.rename-id = ""; } }
         Rectangle {
             width: min(parent.width - 48px, 420px);
