@@ -20,6 +20,7 @@ pub struct Facts {
     pub var_tmp_separate: bool,
     pub var_tmp_exists: bool,
     pub grub: bool,
+    /// grub-btrfs watches our snapshot folder (its settings from this setup are there).
     pub grub_btrfs: bool,
     pub chromebook: bool,
     pub package_hook: bool,
@@ -55,17 +56,19 @@ pub fn gather(paths: &crate::policy::Paths) -> Facts {
         var_tmp_separate: snap::is_subvolume(&var_tmp) || var_tmp_mount.is_some_and(|p| p.ends_with("/var/tmp")),
         var_tmp_exists: var_tmp.is_dir(),
         grub: Path::new("/boot/grub/grub.cfg").exists() || Path::new("/boot/grub2/grub.cfg").exists(),
-        grub_btrfs: Path::new("/etc/grub.d/41_snapshots-btrfs").exists(),
+        grub_btrfs: Path::new(GRUB_BTRFS_OVERRIDE).exists(),
         chromebook: String::from_utf8_lossy(&compatible).contains("google,"),
         package_hook: Path::new(PACMAN_HOOK).exists() || Path::new(APT_HOOK).exists(),
         fstab_problem: std::fs::read_to_string(&paths.fstab).map_err(|e| e.to_string()).and_then(|t| crate::rollback::boots_by_name(&t)).err(),
         uncovered: mounts::uncovered(&mounts, &root),
-        helper_path: std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/usr/local/bin/ojp-root".into()),
+        // Where it is installed; a copy run from elsewhere (a preview) still plans for the installed one.
+        helper_path: std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()).filter(|p| p.starts_with("/usr/")).unwrap_or_else(|| "/usr/local/bin/ojp-root".into()),
     }
 }
 
 pub const PACMAN_HOOK: &str = "/etc/pacman.d/hooks/00-ojp-snapshot.hook";
 pub const APT_HOOK: &str = "/etc/apt/apt.conf.d/80ojp-snapshot";
+pub const GRUB_BTRFS_OVERRIDE: &str = "/etc/systemd/system/grub-btrfsd.service.d/ojp.conf";
 
 /// The plan for these facts. Steps already done are left out.
 pub fn plan(f: &Facts) -> Plan {
@@ -158,7 +161,7 @@ pub fn plan(f: &Facts) -> Plan {
                 commands: vec![
                     "pacman -S --needed --noconfirm grub-btrfs inotify-tools".into(),
                     "mkdir -p /etc/systemd/system/grub-btrfsd.service.d".into(),
-                    "printf '%s\\n' '[Service]' 'ExecStart=' 'ExecStart=/usr/bin/grub-btrfsd --syslog /.ojp-snapshots' > /etc/systemd/system/grub-btrfsd.service.d/ojp.conf".into(),
+                    format!("printf '%s\\n' '[Service]' 'ExecStart=' 'ExecStart=/usr/bin/grub-btrfsd --syslog /.ojp-snapshots' > {GRUB_BTRFS_OVERRIDE}"),
                     "grep -q grub-btrfs-overlayfs /etc/mkinitcpio.conf || sed -i -E 's/^(HOOKS=\\(.*)\\)/\\1 grub-btrfs-overlayfs)/' /etc/mkinitcpio.conf".into(),
                     "mkinitcpio -P".into(),
                     "grub-mkconfig -o /boot/grub/grub.cfg".into(),
@@ -173,7 +176,7 @@ pub fn plan(f: &Facts) -> Plan {
                 commands: vec![
                     "apt-get install -y grub-btrfs inotify-tools".into(),
                     "mkdir -p /etc/systemd/system/grub-btrfsd.service.d".into(),
-                    "printf '%s\\n' '[Service]' 'ExecStart=' 'ExecStart=/usr/bin/grub-btrfsd --syslog /.ojp-snapshots' > /etc/systemd/system/grub-btrfsd.service.d/ojp.conf".into(),
+                    format!("printf '%s\\n' '[Service]' 'ExecStart=' 'ExecStart=/usr/bin/grub-btrfsd --syslog /.ojp-snapshots' > {GRUB_BTRFS_OVERRIDE}"),
                     "update-grub".into(),
                     "systemctl daemon-reload".into(),
                     "systemctl enable --now grub-btrfsd".into(),

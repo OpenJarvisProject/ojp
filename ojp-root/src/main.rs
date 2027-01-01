@@ -39,7 +39,13 @@ fn ask(request: Request) -> Result<Reply, String> {
         let mut helper = Helper::load(Paths::system())?;
         return Ok(helper.handle(request, Asker::Root));
     }
-    proto::call(std::path::Path::new(proto::SOCKET), &request, Duration::from_secs(3600)).map_err(|e| format!("couldn't reach the root helper ({e}). Is it running? systemctl status ojp-root"))
+    let reached = proto::call(std::path::Path::new(proto::SOCKET), &request, Duration::from_secs(3600));
+    match (reached, &request) {
+        (Ok(reply), _) => Ok(reply),
+        // Looking needs no root: answer here with the default rules.
+        (Err(_), Request::Check { .. } | Request::Plan) => Ok(Helper::new(Paths::system(), ojp_root::policy::Policy::default()).handle(request, Asker::Owner)),
+        (Err(e), _) => Err(format!("couldn't reach the root helper ({e}). Is it running? systemctl status ojp-root")),
+    }
 }
 
 fn show(reply: Reply) -> Result<(), String> {
