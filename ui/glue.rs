@@ -1177,17 +1177,23 @@ fn load_engine(setup: &Setup, ui: &slint::Weak<AppWindow>) -> Option<Engine> {
         s.set_model_needs_download(needs);
     });
     if !missing.is_empty() {
-        let roles: Vec<&str> = missing.iter().map(|m| m.role).collect();
+        // The probes are small files that come with the model they were fitted to: not named as models of their own.
+        let named = |role: &str| !role.ends_with("probe");
+        let roles: Vec<&str> = missing.iter().map(|m| m.role).filter(|r| named(r)).collect();
         set_download(
             ui,
             true,
-            format!("OpenJarvis needs to download its AI models once ({}). They stay on this device, and everything runs offline after that.", roles.join(", ")),
+            format!(
+                "OpenJarvis needs to download its AI models once ({}). They stay on this device, and everything runs offline after that.",
+                if roles.is_empty() { "a few small files".to_string() } else { roles.join(", ") }
+            ),
             -1.0,
         );
         let sizes: Vec<Option<u64>> = missing.iter().map(|item| download::size(&item.url).ok().flatten()).collect();
         let parts: Vec<String> = missing
             .iter()
             .zip(&sizes)
+            .filter(|(item, _)| named(item.role))
             .map(|(item, size)| match size {
                 Some(size) => format!("{} model ({} MB)", item.role, mb(*size)),
                 None => format!("{} model", item.role),
@@ -1210,7 +1216,7 @@ fn load_engine(setup: &Setup, ui: &slint::Weak<AppWindow>) -> Option<Engine> {
             format!(
                 "To answer by itself, OpenJarvis needs to download its AI models once: {}. They stay on this \
                  device, and everything runs offline after that.{}{}",
-                parts.join(" and "),
+                if parts.is_empty() { "a few small files for the model".to_string() } else { parts.join(" and ") },
                 if choose { " Where should they be stored?" } else { "" },
                 if ojp_core::tools::phone_mode() {
                     "\n\nOr skip this and use your computer's assistant: run `ojpd --pair` on the computer, then \
