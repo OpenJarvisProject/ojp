@@ -122,6 +122,9 @@ export global Chat {
     // When not empty, the question also offers "Always allow": this says what that allows from now on.
     in-out property <string> always;
     callback answer-always();
+    // The question wants the owner's PIN with the yes (root commands a snapshot can't undo).
+    in-out property <bool> wants-pin;
+    callback answer-pin(string);
     // Messages typed while the assistant is busy wait here and are sent one after another.
     in-out property <[string]> queued;
     callback send-queued();
@@ -970,7 +973,25 @@ component ChatPage inherits Rectangle {
                 wrap: word-wrap;
                 font-weight: 600;
             }
-            HorizontalLayout {
+            if Chat.wants-pin: HorizontalLayout {
+                spacing: 8px;
+                pin := LineEdit {
+                    input-type: InputType.password;
+                    placeholder-text: "Your PIN";
+                    horizontal-stretch: 1;
+                    accepted(text) => { if text != "" { Chat.answer-pin(text); } }
+                }
+                AppButton {
+                    text: "Go ahead";
+                    primary: true;
+                    clicked => { if pin.text != "" { Chat.answer-pin(pin.text); } }
+                }
+                AppButton {
+                    text: "No";
+                    clicked => { Chat.answer(false); }
+                }
+            }
+            if !Chat.wants-pin: HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
                 AppButton {

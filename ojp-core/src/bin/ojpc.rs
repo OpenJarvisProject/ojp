@@ -243,7 +243,21 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
                 let first = text.lines().next().unwrap_or("").chars().take(100).collect::<String>();
                 grey(&mut out, &mut mid_line, format!("    {} {first}", if ok { "→" } else { "✗" }));
             }
-            DaemonMsg::Ask { question, always } => {
+            DaemonMsg::Ask { question, pin: true, .. } => {
+                if mid_line {
+                    println!();
+                    mid_line = false;
+                }
+                println!("{question}");
+                // Scripted (OJPC_PIN): typed without reading the terminal.
+                let typed = match std::env::var("OJPC_PIN") {
+                    Ok(p) => p,
+                    Err(_) => secret("Your PIN to go ahead (Enter alone = no): ")?,
+                };
+                let typed = typed.trim().to_string();
+                client.conn.send(&ClientMsg::Approve { yes: !typed.is_empty(), always: false, pin: (!typed.is_empty()).then_some(typed) })?;
+            }
+            DaemonMsg::Ask { question, always, .. } => {
                 if mid_line {
                     println!();
                     mid_line = false;
@@ -267,7 +281,7 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
                 let answer = answer.trim().to_lowercase();
                 let always = always.is_some() && matches!(answer.as_str(), "a" | "always");
                 let yes = always || matches!(answer.as_str(), "y" | "yes" | "ok" | "sure" | "go" | "do it");
-                client.conn.send(&ClientMsg::Approve { yes, always })?;
+                client.conn.send(&ClientMsg::Approve { yes, always, pin: None })?;
             }
             DaemonMsg::Done { text } => {
                 if !streamed && !text.is_empty() {
@@ -302,4 +316,25 @@ fn ask(client: &mut Client, text: &str) -> Result<()> {
         bail!("lost the connection to ojpd (it stopped, or the network between us went away)");
     }
     result
+}
+
+/// A line typed without showing it (a PIN).
+fn secret(prompt: &str) -> std::io::Result<String> {
+    use std::io::{BufRead, Write};
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    let tty = unsafe { libc::tcgetattr(0, &mut old) } == 0;
+    if tty {
+        let mut quiet = old;
+        quiet.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().lock().read_line(&mut line);
+    if tty {
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &old) };
+        eprintln!();
+    }
+    read.map(|_| line)
 }

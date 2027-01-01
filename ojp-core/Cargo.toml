@@ -24,6 +24,8 @@ rodio = { version = "0.20", default-features = false, optional = true }
 llama-crab-sys = { version = "0.1", default-features = false }
 llama-crab = { version = "0.1", default-features = false, features = ["common"] }
 anyhow.workspace = true
+# The root helper's requests and replies (a separate small crate: it runs as root).
+ojp-root = { path = "../ojp-root" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

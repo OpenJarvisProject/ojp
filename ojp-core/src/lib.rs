@@ -7,6 +7,7 @@
 /// For the apps, which pass tool arguments along.
 pub use serde_json;
 
+pub mod actions;
 pub mod agent;
 pub mod brain;
 pub mod chats;
@@ -35,6 +36,7 @@ pub mod platform;
 pub mod push;
 pub mod site;
 pub mod reminders;
+pub mod root;
 pub mod router;
 pub mod storage;
 pub mod template;

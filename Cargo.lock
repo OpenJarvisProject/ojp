@@ -4648,6 +4648,7 @@ dependencies = [
  "llama-crab",
  "llama-crab-sys",
  "mdns-sd",
+ "ojp-root",
  "p256",
  "png 0.17.16",
  "pulldown-cmark",

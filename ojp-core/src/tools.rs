@@ -102,6 +102,7 @@ const REGISTRY: &[Tool] = &[
 /// prompt, which is close to filling their context, and whose tool probe is fitted to the list above.
 const BRAIN_ONLY: &[Tool] = &[
     Tool { name: "program_help", doc: "how to use a program (tldr, man page, --help or the web), noted for next time", args: &[Arg { name: "program", kind: ArgKind::Text { max: 40 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| crate::manual::program_help(text(a, "program")?) },
+    Tool { name: "root_command", doc: "run a command as root (system updates, installing packages, services, system settings, reboot). A snapshot is taken first so it can be undone; what can't be undone asks for the user's PIN. why: what it is for. check: how to tell it worked, like \"installed: ffmpeg; active: sshd\"", args: &[Arg { name: "command", kind: ArgKind::Text { max: 300 } }, Arg { name: "why", kind: ArgKind::Text { max: 150 } }, Arg { name: "check", kind: ArgKind::Text { max: 200 } }], kind: Kind::Act, risk: Risk::Confirm, explore: false, run: |a| crate::root::run_tool(text(a, "command")?, a["why"].as_str().unwrap_or_default()) },
     Tool { name: "check_command", doc: "look something up on this computer with a terminal command (programs running, disk use, hardware, installed packages, logs, counting or searching files). It runs at once and can't change anything or use the internet; to change something use run_command", args: &[Arg { name: "command", kind: ArgKind::Text { max: 400 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| crate::commands::check(text(a, "command")?) },
     Tool { name: "site_info", doc: "find out how a web site is set up and hosted, from outside: its addresses and name servers (DNS), who owns the server it runs on, its HTTPS certificate (who issued it, until when), what its web server says and who the domain is registered with. Give the site's address or domain. Never use terminal commands like dig, curl or whois for this", args: &[Arg { name: "address", kind: ArgKind::Text { max: 300 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| crate::site::site_info(text(a, "address")?) },
     Tool { name: "reminder_add", doc: "remind the user of something at a time. Give the time in the user's own words (\"tomorrow at 9am\", \"in 2 hours\", \"friday 18:30\", \"every weekday at 7:30\"); it is worked out for you", args: &[Arg { name: "text", kind: ArgKind::Text { max: 200 } }, Arg { name: "when", kind: ArgKind::Text { max: 60 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| reminder_add(text(a, "text")?, text(a, "when")?) },
@@ -121,7 +122,9 @@ const BRAIN_ONLY: &[Tool] = &[
 
 /// Every tool the daemon's model has.
 fn brain_tools() -> Vec<&'static Tool> {
-    let more = BRAIN_ONLY.iter().filter(|t| !phone_mode() || !matches!(t.name, "git_projects" | "check_command" | "index_folder" | "program_help")).filter(|t| t.name != "site_info" || crate::tools_ext::internet_on());
+    let more = BRAIN_ONLY.iter().filter(|t| !phone_mode() || !matches!(t.name, "git_projects" | "check_command" | "index_folder" | "program_help" | "root_command")).filter(|t| t.name != "site_info" || crate::tools_ext::internet_on());
+    // Only offered once the root helper is installed: otherwise it would only ever fail.
+    let more = more.filter(|t| t.name != "root_command" || crate::root::available());
     active().into_iter().chain(more).collect()
 }
 
@@ -788,6 +791,7 @@ pub fn needs_confirmation(call: &Value) -> Option<Result<String>> {
             }
         }
         "adb_shell" => Ok(format!("run this on the phone with adb permissions: {}", args["command"].as_str().unwrap_or(""))),
+        "root_command" => Ok(format!("run this as root: {}", args["command"].as_str().unwrap_or(""))),
         "click_window" => Ok(format!("click at ({}, {}) in the window {:?} with my own mouse (yours doesn't move)", args["x"], args["y"], args["window"].as_str().unwrap_or(""))),
         "type_text" => Ok(format!("type {:?} with my own keyboard (yours isn't used)", args["text"].as_str().unwrap_or(""))),
         "press_keys" => Ok(format!("press {} with my own keyboard (yours isn't used)", args["keys"].as_str().unwrap_or(""))),

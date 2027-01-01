@@ -62,6 +62,10 @@ fn main() {
     chat.set_always("run \"flatpak update -y\" without asking from now on".into());
     shot(&window, "chat-question-always", &dir, 412, 900);
     chat.set_always("".into());
+    chat.set_question("I'd like to run this as root: grub-install --target=x86_64-efi (to fix the boot menu)\nIt needs your PIN because it changes the bootloader, which a snapshot can't undo.".into());
+    chat.set_wants_pin(true);
+    shot(&window, "chat-question-pin", &dir, 412, 900);
+    chat.set_wants_pin(false);
     chat.set_question("".into());
 
     let settings = ui.global::<Settings>();

@@ -515,8 +515,19 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
         move |yes| {
             if let Some(ui) = weak.upgrade() {
                 ui.global::<Chat>().set_question("".into());
+                ui.global::<Chat>().set_wants_pin(false);
             }
             service::answer(yes);
+        }
+    });
+    chat.on_answer_pin({
+        let weak = ui.as_weak();
+        move |pin| {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Chat>().set_question("".into());
+                ui.global::<Chat>().set_wants_pin(false);
+            }
+            service::answer_pin(pin.to_string());
         }
     });
     chat.on_answer_always({
@@ -854,9 +865,10 @@ fn ask_service(service: &mut Service, ui: &slint::Weak<AppWindow>, text: &str) -
                 last.push_str(if text == "declined" { " (you said no)" } else { " (didn't work)" });
             }
         }
-        DaemonMsg::Ask { question, always } => {
-            set_stage(ui, "Waiting for your yes or no".into());
+        DaemonMsg::Ask { question, always, pin } => {
+            set_stage(ui, if pin { "Waiting for your PIN".into() } else { "Waiting for your yes or no".into() });
             let _ = ui.upgrade_in_event_loop(move |ui| {
+                ui.global::<Chat>().set_wants_pin(pin);
                 ui.global::<Chat>().set_always(always.unwrap_or_default().into());
                 ui.global::<Chat>().set_question(question.into());
             });
@@ -867,6 +879,7 @@ fn ask_service(service: &mut Service, ui: &slint::Weak<AppWindow>, text: &str) -
     let _ = ui.upgrade_in_event_loop(|ui| {
         ui.global::<Chat>().set_question("".into());
         ui.global::<Chat>().set_always("".into());
+        ui.global::<Chat>().set_wants_pin(false);
     });
     if let Some(text) = shown {
         edit_last(ui, move |m| m.text = text.into());
