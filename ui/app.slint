@@ -2341,12 +2341,12 @@ export component AppWindow inherits Window {
                     opacity: 0.65;
                     wrap: word-wrap;
                 }
-                if Chat.known-tags.length > 0: Flickable {
-                    height: 32px;
-                    content-width: known.preferred-width;
-                    content-height: 32px;
-                    known := HorizontalLayout {
-                        spacing: 6px;
+                // Wrapped, as in the chat list: a wheel doesn't scroll a row sideways.
+                if Chat.known-tags.length > 0: VerticalLayout {
+                    FlexboxLayout {
+                        flex-wrap: wrap;
+                        spacing-horizontal: 6px;
+                        spacing-vertical: 6px;
                         for tag in Chat.known-tags: Chip {
                             text: tag;
                             on: Chat.has-tag(root.tags-text, tag);
