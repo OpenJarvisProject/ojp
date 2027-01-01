@@ -915,6 +915,7 @@ impl Agent {
             }
             tools::needs_confirmation(&call)
         };
+        let was_asked = matches!(ask, Some(Ok(_)));
         let outcome = match ask {
             Some(Err(e)) => Err(e),
             Some(Ok(plan)) if let Some(later) = self.deferred.as_mut() => {
@@ -948,6 +949,30 @@ impl Agent {
             }
             None => tools::run_call(&call),
         };
+        // Commands that change things go in the action log, as root ones do (lookups don't).
+        if call["tool"] == "run_command" {
+            let (code, output) = match &outcome {
+                Ok(o) => (0, o.text.clone()),
+                Err(e) => (1, format!("{e:#}")),
+            };
+            let action = crate::actions::Action {
+                id: crate::actions::now_ms(),
+                asked: tools::clip(self.said.trim_end().lines().next_back().unwrap_or_default(), 300),
+                command: call["args"]["command"].as_str().unwrap_or_default().to_string(),
+                why: String::new(),
+                root: false,
+                how: if was_asked { "asked" } else { "allowed" }.into(),
+                snapshot: None,
+                code,
+                output: tools::clip(output.trim(), 2000),
+                checks: Vec::new(),
+                sources: self.links.iter().rev().take(5).cloned().collect(),
+                review: None,
+            };
+            if let Err(e) = crate::actions::record(&action) {
+                events(AgentEvent::Notice(format!("couldn't write it to the action log: {e}")));
+            }
+        }
         match outcome {
             Ok(o) => {
                 *tainted |= tools::reads_untrusted(&o.call);
