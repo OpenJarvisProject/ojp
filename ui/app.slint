@@ -2047,7 +2047,11 @@ component SettingsPage inherits Rectangle {
 
 // A dialog's dimmed background. Escape closes the dialog even while its text field has the keyboard
 // (the window's own key handler doesn't see keys a dialog's field doesn't use).
+// The dialog itself sits in the middle of what the phone's status bar and on-screen keyboard leave free, so the
+// keyboard a dialog's field brings up doesn't cover its buttons.
 component Backdrop inherits FocusScope {
+    in property <length> inset-top;
+    in property <length> inset-bottom;
     callback escaped;
     key-pressed(event) => {
         if (event.text == Key.Escape) {
@@ -2057,7 +2061,11 @@ component Backdrop inherits FocusScope {
         return reject;
     }
     Rectangle { background: #000000a0; }
-    @children
+    Rectangle {
+        y: root.inset-top;
+        height: max(0px, root.height - root.inset-top - root.inset-bottom);
+        @children
+    }
 }
 
 export component AppWindow inherits Window {
@@ -2229,6 +2237,8 @@ export component AppWindow inherits Window {
     // Dialogs on top of everything.
     if root.sheet-open: Backdrop {
         escaped => { root.go-back(); }
+        inset-top: root.safe-area-insets.top;
+        inset-bottom: max(root.safe-area-insets.bottom, root.virtual-keyboard-size.height);
         TouchArea { clicked => { root.sheet-open = false; } }
         Rectangle {
             width: min(parent.width - 32px, 560px);
@@ -2278,6 +2288,8 @@ export component AppWindow inherits Window {
     }
     if root.delete-id != "": Backdrop {
         escaped => { root.go-back(); }
+        inset-top: root.safe-area-insets.top;
+        inset-bottom: max(root.safe-area-insets.bottom, root.virtual-keyboard-size.height);
         TouchArea { clicked => { root.delete-id = ""; } }
         Rectangle {
             width: min(parent.width - 48px, 420px);
@@ -2308,6 +2320,8 @@ export component AppWindow inherits Window {
     }
     if root.tags-id != "": Backdrop {
         escaped => { root.go-back(); }
+        inset-top: root.safe-area-insets.top;
+        inset-bottom: max(root.safe-area-insets.bottom, root.virtual-keyboard-size.height);
         TouchArea { clicked => { root.tags-id = ""; } }
         Rectangle {
             width: min(parent.width - 48px, 420px);
@@ -2360,6 +2374,8 @@ export component AppWindow inherits Window {
     }
     if root.rename-id != "": Backdrop {
         escaped => { root.go-back(); }
+        inset-top: root.safe-area-insets.top;
+        inset-bottom: max(root.safe-area-insets.bottom, root.virtual-keyboard-size.height);
         TouchArea { clicked => { root.rename-id = ""; } }
         Rectangle {
             width: min(parent.width - 48px, 420px);
