@@ -111,11 +111,82 @@ fn service(steps: Vec<String>) -> anyhow::Result<()> {
     })
 }
 
+/// `ui-test popup-back`: the phone's Back button with a chat's menu open closes only the menu.
+fn popup_back() -> anyhow::Result<()> {
+    let root = std::env::temp_dir().join(format!("ojp-uitest-{}", std::process::id()));
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(data_dir.join("chats"))?;
+    std::fs::write(data_dir.join("chats").join("a.json"), r#"{"id":"a","title":"A made-up chat","updated":1,"messages":[{"from_user":true,"text":"hi","meta":""}]}"#)?;
+    let config_path = root.join("config.toml");
+    unsafe {
+        std::env::set_var("OJP_LINK_DIR", root.join("link"));
+        std::env::set_var("XDG_DATA_HOME", &root);
+    }
+    let (config, warning) = ojp_core::Config::load_or_default(&config_path, &data_dir);
+    let ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let result = ok.clone();
+    glue::run(glue::Setup {
+        config,
+        config_path,
+        data_dir,
+        locations: Vec::new(),
+        setup_hint: String::new(),
+        warning,
+        set_dynamic_colors: None,
+        set_light_status_bar: None,
+        set_back_handler: None,
+        set_keyboard_on_return: None,
+        // Once the event loop runs (the hook comes before it starts). Needs SLINT_EMIT_DEBUG_INFO=1 at build time.
+        test_hook: Some(Box::new(move |weak| slint::Timer::single_shot(Duration::from_millis(300), move || {
+            let ui = weak.upgrade().unwrap();
+            let menu_shown = |ui: &AppWindow| {
+                use i_slint_backend_testing::ElementHandle;
+                ElementHandle::find_by_element_type_name(ui, "Text").any(|t| t.accessible_label().is_some_and(|l| l == "Rename"))
+            };
+            let dots = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&ui, "Chat options").next();
+            let Some(dots) = dots else {
+                println!("no chat row with a menu button");
+                let _ = slint::quit_event_loop();
+                return;
+            };
+            // A step at a time, as a person would: Slint runs change handlers between turns of the event loop.
+            dots.invoke_accessible_default_action();
+            let shown = menu_shown(&ui);
+            slint::Timer::single_shot(Duration::from_millis(200), move || {
+                let ui = weak.upgrade().unwrap();
+                let back = ui.invoke_go_back();
+                slint::Timer::single_shot(Duration::from_millis(200), move || {
+                    let ui = weak.upgrade().unwrap();
+                    let after = menu_shown(&ui);
+                    // Opened again, Back is for the menu again: nothing was left counted as open or closed.
+                    dots.invoke_accessible_default_action();
+                    slint::Timer::single_shot(Duration::from_millis(200), move || {
+                        let ui = weak.upgrade().unwrap();
+                        let again = menu_shown(&ui);
+                        let back2 = ui.invoke_go_back();
+                        slint::Timer::single_shot(Duration::from_millis(200), move || {
+                            let ui = weak.upgrade().unwrap();
+                            let after2 = menu_shown(&ui);
+                            println!("menu shown: {shown}; Back handled: {back}; menu after Back: {after}; shown again: {again}; Back handled: {back2}; after: {after2}");
+                            ok.store(shown && back && !after && again && back2 && !after2, std::sync::atomic::Ordering::Relaxed);
+                            let _ = slint::quit_event_loop();
+                        });
+                    });
+                });
+            });
+        }))),
+    })?;
+    println!("{}", if result.load(std::sync::atomic::Ordering::Relaxed) { "PASS" } else { "FAIL" });
+    std::process::exit(if result.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { 1 });
+}
+
 fn main() -> anyhow::Result<()> {
     i_slint_backend_testing::init_integration_test_with_system_time();
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("service") {
-        return service(args.collect());
+    match args.next().as_deref() {
+        Some("service") => return service(args.collect()),
+        Some("popup-back") => return popup_back(),
+        _ => {}
     }
     let root = std::env::temp_dir().join(format!("ojp-uitest-{}", std::process::id()));
     let data_dir = root.join("data");

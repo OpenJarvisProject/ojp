@@ -73,6 +73,12 @@ export struct ChatSummary {
     archived: bool,
 }
 
+// Open popup menus, for the phone's Back button: it closes them first. They close when close-all changes.
+global Popups {
+    in-out property <int> open;
+    in-out property <int> close-all;
+}
+
 export global Chat {
     in-out property <string> assistant-name: "Jarvis";
     in-out property <[Message]> messages;
@@ -364,6 +370,10 @@ component AppComboBox inherits Rectangle {
         pick := TouchArea {
             clicked => { list.show(); }
         }
+        property <bool> list-open: list.is-open;
+        changed list-open => { Popups.open = max(0, Popups.open + (self.list-open ? 1 : -1)); }
+        property <int> close-all: Popups.close-all;
+        changed close-all => { list.close(); }
         list := PopupWindow {
             x: 0px;
             y: parent.height + 4px;
@@ -1350,8 +1360,15 @@ component Sidebar inherits Rectangle {
                                 colorize: Palette.foreground;
                             }
                             dots := TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Chat options";
+                                accessible-action-default => { menu.show(); }
                                 clicked => { menu.show(); }
                             }
+                            property <bool> menu-open: menu.is-open;
+                            changed menu-open => { Popups.open = max(0, Popups.open + (self.menu-open ? 1 : -1)); }
+                            property <int> close-all: Popups.close-all;
+                            changed close-all => { menu.close(); }
                             menu := PopupWindow {
                                 x: parent.width - 160px;
                                 y: parent.height;
@@ -2132,6 +2149,12 @@ export component AppWindow inherits Window {
     // What the phone's Back button does: close what is open, else go back a level. False in the chat list,
     // where the app closes as usual. (The app asks this first, whatever has the keyboard focus.)
     public function go-back() -> bool {
+        // A menu that is open closes first (nothing else changes), as a dialog does.
+        if (Popups.open > 0) {
+            Popups.open = 0;
+            Popups.close-all += 1;
+            return true;
+        }
         if (root.sheet-open) {
             root.sheet-open = false;
             return true;
