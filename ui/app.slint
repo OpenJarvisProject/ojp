@@ -741,6 +741,12 @@ component ChatPage inherits Rectangle {
                     self.content-y = min(0px, self.visible-height - self.content-height);
                 }
             }
+            // A bar appearing under the list (picked messages, a question) makes it shorter: stay at the bottom.
+            changed visible-height => {
+                if (self.follow) {
+                    self.content-y = min(0px, self.visible-height - self.content-height);
+                }
+            }
             VerticalLayout {
                 // Never wider than the window: a reply too wide for it would make the whole chat scroll sideways.
                 width: list.visible-width;
@@ -2199,9 +2205,13 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     background: Palette.control-background;
                     border-radius: Look.item;
-                    ScrollView {
+                    sheet-scroll := ScrollView {
+                        // A TextInput isn't a layout, so the scrollable height has to be given: without it a long
+                        // reply couldn't be scrolled past what fits.
+                        viewport-width: self.visible-width;
+                        viewport-height: max(self.visible-height, sheet-copy.preferred-height + 16px);
                         sheet-copy := TextInput {
-                            width: parent.width - 20px;
+                            width: sheet-scroll.visible-width - 20px;
                             x: 10px;
                             y: 8px;
                             text: root.sheet-text;
