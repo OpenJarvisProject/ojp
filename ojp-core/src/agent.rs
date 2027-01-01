@@ -794,6 +794,7 @@ impl Agent {
             let said = self.said.trim_end().lines().next_back().unwrap_or_default().to_string();
             let correcting = crate::memory::says_correction(&said);
             crate::memory::set_correcting(correcting);
+            crate::memory::set_mistake(crate::memory::says_mistake(&said));
             // "User's locker code was wrongly given as 7319; it is 7391" corrects nothing as worded; the user's
             // own "my locker code is 7391" does.
             if correcting

@@ -1362,7 +1362,10 @@ fn remember(what: &str) -> Result<String> {
     }
     let m = crate::memory::add(what)?;
     if let Some(old) = crate::memory::take_replaced() {
-        return Ok(format!("Updated what I remembered: \"{old}\" is no longer kept; now: {} (/undo brings the old one back).", m.text));
+        if crate::memory::current(&m.text) != m.text {
+            return Ok(format!("Updated what I remembered, with the old kept as what it used to be: {} (/undo takes it back).", m.text));
+        }
+        return Ok(format!("Updated what I remembered: \"{old}\" was a mistake and is gone; now: {} (/undo brings the old one back).", m.text));
     }
     Ok(format!("I'll remember that: {} (filed under {}; /forget #{} removes it).", m.text, m.tags.join(", "), m.id))
 }

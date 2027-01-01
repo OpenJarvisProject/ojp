@@ -67,6 +67,8 @@ pub fn set_chat(chat: u64) {
 thread_local! {
     /// The user's words say they are correcting something ("sorry, it's Mira"): see [`corrects`].
     static CORRECTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// ... and that it was only a mistake ("sorry, I got it wrong"), not something that changed since.
+    static MISTAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the last [`add`] on this thread replaced, if it corrected a memory.
     static REPLACED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
@@ -74,6 +76,55 @@ thread_local! {
 /// Whether what the user just said corrects something (set before the model's `remember` runs).
 pub fn set_correcting(yes: bool) {
     CORRECTING.with(|c| c.set(yes));
+}
+
+/// Whether the user says what they told before was a mistake, so the old value was never true and isn't kept.
+pub fn set_mistake(yes: bool) {
+    MISTAKE.with(|c| c.set(yes));
+}
+
+/// "Sorry, I got it wrong: it's 7391": a mistake put right. "I work at Hooli now", "he moved to Bergen": something
+/// that changed, where the old value stays remembered as what it used to be.
+pub fn says_mistake(said: &str) -> bool {
+    let t = format!(" {} ", said.to_lowercase().replace('\u{2019}', "'"));
+    let mistake = [" sorry", "wrong", "mistake", "mistaken", " i meant", " i mean ", "typo", "misspoke", "misremember", "correction", "not right", "incorrect"].iter().any(|p| t.contains(p));
+    let changed = [" now", "anymore", "no longer", "changed", " moved", " new ", " since ", " used to ", " switched", " started", " quit", " stopped", " became", " got a "].iter().any(|p| t.contains(p));
+    mistake && !changed
+}
+
+/// A memory's text without what it used to say: "My brother lives in Bergen" of
+/// "My brother lives in Bergen (before: My brother lives in Oslo)".
+pub fn current(text: &str) -> &str {
+    text.split(BEFORE).next().unwrap_or(text).trim_end()
+}
+
+const BEFORE: &str = " (before: ";
+
+/// `new`, with `old` (a sentence that was true until now, maybe with its own past) kept as what it used to be,
+/// newest first: "I work at Acme (before: I work at Hooli; I work at Initech)". The oldest go when it gets too long.
+fn with_past(new: &str, old: &str) -> String {
+    let new = current(new).trim_end_matches(['.', '!']);
+    let mut past: Vec<&str> = vec![current(old).trim_end_matches(['.', '!'])];
+    if let Some((_, rest)) = old.split_once(BEFORE) {
+        past.extend(rest.trim_end_matches(['.', '!']).trim_end_matches(')').split("; ").map(str::trim).filter(|p| !p.is_empty()));
+    }
+    past.retain(|p| !p.eq_ignore_ascii_case(new));
+    past.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    loop {
+        let text = if past.is_empty() { new.to_string() } else { format!("{new}{BEFORE}{})", past.join("; ")) };
+        if text.chars().count() <= MAX_LEN || past.is_empty() {
+            return text;
+        }
+        past.pop();
+    }
+}
+
+/// Only what is true now of a memory that holds a mistake put right: its past is kept, the wrong value isn't.
+fn keep_past(new: &str, old: &str) -> String {
+    match old.split_once(BEFORE) {
+        Some((_, rest)) => format!("{}{BEFORE}{rest}", current(new).trim_end_matches(['.', '!'])),
+        None => current(new).to_string(),
+    }
 }
 
 /// What the last save on this thread replaced: the old words, when it was a correction.
@@ -97,9 +148,8 @@ fn corrects(old: &str, new: &str, said_so: bool) -> bool {
     // Words that only say that something is corrected.
     const SAYS: &[&str] = &["sorry", "actually", "wrong", "mistake", "mistaken", "correct", "correction", "instead", "anymore", "longer", "meant", "now", "not", "no", "changed", "new", "don", "doesn", "isn", "t", "user"];
     let set = |t: &str| terms(t).into_iter().filter(|w| !SAYS.contains(&w.as_str())).collect::<HashSet<String>>();
-    // "lives in Bergen now, and used to live in Oslo": only the part about now is compared.
-    let now = |t: &str| t.split(", and used to live in ").next().unwrap_or(t).to_string();
-    let (o, n) = (set(&now(old)), set(&now(new)));
+    // "lives in Bergen (before: ... Oslo)": only what is true now is compared.
+    let (o, n) = (set(current(old)), set(current(new)));
     let gone: Vec<&String> = o.difference(&n).collect();
     let added: Vec<&String> = n.difference(&o).collect();
     let shared = o.intersection(&n).any(|w| w.chars().count() >= 3 && !w.chars().all(|c| c.is_ascii_digit()));
@@ -125,8 +175,7 @@ pub fn correction_in(said: &str) -> Option<String> {
 }
 
 /// "He moved to Bergen last month" after "My brother lives in Oslo": the newest memory that says where
-/// someone lives, with the new place and the old one ("My brother lives in Bergen now, and used
-/// to live in Oslo"). When the user names who moved ("my sister moved to ..."), the memory has to be about them.
+/// someone lives, with the new place. When the user names who moved ("my sister moved to ..."), the memory has to be about them.
 fn moved_place(list: &[Memory], said: &str) -> Option<String> {
     let lower = said.to_lowercase();
     let at = lower.find("moved to ")? + "moved to ".len();
@@ -143,6 +192,7 @@ fn moved_place(list: &[Memory], said: &str) -> Option<String> {
     let who = subject_words(&lower[..at - "moved to ".len()]);
     for m in list.iter().rev() {
         for sentence in m.text.split(". ") {
+            let sentence = current(sentence);
             let s = sentence.to_lowercase();
             let Some(from) = [" lives in ", " live in ", " living in "].iter().find_map(|p| s.find(p).map(|i| i + p.len())) else {
                 continue;
@@ -150,15 +200,9 @@ fn moved_place(list: &[Memory], said: &str) -> Option<String> {
             if !who.is_empty() && who.intersection(&subject_words(&s[..from])).next().is_none() {
                 continue;
             }
-            // The old place: to the end of the sentence or the next comma. It's kept, as where they used to live.
-            let end = s[from..].find([',', '.', ';']).map_or(s.len(), |i| from + i);
-            let before = sentence[from..end].trim().trim_end_matches(" now");
-            let rest = sentence[end..].trim_end_matches('.');
-            let rest = match rest.strip_prefix(", and used to live in ") {
-                Some(older) => format!(", and before that in {older}"),
-                None => rest.to_string(),
-            };
-            return Some(format!("{}{} now, and used to live in {before}{rest}", &sentence[..from], place.join(" ")));
+            // The old place: to the end of the sentence or the next comma. (Saving it keeps the old sentence, as the past.)
+            let end = s[from..].find([',', '.', ';', '(']).map_or(s.len(), |i| from + i);
+            return Some(format!("{}{}{}", &sentence[..from], place.join(" "), current(&sentence[end..])).trim_end_matches('.').to_string());
         }
     }
     None
@@ -531,14 +575,17 @@ pub fn add(text: &str) -> Result<Memory> {
     let mut list = read();
     let key = terms(&text);
     let words: HashSet<&String> = key.iter().collect();
-    if let Some(existing) = list.iter().find(|m| m.text.eq_ignore_ascii_case(&text) || (!key.is_empty() && words.is_subset(&terms(&m.text).iter().collect()))) {
+    if let Some(existing) = list.iter().find(|m| m.text.eq_ignore_ascii_case(&text) || (!key.is_empty() && words.is_subset(&terms(current(&m.text)).iter().collect()))) {
         return Ok(existing.clone());
     }
     let created = now().max(list.iter().map(|m| m.created + 1).max().unwrap_or(0));
     let mut tombs = read_tombstones();
     REPLACED.with(|r| r.borrow_mut().take());
-    // A correction replaces what it corrects (`/undo` brings that back), instead of being kept beside it.
+    // A correction takes the place of what it corrects (`/undo` brings that back), instead of being kept beside it.
+    // What changed stays in it as what it used to be; a mistake put right is gone.
     if let Some((i, part)) = corrected(&list, &text, CORRECTING.with(|c| c.get())) {
+        let mistake = MISTAKE.with(|c| c.get());
+        let text = if mistake { keep_past(&text, &part) } else { with_past(&text, &part) };
         let m = &mut list[i];
         let mut old = m.clone();
         old.was = None;
@@ -560,7 +607,7 @@ pub fn add(text: &str) -> Result<Memory> {
         let memory = m.clone();
         write(&list)?;
         write_tombstones(&tombs)?;
-        REPLACED.with(|r| *r.borrow_mut() = Some(part));
+        REPLACED.with(|r| *r.borrow_mut() = Some(current(&part).to_string()));
         return Ok(memory);
     }
     if let Some(i) = same_talk(&list, &text, chat) {
@@ -653,7 +700,7 @@ pub fn learn(new: Vec<NewMemory>) -> Result<Vec<Memory>> {
         let Ok(text) = clean(&n.text) else { continue };
         let words: HashSet<String> = terms(&text).into_iter().collect();
         let known = |m: &Memory| {
-            let w: HashSet<String> = terms(&m.text).into_iter().collect();
+            let w: HashSet<String> = terms(current(&m.text)).into_iter().collect();
             !words.is_empty() && (words.intersection(&w).count() * 10 >= words.union(&w).count() * 8 || words.is_subset(&w))
         };
         if list.iter().any(known) || tombs.iter().any(|t| t.key == key_of(&text)) || fleeting(&text) {
@@ -686,6 +733,11 @@ pub fn learn(new: Vec<NewMemory>) -> Result<Vec<Memory>> {
             old.was = None;
             Box::new(old)
         });
+        // What it used to be stays in it: "I work at Hooli (before: I work at Initech)".
+        let text = match &was {
+            Some(old) => with_past(&text, &old.text),
+            None => text,
+        };
         if let Some(old) = &was {
             // Other devices still have the old one; it is no longer true.
             let mut tombs = read_tombstones();
@@ -868,7 +920,17 @@ pub fn context_for(request: &str) -> Option<String> {
         picked
     };
     // Each line is attributed to the user so a small model doesn't take "I love tea" as its own.
-    let lines: Vec<String> = chosen.iter().map(|m| format!("- The user told you{}: \"{}\"", said_on(m), m.gist())).collect();
+    // What changed says what it used to be, as the past: "lives in Bergen (before: ... Oslo)".
+    let lines: Vec<String> = chosen
+        .iter()
+        .map(|m| match m.text.split_once(BEFORE) {
+            Some((now, past)) => {
+                let past: Vec<String> = past.trim_end_matches(')').split("; ").map(|p| format!("\"{p}\"")).collect();
+                format!("- The user told you{}: \"{}\" (this changed; before, it was {})", said_on(m), auto_summary(now), past.join(", and before that "))
+            }
+            None => format!("- The user told you{}: \"{}\"", said_on(m), m.gist()),
+        })
+        .collect();
     Some(format!("[Your memory of the user:\n{}]", lines.join("\n")))
 }
 
@@ -1116,11 +1178,11 @@ mod tests {
         use super::{Memory, moved_place};
         let list = |texts: &[&str]| texts.iter().map(|t| Memory { text: t.to_string(), ..Default::default() }).collect::<Vec<_>>();
         let brother = list(&["I like dogs", "My brother lives in Oslo"]);
-        assert_eq!(moved_place(&brother, "he moved to Bergen last month").as_deref(), Some("My brother lives in Bergen now, and used to live in Oslo"));
-        assert_eq!(moved_place(&list(&["I live in Paris, near the river"]), "I moved to New York in May").as_deref(), Some("I live in New York now, and used to live in Paris, near the river"));
-        // A second move keeps both old places.
-        let moved = list(&["My brother lives in Bergen now, and used to live in Oslo"]);
-        assert_eq!(moved_place(&moved, "he moved to Rome").as_deref(), Some("My brother lives in Rome now, and used to live in Bergen, and before that in Oslo"));
+        assert_eq!(moved_place(&brother, "he moved to Bergen last month").as_deref(), Some("My brother lives in Bergen"));
+        assert_eq!(moved_place(&list(&["I live in Paris, near the river"]), "I moved to New York in May").as_deref(), Some("I live in New York, near the river"));
+        // Moved before: what it says now is what changes.
+        let moved = list(&["My brother lives in Bergen (before: My brother lives in Oslo)"]);
+        assert_eq!(moved_place(&moved, "he moved to Rome").as_deref(), Some("My brother lives in Rome"));
         // Someone else moved: not the brother's memory.
         assert_eq!(moved_place(&brother, "my sister moved to Rome"), None);
         // No place named.
@@ -1131,13 +1193,51 @@ mod tests {
     fn a_move_keeps_the_old_place_as_the_past() {
         let (_g, dir) = fresh();
         add("My brother lives in Oslo").unwrap();
-        let fact = correction_in("he moved to Bergen last month").unwrap();
-        set_correcting(true);
-        add(&fact).unwrap();
+        let texts = || list().into_iter().map(|m| m.text).collect::<Vec<_>>();
+        let said = |words: &str| {
+            set_correcting(says_correction(words));
+            set_mistake(says_mistake(words));
+            add(&correction_in(words).unwrap()).unwrap();
+        };
+        said("he moved to Bergen last month");
+        assert_eq!(texts(), ["My brother lives in Bergen (before: My brother lives in Oslo)"]);
+        said("he moved to Rome");
+        assert_eq!(texts(), ["My brother lives in Rome (before: My brother lives in Bergen; My brother lives in Oslo)"]);
+        // Back where he was: not taken for something already known.
+        said("he moved to Oslo again");
+        assert_eq!(texts(), ["My brother lives in Oslo (before: My brother lives in Rome; My brother lives in Bergen)"]);
+        // A mistake put right: the wrong place goes, the real past stays.
+        said("sorry, I got it wrong, my brother lives in Olso");
         set_correcting(false);
-        let texts: Vec<String> = list().into_iter().map(|m| m.text).collect();
-        assert_eq!(texts, ["My brother lives in Bergen now, and used to live in Oslo"]);
+        set_mistake(false);
+        assert_eq!(texts(), ["my brother lives in Olso (before: My brother lives in Rome; My brother lives in Bergen)"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_model_is_told_what_changed() {
+        let (_g, dir) = fresh();
+        add("My brother lives in Oslo").unwrap();
+        set_correcting(true);
+        add("My brother lives in Bergen").unwrap();
+        set_correcting(false);
+        let told = context_for("where does my brother live").unwrap();
+        assert!(told.contains("\"My brother lives in Bergen\" (this changed; before, it was \"My brother lives in Oslo\")"), "{told}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_changed_is_kept_as_the_past() {
+        use super::{says_mistake, with_past};
+        assert!(says_mistake("sorry, I got it wrong: my locker code is 7391") && says_mistake("I meant Mira, not Mara"));
+        assert!(!says_mistake("I work at Hooli now") && !says_mistake("sorry, I forgot to say I moved to Rome") && !says_mistake("my favourite colour is green"));
+        assert_eq!(with_past("I work at Acme", "I work at Hooli (before: I work at Initech)"), "I work at Acme (before: I work at Hooli; I work at Initech)");
+        // Back to what it was: not listed as its own past.
+        assert_eq!(with_past("I work at Initech", "I work at Hooli (before: I work at Initech)"), "I work at Initech (before: I work at Hooli)");
+        // Too long: the oldest go first.
+        let long = format!("x {} (before: {}; oldest)", "a".repeat(140), "b".repeat(140));
+        let kept = with_past("x now", &long);
+        assert!(kept.chars().count() <= super::MAX_LEN && kept.contains("aaaa") && !kept.contains("oldest"), "{kept}");
     }
 
     #[test]
@@ -1225,11 +1325,14 @@ mod tests {
         add("User likes cats").unwrap();
         assert_eq!(take_replaced(), None);
         set_correcting(says_correction("I made a mistake, my sister is called Mira"));
+        set_mistake(says_mistake("I made a mistake, my sister is called Mira"));
         add("User's sister is called Mara").unwrap();
         add("User's sister is called Mira").unwrap();
         set_correcting(false);
+        set_mistake(false);
         let now = texts();
-        assert!(now.contains(&"User's locker code is 7391".to_string()) && !now.iter().any(|t| t.contains("7319")), "{now:?}");
+        // Not said to be a mistake: the old code is kept as what it used to be.
+        assert!(now.contains(&"User's locker code is 7391 (before: User's locker code is 7319)".to_string()), "{now:?}");
         assert!(now.iter().any(|t| t.contains("dogs")) && now.iter().any(|t| t.contains("cats")), "{now:?}");
         assert!(now.iter().any(|t| t.contains("Mira")) && !now.iter().any(|t| t.contains("Mara")), "{now:?}");
         // /undo brings back what was corrected.
