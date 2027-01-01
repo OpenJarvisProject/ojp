@@ -119,6 +119,8 @@ export global Chat {
     // Saved chats, most recent first, and the one on screen.
     in-out property <[ChatSummary]> chats;
     in-out property <string> current-chat;
+    // Goes up each time a chat is put on screen, so the list starts at its newest message.
+    in-out property <int> shown;
     callback open-chat(string);
     callback delete-chat(string);
     callback copy-chat(string);
@@ -726,6 +728,11 @@ component ChatPage inherits Rectangle {
             // Follow new text only while the user is at the bottom; scrolling
             // up to read older messages stops following.
             property <bool> follow: true;
+            property <int> shown: Chat.shown;
+            changed shown => {
+                self.follow = true;
+                self.content-y = min(0px, self.visible-height - self.content-height);
+            }
             scrolled => {
                 self.follow = self.content-y <= self.visible-height - self.content-height + 24px;
             }

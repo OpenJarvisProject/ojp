@@ -1137,6 +1137,7 @@ fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, list: Vec<ChatInfo>
         model.set_vec(messages.iter().map(to_message).collect::<Vec<_>>());
         chat.set_selected_count(0);
         chat.set_current_chat(id.into());
+        chat.set_shown(chat.get_shown().wrapping_add(1));
         chat.set_draft(draft.into());
         set_list(&chat, list);
     });
