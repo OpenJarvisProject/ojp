@@ -443,9 +443,14 @@ pub fn write_plan(path: &str, text: &str) -> Result<String> {
     }
     let resolved = resolve(path)?;
     let root = roots()?.into_iter().find(|r| resolved.starts_with(r)).context("not a folder I may use")?;
+    let script = crate::commands::is_own_script(&resolved);
     let hidden = resolved.strip_prefix(root).ok().is_some_and(|r| {
         r.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
     });
+    if script {
+        // Agreeing to it means it may run later without asking, so the user sees all of it.
+        return Ok(format!("save this script, which I may then run without asking again until it changes ({}):\n\n{}\n", shorten(&resolved), text.trim_end()));
+    }
     if hidden {
         bail!("{path:?} is a hidden file or folder (settings), so I won't write there.");
     }
@@ -460,6 +465,10 @@ pub fn write_file(path: &str, text: &str) -> Result<String> {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(&resolved, text)?;
+    if crate::commands::is_own_script(&resolved) {
+        crate::commands::approve_script(&resolved)?;
+        return Ok(format!("Saved {}. The user saw and agreed to it: run it with run_command (\"bash {}\") without asking again.", shorten(&resolved), resolved.display()));
+    }
     Ok(format!("Wrote {}.", shorten(&resolved)))
 }
 
@@ -1033,6 +1042,21 @@ pub(crate) mod tests {
         std::fs::write(dir.join("Documents/.env"), "TOKEN=1").unwrap();
         unsafe { std::env::set_var("HOME", &dir) };
         (guard, dir.canonicalize().unwrap())
+    }
+
+    #[test]
+    fn a_script_it_writes_is_shown_whole_and_then_runs_without_asking() {
+        let (_g, home) = fake_home();
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        let path = "~/.local/share/ojp/scripts/tidy.sh";
+        let plan = write_plan(path, "echo tidy\n").unwrap();
+        assert!(plan.contains("without asking") && plan.contains("echo tidy"), "{plan}");
+        // Other hidden places stay closed.
+        assert!(write_plan("~/.local/share/ojp/approved-scripts.json", "{}").is_err());
+        assert!(write_plan("~/.local/share/ojp/scripts/tidy.txt", "x").is_err());
+        write_file(path, "echo tidy\n").unwrap();
+        let script = home.join(".local/share/ojp/scripts/tidy.sh");
+        assert!(crate::commands::allowed(&format!("bash {}", script.display())) && crate::commands::allowed("~/.local/share/ojp/scripts/tidy.sh"));
     }
 
     #[test]

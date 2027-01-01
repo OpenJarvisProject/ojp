@@ -265,6 +265,7 @@ impl Engine {
 
         let template = config.template()?;
         crate::tools_ext::set_policy(crate::tools_ext::Policy { internet: config.tools.internet });
+        crate::commands::set_allowed(&config.tools.allow);
         // Announce timers and reminders that come due (and any missed while closed).
         if !cfg!(target_os = "android") {
             crate::reminders::start_watcher();

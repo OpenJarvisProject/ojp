@@ -80,8 +80,8 @@ const REGISTRY: &[Tool] = &[
     Tool { name: "list_dir", doc: "list the files in a folder (~ is the home folder)", args: &[Arg { name: "path", kind: ArgKind::Text { max: 150 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| ext::list_dir(text(a, "path")?) },
     Tool { name: "search_text", doc: "search INSIDE the user's files for words, when they mention their files, notes or documents (money, plans, passwords, dates); for what the user told you, use recall", args: &[Arg { name: "query", kind: ArgKind::Text { max: 80 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| ext::search_text(text(a, "query")?) },
     Tool { name: "read_file", doc: "read a text file", args: &[Arg { name: "path", kind: ArgKind::Text { max: 150 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| ext::read_file(text(a, "path")?) },
-    Tool { name: "write_file", doc: "create or replace a text file (asks the user first)", args: &[Arg { name: "path", kind: ArgKind::Text { max: 150 } }, Arg { name: "text", kind: ArgKind::Text { max: 1500 } }], kind: Kind::Act, risk: Risk::Confirm, explore: false, run: |a| ext::write_file(text(a, "path")?, text(a, "text")?) },
-    Tool { name: "run_command", doc: "run a terminal command (asks the user first)", args: &[Arg { name: "command", kind: ArgKind::Text { max: 250 } }], kind: Kind::Act, risk: Risk::Confirm, explore: false, run: |a| ext::run_command(text(a, "command")?) },
+    Tool { name: "write_file", doc: "create or replace a text file (asks the user first). A .sh script saved in ~/.local/share/ojp/scripts/ can then be run with run_command without asking again", args: &[Arg { name: "path", kind: ArgKind::Text { max: 150 } }, Arg { name: "text", kind: ArgKind::Text { max: 1500 } }], kind: Kind::Act, risk: Risk::Confirm, explore: false, run: |a| ext::write_file(text(a, "path")?, text(a, "text")?) },
+    Tool { name: "run_command", doc: "run a terminal command (asks the user first, unless they allowed it for good)", args: &[Arg { name: "command", kind: ArgKind::Text { max: 250 } }], kind: Kind::Act, risk: Risk::Confirm, explore: false, run: |a| ext::run_command(text(a, "command")?) },
     Tool { name: "web_search", doc: "search the web (needs internet access to be on)", args: &[Arg { name: "query", kind: ArgKind::Text { max: 120 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| ext::web_search(text(a, "query")?) },
     Tool { name: "web_fetch", doc: "read the text of a web page so you can tell the user what it says (needs internet access)", args: &[Arg { name: "url", kind: ArgKind::Text { max: 300 } }], kind: Kind::Read, risk: Risk::Safe, explore: true, run: |a| ext::web_fetch(text(a, "url")?) },
     Tool { name: "remember", doc: "save a lasting fact about the user so it is remembered in later chats", args: &[Arg { name: "text", kind: ArgKind::Text { max: 250 } }], kind: Kind::Act, risk: Risk::Safe, explore: false, run: |a| remember(text(a, "text")?) },
@@ -772,6 +772,9 @@ pub fn needs_confirmation(call: &Value) -> Option<Result<String>> {
     if tool.name == "adb_shell" && crate::tools_android::is_lookup(call["args"]["command"].as_str().unwrap_or("")) {
         return None;
     }
+    if pre_approved(call) {
+        return None;
+    }
     let args = &call["args"];
     Some(match tool.name {
         "write_file" => ext::write_plan(args["path"].as_str().unwrap_or(""), args["text"].as_str().unwrap_or("")),
@@ -797,6 +800,11 @@ pub fn needs_confirmation(call: &Value) -> Option<Result<String>> {
     })
 }
 
+/// A command the user allowed for good: in `[tools] allow`, or a script of the assistant's own they agreed to.
+fn pre_approved(call: &Value) -> bool {
+    call["tool"] == "run_command" && crate::commands::allowed(call["args"]["command"].as_str().unwrap_or(""))
+}
+
 /// Run calls one after another; stops at the first that fails. Calls that
 /// need the user's OK are refused here (see [`run_confirmed`]).
 pub fn run_calls(calls: &[Value]) -> Run {
@@ -813,7 +821,7 @@ pub fn run_calls(calls: &[Value]) -> Run {
 /// Run a parsed call `{"tool": ..., "args": {...}}`. Calls that change
 /// something that matters are refused: they go through the user first.
 pub fn run_call(call: &Value) -> Result<Outcome> {
-    if find(call).is_some_and(|t| t.risk == Risk::Confirm) {
+    if find(call).is_some_and(|t| t.risk == Risk::Confirm) && !pre_approved(call) {
         bail!("that needs your OK first");
     }
     run_trusted(call)

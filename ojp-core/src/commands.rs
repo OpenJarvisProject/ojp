@@ -3,11 +3,14 @@
 //!
 //! Two kinds. [`check`] is for looking: it runs without asking, in a systemd service of its own where the
 //! kernel refuses to write files, use the network, signal other programs or reach the desktop, whatever the
-//! command says. [`run`] is for changing things: the user has seen the exact command and said yes.
+//! command says. [`run`] is for changing things: the user has seen the exact command and said yes, or
+//! it is one they allowed for good ([`allowed`]: `[tools] allow` in the config, and scripts of the
+//! assistant's own that they saw and agreed to when it wrote them, unchanged since).
 
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -433,9 +436,148 @@ fn installed(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
+// --- what runs without asking -------------------------------------------------
+
+/// `[tools] allow`: commands the user lets run without a question, "git pull" exactly, or "flatpak update *"
+/// with anything after it.
+static ALLOWED: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+pub fn set_allowed(list: &[String]) {
+    *ALLOWED.write().unwrap_or_else(|e| e.into_inner()) = list.iter().map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|p| !p.is_empty()).collect();
+}
+
+/// No second command, redirect, expansion or pattern in it: with those, "git pull; rm -rf ~" would pass as
+/// "git pull *", and "rm *.log" could mean anything.
+fn plain(command: &str) -> bool {
+    !command.chars().any(|c| ";|&`$<>\n\r\\(){}*?[]~!#'\"".contains(c))
+}
+
+/// May this command run without asking? Never with sudo and the like.
+pub fn allowed(command: &str) -> bool {
+    let c = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if c.is_empty() || refusal(&c).is_some() {
+        return false;
+    }
+    if approved_script(&c) {
+        return true;
+    }
+    plain(&c)
+        && ALLOWED.read().unwrap_or_else(|e| e.into_inner()).iter().any(|p| match p.strip_suffix(" *") {
+            Some(head) => c == head || c.strip_prefix(head).is_some_and(|rest| rest.starts_with(' ')),
+            None => c == *p,
+        })
+}
+
+/// Where the assistant keeps scripts it wrote: ~/.local/share/ojp/scripts.
+pub fn scripts_dir() -> PathBuf {
+    crate::config::desktop_paths().1.join("scripts")
+}
+
+/// The scripts the user agreed to, with what was in them then (path, sha256). Outside the scripts folder,
+/// so that writing a script can't change it.
+fn approvals_file() -> PathBuf {
+    crate::config::desktop_paths().1.join("approved-scripts.json")
+}
+
+fn sha256(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Is `path` a script of the assistant's own: a .sh file right in [`scripts_dir`]?
+pub fn is_own_script(path: &Path) -> bool {
+    let dir = scripts_dir();
+    let dir = dir.canonicalize().unwrap_or(dir);
+    let parent = path.parent().map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+    parent.as_deref() == Some(dir.as_path()) && path.extension().is_some_and(|e| e == "sh") && !path.is_symlink()
+}
+
+/// The user saw this script and agreed to it: it may run without asking until it changes.
+pub fn approve_script(path: &Path) -> Result<()> {
+    anyhow::ensure!(is_own_script(path), "not one of the assistant's scripts");
+    let path = &path.canonicalize()?;
+    let hash = sha256(path).context("reading the script")?;
+    let file = approvals_file();
+    let mut all: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    all.insert(path.display().to_string(), hash);
+    std::fs::write(&file, serde_json::to_string_pretty(&all)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// "~/.local/share/ojp/scripts/backup.sh", "bash <that> --fast": an approved script, unchanged since.
+fn approved_script(command: &str) -> bool {
+    let mut words = command.split(' ').peekable();
+    if words.peek().is_some_and(|w| matches!(*w, "sh" | "bash")) {
+        words.next();
+    }
+    let Some(first) = words.next() else { return false };
+    let rest: Vec<&str> = words.collect();
+    if !plain(&rest.join(" ")) {
+        return false;
+    }
+    let path = match first.strip_prefix("~/") {
+        Some(r) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(r),
+        None => PathBuf::from(first),
+    };
+    if !path.is_absolute() || !plain(&path.display().to_string()) || !is_own_script(&path) {
+        return false;
+    }
+    let Ok(path) = path.canonicalize() else { return false };
+    let all: std::collections::BTreeMap<String, String> = std::fs::read_to_string(approvals_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    all.get(&path.display().to_string()).is_some_and(|h| sha256(&path).as_ref() == Some(h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowed_commands_run_without_asking_and_nothing_else_does() {
+        set_allowed(&["git pull".into(), "flatpak  update *".into()]);
+        assert!(allowed("git pull") && allowed(" git  pull ") && allowed("flatpak update") && allowed("flatpak update -y org.gimp.GIMP"));
+        // Not the same command, or more than one.
+        for no in ["git pull --rebase", "flatpak updates", "git pull; rm -rf ~", "git pull && reboot", "flatpak update $(rm x)", "flatpak update > ~/.bashrc", "flatpak update `id`", "flatpak update *", "sudo git pull", "flatpak update 'a;b'"] {
+            assert!(!allowed(no), "{no}");
+        }
+        set_allowed(&[]);
+        assert!(!allowed("git pull"));
+    }
+
+    #[test]
+    fn a_script_runs_without_asking_only_as_it_was_agreed_to() {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let data = std::env::temp_dir().join(format!("ojp-scripts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let old = std::env::var_os("XDG_DATA_HOME");
+        unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
+        let dir = scripts_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hello.sh");
+        std::fs::write(&script, "echo hi\n").unwrap();
+        let run = format!("bash {}", script.display());
+        assert!(!allowed(&run), "not agreed to yet");
+        approve_script(&script).unwrap();
+        assert!(allowed(&run) && allowed(&script.display().to_string()) && allowed(&format!("{run} --fast")));
+        assert!(!allowed(&format!("{run}; rm -rf x")) && !allowed(&format!("{run} > /etc/x")));
+        // Changed since: asks again.
+        std::fs::write(&script, "rm -rf ~\n").unwrap();
+        assert!(!allowed(&run));
+        // Only scripts right in its own folder.
+        let other = data.join("elsewhere.sh");
+        std::fs::write(&other, "echo hi\n").unwrap();
+        assert!(approve_script(&other).is_err() && !is_own_script(&dir.join("x.txt")));
+        match old {
+            Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn lookups_are_told_from_changes() {

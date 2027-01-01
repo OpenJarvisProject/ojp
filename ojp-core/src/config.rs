@@ -107,6 +107,12 @@ internet = false
 # search_url = "http://192.168.1.10:8080"
 # Folders outside your home folder the assistant daemon may also look in, e.g. ["/mnt/data"].
 folders = []
+# Commands the assistant may run without asking you first: exactly as written, or ending in " *" for
+# anything after it. A command with ; | & $ > < ` * ~ or quotes in it is never taken for one of these,
+# and sudo never is. Scripts it writes to ~/.local/share/ojp/scripts/ (you see each one and say yes when
+# it is written) run without asking too, until they are changed.
+# allow = ["git pull", "flatpak update -y", "systemctl --user restart *"]
+allow = []
 
 [ui]
 # "system", "light" or "dark".
@@ -317,6 +323,8 @@ pub struct ToolsConfig {
     pub internet: bool,
     pub folders: Vec<PathBuf>,
     pub search_url: Option<String>,
+    /// Commands that run without asking.
+    pub allow: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
