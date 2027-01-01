@@ -58,6 +58,10 @@ fn main() {
     chat.set_status("ojpd · 8B loaded".into());
     chat.set_question("I'd like to write 240 characters to ~/Documents/shopping.txt (create a new file). Shall I go ahead?".into());
     shot(&window, "chat-question", &dir, 412, 900);
+    chat.set_question("I'd like to run this command: flatpak update -y. Shall I go ahead?".into());
+    chat.set_always("run \"flatpak update -y\" without asking from now on".into());
+    shot(&window, "chat-question-always", &dir, 412, 900);
+    chat.set_always("".into());
     chat.set_question("".into());
 
     let settings = ui.global::<Settings>();

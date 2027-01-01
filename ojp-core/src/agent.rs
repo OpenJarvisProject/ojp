@@ -900,7 +900,7 @@ impl Agent {
         } else {
             let command = call["args"]["command"].as_str().unwrap_or_default();
             if call["tool"] == "run_command" && crate::commands::can_always(command) {
-                always = Some(format!("run `{}` without asking from now on", command.split_whitespace().collect::<Vec<_>>().join(" ")));
+                always = Some(format!("run \"{}\" without asking from now on", command.split_whitespace().collect::<Vec<_>>().join(" ")));
             }
             tools::needs_confirmation(&call)
         };
@@ -1497,6 +1497,36 @@ fn strip_thinking(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn always_allow_keeps_the_command_for_next_time() {
+        let (_g, _home) = crate::tools_ext::tests::fake_home();
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        struct Always(Vec<String>);
+        impl Client for Always {
+            fn approve(&mut self, q: &str) -> bool {
+                self.0.push(q.to_string());
+                true
+            }
+            fn approve_always(&mut self, q: &str, what: &str) -> Answer {
+                self.0.push(format!("{q} | {what}"));
+                Answer::Always
+            }
+        }
+        let mut agent = Agent::new(&Config::default());
+        agent.say("run touch made");
+        let mut client = Always(Vec::new());
+        agent.run_one("run_command", r#"{"command": "touch made"}"#, &mut Vec::new(), &mut 0, &mut false, &mut |_| {}, &mut client);
+        assert_eq!(client.0, [r#"I'd like to run this command: touch made. Shall I go ahead? | run "touch made" without asking from now on"#]);
+        // Next time: not asked.
+        agent.run_one("run_command", r#"{"command": "touch made"}"#, &mut Vec::new(), &mut 0, &mut false, &mut |_| {}, &mut client);
+        assert_eq!(client.0.len(), 1, "{:?}", client.0);
+        // A command with more in it is never offered "always".
+        agent.say("run touch made; touch made");
+        agent.run_one("run_command", r#"{"command": "touch made; touch made"}"#, &mut Vec::new(), &mut 0, &mut false, &mut |_| {}, &mut client);
+        assert_eq!(client.0.last().map(String::as_str), Some("I'd like to run this command: touch made; touch made. Shall I go ahead?"));
+        assert!(crate::commands::disallow("touch made").unwrap() && !crate::commands::allowed("touch made"));
+    }
 
     #[test]
     fn sending_things_out_after_reading_files_asks_first() {
