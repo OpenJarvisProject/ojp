@@ -1555,22 +1555,52 @@ pub(crate) fn find_files(query: &str) -> Result<String> {
         bail!("{query:?} isn't a simple file name to search for");
     }
     // "packing list" should find packing-list.txt and packing_list.txt: the words may be joined any way.
-    let pattern = format!("*{}*", query.split_whitespace().collect::<Vec<_>>().join("*"));
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let roots = ext::roots()?;
-    // Some folders can't be opened (find then exits with an error): what it did find still counts.
-    let found = Command::new("find")
-        .args(&roots)
-        .args(["-mindepth", "1", "-maxdepth", "6", "(", "-name", ".*", "-o", "-name", "node_modules", "-o", "-name", "target", ")", "-prune"])
-        .args(["-o", "-iname", &pattern, "-print"])
-        .output()
-        .context("couldn't run find")?;
-    let out = String::from_utf8_lossy(&found.stdout);
+    let found = find_named(&roots, &words, 6, std::time::Duration::from_secs(8));
+    let out = found.join("\n");
     let hits: Vec<String> = out.lines().take(8).map(|l| ext::shorten(Path::new(l))).collect();
     if hits.is_empty() {
         return Ok(format!("No files matching {query:?} in {}.", ext::roots_text()));
     }
     let total = out.lines().count();
     Ok(format!("{total} match(es){}:\n{}", if total > 8 { ", first 8" } else { "" }, hits.join("\n")))
+}
+
+/// Paths under `roots` (at most `depth` levels down) whose name holds `words` in that order, ignoring case,
+/// like `find -iname '*w1*w2*'`. Hidden entries, node_modules and target folders are skipped; symlinks aren't
+/// followed; folders that can't be opened are passed over. Stops after `limit` with what it found.
+fn find_named(roots: &[PathBuf], words: &[String], depth: usize, limit: std::time::Duration) -> Vec<String> {
+    let matches = |name: &str| {
+        let name = name.to_lowercase();
+        let mut rest = name.as_str();
+        words.iter().all(|w| rest.find(w.as_str()).map(|i| rest = &rest[i + w.len()..]).is_some())
+    };
+    let started = std::time::Instant::now();
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = roots.iter().rev().map(|r| (r.clone(), 0)).collect();
+    while let Some((dir, level)) = stack.pop() {
+        if started.elapsed() > limit {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut below = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || name == "node_modules" || name == "target" {
+                continue;
+            }
+            if matches(&name) {
+                found.push(entry.path().to_string_lossy().into_owned());
+            }
+            if level + 1 < depth && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                below.push((entry.path(), level + 1));
+            }
+        }
+        stack.extend(below.into_iter().rev());
+    }
+    found
 }
 
 // --- calculator -----------------------------------------------------------
@@ -1944,6 +1974,26 @@ mod tests {
         assert!(has_path("read ~/Documents/a"));
         assert!(!has_path("Check my recipes file: how long does the soup simmer?"));
         assert!(!has_path("What's in my budget."));
+    }
+
+    #[test]
+    fn find_named_matches_words_in_order_and_skips_hidden() {
+        let dir = std::env::temp_dir().join(format!("ojp-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in ["a/Packing-List.txt", "a/b/c/d/e/f/packing list deep.txt", "a/list packing.txt", ".hidden/packing_list.txt", "node_modules/packing.txt", "a/Packing_list_2/x"] {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+        }
+        let words = vec!["packing".to_string(), "list".to_string()];
+        let mut got: Vec<String> = find_named(&[dir.clone()], &words, 6, std::time::Duration::from_secs(5))
+            .iter()
+            .map(|p| p.strip_prefix(&*dir.to_string_lossy()).unwrap().to_string())
+            .collect();
+        got.sort();
+        // Six levels down is too deep, the words must come in order, hidden and node_modules are skipped.
+        assert_eq!(got, ["/a/Packing-List.txt", "/a/Packing_list_2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

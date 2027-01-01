@@ -397,8 +397,11 @@ pub fn trash_plan(path: &str) -> Result<String> {
 pub fn trash_file(path: &str) -> Result<String> {
     let file = trashable(path)?;
     let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|d| d.is_absolute()).map_or_else(|| home().map(|h| h.join(".local/share")), Ok)?;
-    let when = std::process::Command::new("date").arg("+%Y-%m-%dT%H:%M:%S").output().context("reading the clock")?;
-    trash_into(&data.join("Trash"), &file, String::from_utf8_lossy(&when.stdout).trim())?;
+    let now = crate::reminders::now();
+    let at = crate::when::local(now);
+    let (y, m, d) = crate::when::date(at.day);
+    let when = format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", at.minute / 60, at.minute % 60, now % 60);
+    trash_into(&data.join("Trash"), &file, &when)?;
     Ok(format!("Moved {} to the trash.", shorten(&file)))
 }
 
