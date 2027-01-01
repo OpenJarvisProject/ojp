@@ -31,7 +31,7 @@ pub fn media(action: &str) -> Result<String> {
 }
 
 pub fn open_app(name: &str) -> Result<String> {
-    let opened = call("open_app", name)?;
+    let opened = call("open_app", &crate::tools::app_query(name)?)?;
     Ok(format!("Opened {opened}."))
 }
 

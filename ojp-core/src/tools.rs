@@ -1223,15 +1223,20 @@ fn reminders_list() -> Result<String> {
     Ok(format!("{} pending:\n{}", list.len(), lines.join("\n")))
 }
 
-/// The installed app `name` means: its menu name or .desktop file name, or the one app whose name holds it.
-fn pick_app<'a>(entries: &'a [(PathBuf, String)], name: &str) -> Result<&'a (PathBuf, String)> {
-    // "the mail app" is "mail": words that don't name an app would match unrelated ones ("Application Style").
+/// An app's name as asked for, without words that name no app: "the mail app" is "mail" ("app" would match
+/// unrelated ones, such as "Application Style"). Desktop and phone both look apps up with it.
+pub(crate) fn app_query(name: &str) -> Result<String> {
     const NOT_A_NAME: [&str; 7] = ["app", "apps", "application", "applications", "program", "the", "my"];
     let words: Vec<&str> = name.split_whitespace().filter(|w| !NOT_A_NAME.contains(&w.to_lowercase().as_str())).collect();
     if words.is_empty() {
         bail!("{name:?} isn't an app's name. Use the name shown in your app menu.");
     }
-    let wanted = words.join(" ").to_lowercase();
+    Ok(words.join(" "))
+}
+
+/// The installed app `name` means: its menu name or .desktop file name, or the one app whose name holds it.
+fn pick_app<'a>(entries: &'a [(PathBuf, String)], name: &str) -> Result<&'a (PathBuf, String)> {
+    let wanted = app_query(name)?.to_lowercase();
     let exact = entries.iter().find(|(path, display)| {
         display.to_lowercase() == wanted
             || path.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with(&wanted))
