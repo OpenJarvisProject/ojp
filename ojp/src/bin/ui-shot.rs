@@ -49,7 +49,7 @@ fn main() {
     let chat = ui.global::<Chat>();
     chat.set_status("No model loaded yet".into());
     chat.set_download_needed(true);
-    chat.set_download_text("OpenJarvis needs to download its AI models once: router model (401 MB) and router probe model (0 MB) and tool probe model (0 MB). They stay on this device, and everything runs offline after that.".into());
+    chat.set_download_text("OpenJarvis needs to download its AI models once: router model (401 MB). They stay on this device, and everything runs offline after that.".into());
     shot(&window, "chat-download", &dir, 412, 900);
     chat.set_download_targets(ModelRc::new(VecModel::from(vec![SharedString::from("Phone storage (23.4 GB free)"), SharedString::from("SD card (51.0 GB free)")])));
     shot(&window, "chat-download-storage", &dir, 412, 900);
@@ -71,7 +71,7 @@ fn main() {
     settings.set_profile(1);
     settings.set_brain(1);
     settings.set_model_needs_download(true);
-    settings.set_model_note("Not on this device yet (router, router probe, tool probe). Tap Download; it resumes if interrupted, and everything works offline afterwards.".into());
+    settings.set_model_note("Not on this device yet (router). Tap Download; it resumes if interrupted, and everything works offline afterwards.".into());
     ui.set_show_settings(true);
     shot(&window, "settings-phone", &dir, 412, 900);
     shot(&window, "settings-tall", &dir, 412, 3200);
