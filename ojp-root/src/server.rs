@@ -257,7 +257,7 @@ impl Helper {
         let _ = Command::new("umount").arg(&top).status();
         self.log(serde_json::json!({"op": "rollback", "id": id, "result": format!("{result:?}")}));
         match result {
-            Ok(kept) => Reply::Text { text: format!("The system will be as it was in snapshot {id} from the next boot on. Today's system is kept as {kept} on the same disk, in case you want anything from it. Reboot to finish.") },
+            Ok(kept) => Reply::Text { text: format!("The system will be as it was in snapshot {id} from the next boot on. Today's system is kept as {kept} on the same disk, in case you want anything from it. Reboot soon to finish: until then /var/tmp starts empty and no new snapshots are kept.") },
             Err(e) => Reply::Error { why: e },
         }
     }

@@ -68,8 +68,15 @@ pub fn swap(top: &Path, sub: &str, snapshot: &Path, stamp: &str) -> Result<Strin
         if let Some(parent) = to.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let mode = fs::metadata(&from).map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions())).unwrap_or(0o755);
         match fs::rename(&from, &to) {
-            Ok(()) => moved.push(rel.to_string()),
+            Ok(()) => {
+                // The running system still is the old one until the reboot: an empty stand-in keeps /var/tmp usable.
+                if fs::create_dir(&from).is_ok() {
+                    let _ = fs::set_permissions(&from, std::os::unix::fs::PermissionsExt::from_mode(mode));
+                }
+                moved.push(rel.to_string())
+            }
             Err(e) => return Err(format!("the system was swapped, but /{rel} couldn't be moved into it ({e}); it is still in {kept}")),
         }
     }
@@ -116,6 +123,8 @@ mod tests {
         // Snapshots and /var/tmp came along.
         assert!(sys.join(".ojp-snapshots/s1/etc.conf").exists());
         assert_eq!(fs::read_to_string(sys.join("var/tmp/download")).unwrap(), "big");
+        // The running (old) system keeps an empty /var/tmp until the reboot.
+        assert!(top.join(&kept).join("var/tmp").is_dir() && !top.join(&kept).join("var/tmp/download").exists());
         assert!(swap(&top, "@", Path::new(".ojp-snapshots/nope"), "u").is_err());
         assert!(sys.join("etc.conf").exists(), "a failed swap changes nothing");
 
