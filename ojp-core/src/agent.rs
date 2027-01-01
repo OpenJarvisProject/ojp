@@ -427,6 +427,9 @@ impl Agent {
         if self.offered.is_empty() && self.about_phone && let Some(why) = &self.phone_away {
             s.push_str(&format!("\n\n[This is about the user's phone, and you can't reach it now: {why}. Tell the user that, with what to do, and don't do it on the computer instead.]"));
         }
+        if asks_to_email(request) && !tools::exists("send_email") {
+            s.push_str("\n\n[You can't send email: there is no tool for it, and no app is one. Say so in one short sentence, and offer to write the text for them to send.]");
+        }
         let (computer, hints) = self.hints(request);
         if !hints.is_empty() {
             s.push_str(&format!("\n\n[Tool for this on the {}: {}]", if computer { "computer" } else { "phone" }, hints.join(", ")));
@@ -1006,6 +1009,14 @@ fn called(request: &str) -> Option<String> {
     let name = text[at..].split(" from now on").next()?.trim_matches([' ', ',', '.', '!', '"', '\'']);
     let first = name.split_whitespace().next()?.to_lowercase();
     (name.split_whitespace().count() <= 3 && !["a", "an", "the", "back", "when", "if", "at"].contains(&first.as_str())).then(|| name.to_string())
+}
+
+/// "Email Ana that I'll be late", "send Tom an email": sending one, not asking about an address.
+fn asks_to_email(request: &str) -> bool {
+    let text = request.to_lowercase().replace("e-mail", "email");
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let first = words.iter().copied().find(|w| !["please", "can", "could", "you", "hey", "jarvis"].contains(w));
+    matches!(first, Some("email" | "mail")) || (words.contains(&"send") && words.iter().any(|w| matches!(*w, "email" | "mail")))
 }
 
 /// The tool that what the user plainly asks for can't do without.
@@ -1714,6 +1725,8 @@ mod tests {
         assert_eq!(to_remember("please remember that my sister lives in Oslo.").as_deref(), Some("My sister lives in Oslo"));
         assert_eq!(to_remember("remember that"), None);
         assert_eq!(asked_for("what did you remind me of?"), None);
+        assert!(asks_to_email("email Ana that I'll be late") && asks_to_email("can you send Tom an e-mail about it?") && asks_to_email("please mail the landlord"));
+        assert!(!asks_to_email("what's my email address?") && !asks_to_email("find the email from the bank in my files") && !asks_to_email("send Mia a text"));
         // What to call the user: kept as a fact about them.
         assert_eq!(asked_for("call me Captain from now on"), Some("remember"));
         assert_eq!(to_remember("call me Captain from now on").as_deref(), Some("The user wants to be called Captain"));
