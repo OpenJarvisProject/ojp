@@ -21,6 +21,7 @@ for f in ojpd ojpc openjarvis; do
     install -m755 "$BIN/$f" "$OUT/$f"
 done
 install -m755 scripts/install-ojpd.sh "$OUT/"
+install -m755 scripts/update-ojp.sh "$OUT/"
 install -m644 assets/openjarvis.svg "$OUT/"
 cat > "$OUT/tiers.toml" <<'EOF'
 # Which model to run, picked by how much graphics memory is free right now.

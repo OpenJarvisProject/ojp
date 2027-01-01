@@ -97,7 +97,9 @@ fn corrects(old: &str, new: &str, said_so: bool) -> bool {
     // Words that only say that something is corrected.
     const SAYS: &[&str] = &["sorry", "actually", "wrong", "mistake", "mistaken", "correct", "correction", "instead", "anymore", "longer", "meant", "now", "not", "no", "changed", "new", "don", "doesn", "isn", "t", "user"];
     let set = |t: &str| terms(t).into_iter().filter(|w| !SAYS.contains(&w.as_str())).collect::<HashSet<String>>();
-    let (o, n) = (set(old), set(new));
+    // "lives in Bergen now, and used to live in Oslo": only the part about now is compared.
+    let now = |t: &str| t.split(", and used to live in ").next().unwrap_or(t).to_string();
+    let (o, n) = (set(&now(old)), set(&now(new)));
     let gone: Vec<&String> = o.difference(&n).collect();
     let added: Vec<&String> = n.difference(&o).collect();
     let shared = o.intersection(&n).any(|w| w.chars().count() >= 3 && !w.chars().all(|c| c.is_ascii_digit()));
@@ -123,8 +125,8 @@ pub fn correction_in(said: &str) -> Option<String> {
 }
 
 /// "He moved to Bergen last month" after "My brother lives in Oslo": the newest memory that says where
-/// someone lives, with the new place. When the user names who moved ("my sister moved to ..."), the
-/// memory has to be about them.
+/// someone lives, with the new place and the old one ("My brother lives in Bergen now, and used
+/// to live in Oslo"). When the user names who moved ("my sister moved to ..."), the memory has to be about them.
 fn moved_place(list: &[Memory], said: &str) -> Option<String> {
     let lower = said.to_lowercase();
     let at = lower.find("moved to ")? + "moved to ".len();
@@ -148,9 +150,15 @@ fn moved_place(list: &[Memory], said: &str) -> Option<String> {
             if !who.is_empty() && who.intersection(&subject_words(&s[..from])).next().is_none() {
                 continue;
             }
-            // The old place: to the end of the sentence or the next comma.
+            // The old place: to the end of the sentence or the next comma. It's kept, as where they used to live.
             let end = s[from..].find([',', '.', ';']).map_or(s.len(), |i| from + i);
-            return Some(format!("{}{}{}", &sentence[..from], place.join(" "), &sentence[end..]).trim_end_matches('.').to_string());
+            let before = sentence[from..end].trim().trim_end_matches(" now");
+            let rest = sentence[end..].trim_end_matches('.');
+            let rest = match rest.strip_prefix(", and used to live in ") {
+                Some(older) => format!(", and before that in {older}"),
+                None => rest.to_string(),
+            };
+            return Some(format!("{}{} now, and used to live in {before}{rest}", &sentence[..from], place.join(" ")));
         }
     }
     None
@@ -1108,8 +1116,11 @@ mod tests {
         use super::{Memory, moved_place};
         let list = |texts: &[&str]| texts.iter().map(|t| Memory { text: t.to_string(), ..Default::default() }).collect::<Vec<_>>();
         let brother = list(&["I like dogs", "My brother lives in Oslo"]);
-        assert_eq!(moved_place(&brother, "he moved to Bergen last month").as_deref(), Some("My brother lives in Bergen"));
-        assert_eq!(moved_place(&list(&["I live in Paris, near the river"]), "I moved to New York in May").as_deref(), Some("I live in New York, near the river"));
+        assert_eq!(moved_place(&brother, "he moved to Bergen last month").as_deref(), Some("My brother lives in Bergen now, and used to live in Oslo"));
+        assert_eq!(moved_place(&list(&["I live in Paris, near the river"]), "I moved to New York in May").as_deref(), Some("I live in New York now, and used to live in Paris, near the river"));
+        // A second move keeps both old places.
+        let moved = list(&["My brother lives in Bergen now, and used to live in Oslo"]);
+        assert_eq!(moved_place(&moved, "he moved to Rome").as_deref(), Some("My brother lives in Rome now, and used to live in Bergen, and before that in Oslo"));
         // Someone else moved: not the brother's memory.
         assert_eq!(moved_place(&brother, "my sister moved to Rome"), None);
         // No place named.
@@ -1117,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn a_move_replaces_the_old_place() {
+    fn a_move_keeps_the_old_place_as_the_past() {
         let (_g, dir) = fresh();
         add("My brother lives in Oslo").unwrap();
         let fact = correction_in("he moved to Bergen last month").unwrap();
@@ -1125,7 +1136,7 @@ mod tests {
         add(&fact).unwrap();
         set_correcting(false);
         let texts: Vec<String> = list().into_iter().map(|m| m.text).collect();
-        assert_eq!(texts, ["My brother lives in Bergen"]);
+        assert_eq!(texts, ["My brother lives in Bergen now, and used to live in Oslo"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
