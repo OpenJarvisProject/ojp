@@ -1118,7 +1118,7 @@ mod tests {
 
     #[test]
     fn a_move_replaces_the_old_place() {
-        let (_g, _dir) = fresh();
+        let (_g, dir) = fresh();
         add("My brother lives in Oslo").unwrap();
         let fact = correction_in("he moved to Bergen last month").unwrap();
         set_correcting(true);
@@ -1126,6 +1126,7 @@ mod tests {
         set_correcting(false);
         let texts: Vec<String> = list().into_iter().map(|m| m.text).collect();
         assert_eq!(texts, ["My brother lives in Bergen"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1187,13 +1188,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    use std::time::Instant;
-
     static ENV: Mutex<()> = Mutex::new(());
 
     fn fresh() -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
         let guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("ojp-mem-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
+        // A folder of its own each time (a clock read twice in a row can give the same number).
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("ojp-mem-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).unwrap();
         unsafe { std::env::set_var("OJP_MEMORY_FILE", dir.join("memory.jsonl")) };
         (guard, dir)

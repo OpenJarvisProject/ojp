@@ -36,6 +36,11 @@ pub(crate) fn date(day: i64) -> (i64, i64, i64) {
 }
 
 /// Monday is 0.
+/// "friday", "fri": a weekday's name.
+pub fn is_weekday(w: &str) -> bool {
+    WEEKDAYS.iter().any(|d| *d == w || w.len() >= 3 && w.len() <= 5 && d.starts_with(w))
+}
+
 fn weekday(day: i64) -> i64 {
     (day + 3).rem_euclid(7)
 }
@@ -134,6 +139,8 @@ pub fn parse(text: &str, now: Local) -> Result<Local> {
         }
         if let Some(target) = WEEKDAYS.iter().position(|d| *d == w || w.len() >= 3 && w.len() <= 5 && d.starts_with(w)) {
             let ahead = (target as i64 - weekday(now.day)).rem_euclid(7);
+            // "Next friday" said on a Friday is a week away, never today. (`i` is already past this word.)
+            let ahead = if ahead == 0 && i >= 2 && words[i - 2] == "next" { 7 } else { ahead };
             day = Some(now.day + ahead);
             continue;
         }
@@ -641,6 +648,11 @@ mod tests {
         assert_eq!(d("2026-12-20"), "1 day: it is tomorrow (Sunday, December 20).");
         assert_eq!(d("december 19"), "That is today.");
         assert!(days_until("easter", now).is_err());
+        // On a Friday, "next friday" is a week away; "friday" is still today.
+        let friday = Local { day: days(2027, 1, 1), minute: 600 };
+        assert_eq!(days_until("next friday", friday).unwrap(), "7 days: it is on Friday, January 8.");
+        assert_eq!(days_until("friday", friday).unwrap(), "That is today.");
+        assert_eq!(days_until("next monday", friday).unwrap(), "3 days: it is on Monday, January 4.");
         // Between two dates, not from today.
         assert!(d("march 1 to april 15").starts_with("45 days from"), "{}", d("march 1 to april 15"));
         assert!(d("from december 1 to january 5").starts_with("35 days"), "{}", d("from december 1 to january 5"));
