@@ -348,6 +348,7 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
             // screen is cleared at once, the worker catches up when it has stopped.
             if weak.upgrade().is_some_and(|ui| ui.global::<Chat>().get_thinking()) {
                 stop_reply();
+                drop_stream();
                 messages.set_vec(Vec::new());
             }
             send(Request::NewChat);
@@ -800,7 +801,7 @@ fn ask_service(service: &mut Service, ui: &slint::Weak<AppWindow>, text: &str) -
                 set_stage(ui, "Writing the answer".into());
             }
             let restart = std::mem::take(&mut fresh);
-            edit_last(ui, move |m| m.text = if restart { text.into() } else { format!("{}{text}", m.text).into() });
+            stream_last(ui, restart, text);
         }
         DaemonMsg::Notice { text } => {
             set_stage(ui, text.clone());
@@ -958,6 +959,7 @@ fn stamp(at: u64) -> slint::SharedString {
 /// re-render it.
 fn edit_last(ui: &slint::Weak<AppWindow>, edit: impl FnOnce(&mut Message) + Send + 'static) {
     let _ = ui.upgrade_in_event_loop(move |ui| {
+        flush_stream(&ui);
         let messages = ui.global::<Chat>().get_messages();
         if let Some(last) = messages.row_count().checked_sub(1)
             && let Some(mut message) = messages.row_data(last)
@@ -966,6 +968,71 @@ fn edit_last(ui: &slint::Weak<AppWindow>, edit: impl FnOnce(&mut Message) + Send
             messages.set_row_data(last, shown(message));
         }
     });
+}
+
+/// Streamed words not yet put into the newest message: whether they replace what it says, and the words.
+#[derive(Default)]
+struct Stream {
+    pending: Option<(bool, String)>,
+    shown_at: Option<Instant>,
+    timer: bool,
+}
+
+thread_local! {
+    static STREAM: std::cell::RefCell<Stream> = Default::default();
+}
+
+/// A piece of the reply being streamed (`restart`: it replaces what was written so far). The newest message
+/// takes the words at most every 100 ms: every change to it lays out all of its text again, which for a long
+/// reply was most of the work of showing it. `edit_last` puts in what is waiting first.
+fn stream_last(ui: &slint::Weak<AppWindow>, restart: bool, piece: String) {
+    const EVERY: Duration = Duration::from_millis(100);
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        let (now, start_timer) = STREAM.with_borrow_mut(|s| {
+            let pending = s.pending.get_or_insert((false, String::new()));
+            if restart {
+                *pending = (true, String::new());
+            }
+            pending.1.push_str(&piece);
+            let now = restart || s.shown_at.is_none_or(|at| at.elapsed() >= EVERY);
+            let start_timer = !now && !std::mem::replace(&mut s.timer, true);
+            (now, start_timer)
+        });
+        if now {
+            flush_stream(&ui);
+        } else if start_timer {
+            let ui = ui.as_weak();
+            slint::Timer::single_shot(EVERY, move || {
+                STREAM.with_borrow_mut(|s| s.timer = false);
+                if let Some(ui) = ui.upgrade() {
+                    flush_stream(&ui);
+                }
+            });
+        }
+    });
+}
+
+/// Put the streamed words that are waiting into the newest message (the reply), formatted.
+fn flush_stream(ui: &AppWindow) {
+    let Some((restart, words)) = STREAM.with_borrow_mut(|s| {
+        s.shown_at = Some(Instant::now());
+        s.pending.take()
+    }) else {
+        return;
+    };
+    let messages = ui.global::<Chat>().get_messages();
+    if let Some(last) = messages.row_count().checked_sub(1)
+        && let Some(mut message) = messages.row_data(last)
+        && !message.from_user
+    {
+        message.text = if restart { words.into() } else { format!("{}{words}", message.text).into() };
+        messages.set_row_data(last, shown(message));
+    }
+}
+
+/// Forget streamed words that are waiting (the chat on screen is cleared or another one is opened).
+fn drop_stream() {
+    STREAM.with_borrow_mut(|s| s.pending = None);
 }
 
 /// What the thinking indicator under the chat says the assistant is doing.
@@ -1134,6 +1201,7 @@ fn show_chat(ui: &slint::Weak<AppWindow>, store: &ChatStore, list: Vec<ChatInfo>
         let chat = ui.global::<Chat>();
         let model = chat.get_messages();
         let model = model.as_any().downcast_ref::<VecModel<Message>>().expect("VecModel");
+        drop_stream();
         model.set_vec(messages.iter().map(to_message).collect::<Vec<_>>());
         chat.set_selected_count(0);
         chat.set_current_chat(id.into());
@@ -1984,7 +2052,7 @@ fn worker(mut setup: Setup, rx: mpsc::Receiver<Request>, ui: slint::Weak<AppWind
                                 wrote = true;
                                 set_stage(&ui, "Writing the answer".into());
                             }
-                            edit_last(&ui, move |m| m.text = format!("{}{token}", m.text).into())
+                            stream_last(&ui, false, token)
                         }
                         Event::Notice(notice) => meta.push(notice),
                     });
