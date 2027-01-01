@@ -1360,8 +1360,10 @@ fn model_note(config: &Config, missing: &[Item]) -> (String, bool) {
     if missing.is_empty() {
         return (format!("{name} {verb} on this device."), false);
     }
-    let roles: Vec<&str> = missing.iter().map(|m| m.role).collect();
-    (format!("Not on this device yet ({}). Tap Download; it resumes if interrupted, and everything works offline afterwards.", roles.join(", ")), true)
+    // The probes come with the model they were fitted to: not named as files of their own.
+    let roles: Vec<&str> = missing.iter().map(|m| m.role).filter(|r| !r.ends_with("probe")).collect();
+    let what = if roles.is_empty() { "a few small files for it".to_string() } else { roles.join(", ") };
+    (format!("Not on this device yet ({what}). Tap Download; it resumes if interrupted, and everything works offline afterwards."), true)
 }
 
 /// Fetch every missing model, showing overall progress. Returns false

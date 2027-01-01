@@ -1577,6 +1577,10 @@ component SettingsPage inherits Rectangle {
                 height: self.preferred-height;
                 y: 0px;
                 padding: 16px;
+                // A column at most `Look.column` wide and centred, like the chat: full-width lines on a big
+                // window are hard to read.
+                padding-left: max(16px, (settings-scroll.visible-width - Look.column) / 2);
+                padding-right: self.padding-left;
                 spacing: 14px;
                 alignment: start;
 
