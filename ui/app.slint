@@ -1273,14 +1273,15 @@ component Sidebar inherits Rectangle {
                 root.close();
             }
         }
-        // Only once there is something to sort by: a tag on a chat, or an archived one.
-        if Chat.tags.length > 0 || Chat.has-archived: Flickable {
-            height: 32px;
+        // Only once there is something to sort by: a tag on a chat, or an archived one. They wrap onto more
+        // lines: a sideways-scrolling row hid the later tags (a mouse wheel scrolls down, and a swipe closes
+        // the drawer).
+        if Chat.tags.length > 0 || Chat.has-archived: VerticalLayout {
             vertical-stretch: 0;
-            content-width: chips.preferred-width;
-            content-height: 32px;
-            chips := HorizontalLayout {
-                spacing: 6px;
+            FlexboxLayout {
+                flex-wrap: wrap;
+                spacing-horizontal: 6px;
+                spacing-vertical: 6px;
                 Chip {
                     text: "All";
                     on: Chat.filter == "";
