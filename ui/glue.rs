@@ -1221,7 +1221,7 @@ fn keep_said(chat: &mut StoredChat, store: &ChatStore, service: &mut Option<Serv
 
 /// How many of a chat's messages are put on screen at first, and then with each "Show earlier messages": every
 /// message shown costs memory (about 30 KB) and layout work, and a long chat is read from its end.
-const SHOWN_AT_ONCE: usize = 200;
+const SHOWN_AT_ONCE: usize = 50;
 
 thread_local! {
     /// The older messages of the chat on screen, not shown yet (see `Chat.earlier`).
