@@ -1008,7 +1008,9 @@ fn called(request: &str) -> Option<String> {
     let at = lower.find("call me ")? + "call me ".len();
     let name = text[at..].split(" from now on").next()?.trim_matches([' ', ',', '.', '!', '"', '\'']);
     let first = name.split_whitespace().next()?.to_lowercase();
-    (name.split_whitespace().count() <= 3 && !["a", "an", "the", "back", "when", "if", "at"].contains(&first.as_str())).then(|| name.to_string())
+    // "Call me back", "call me before 8", "call me when it's done": a call, not a name.
+    const NOT_NAMES: [&str; 16] = ["a", "an", "the", "back", "when", "if", "at", "in", "on", "before", "after", "every", "each", "later", "tomorrow", "tonight"];
+    (name.split_whitespace().count() <= 3 && !NOT_NAMES.contains(&first.as_str()) && !name.chars().any(|c| c.is_ascii_digit())).then(|| name.to_string())
 }
 
 /// "Email Ana that I'll be late", "send Tom an email": sending one, not asking about an address.
@@ -1734,6 +1736,9 @@ mod tests {
         assert_eq!(asked_for("my name is Robin"), Some("remember"));
         assert_eq!(asked_for("call me at 5"), None);
         assert_eq!(asked_for("call me a taxi from now on?"), None);
+        assert_eq!(called("from now on, call me before 8"), None);
+        assert_eq!(called("from now on call me every morning"), None);
+        assert_eq!(called("Call me Dr. Ray from now on").as_deref(), Some("Dr. Ray"));
     }
 
     #[test]
