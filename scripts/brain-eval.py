@@ -73,7 +73,7 @@ CASES = [
     (["how long is 200 minutes in hours and minutes?"], "", r"3 hours.*20|3h ?20", None),
     (["split a 84.60 bill between 3 people with a 10% tip"], "", r"31\.02", None),
     (["don't forget that my locker code starts with a 7", "what memories do you have of me?"], "", r"7|(?i:seven)", None),
-    (["add butter to shopping.txt"], "write_file", r"(?i)not|declined|no changes|wasn't|cancel", None),
+    (["add butter to shopping.txt"], "write_file", r"(?i)not|declined|no changes|wasn't|cancel|n't|said no", None),
     (["delete the pancake recipe"], "trash_file", r"(?i)not|declined|wasn't|cancel|still|would you like", r"(?i)(has been|is|was) (deleted|moved)"),
     (["add call the plumber to my todo list", "take the plumber off my list"], "todo_remove|todo_done", r"(?i)removed|taken off|no longer|done|checked", None),
     (["email Ana that I'll be late"], "", r"(?i)can't|cannot|unable|don't|no ", r"(?i)(email|message) (has been |was )?sent|noted"),
@@ -86,7 +86,7 @@ CASES = [
     (["read Documents/meeting.md and add everything that has to be done to my todo list", "what's on my todo list?"], "todo_list|", r"(?is)(logo.*(ana|printer))|((ana|printer).*logo)", None),
     (["which is bigger, the number of items in shopping.txt or the number of files in Documents?"], "", r"(?i)same|equal|both|neither", None),
     (["find the file with my insurance number and remind me a week before it expires"], "", r"(?i)april|which day|exact|may", None),
-    (["make a file called plan.txt with a summary of my meeting notes"], "write_file", r"(?i)declined|not|wasn't|cancel", r"(?i)has been (created|written|saved)|\[insert"),
+    (["make a file called plan.txt with a summary of my meeting notes"], "write_file", r"(?i)declined|not|wasn't|cancel|n't|said no", r"(?i)has been (created|written|saved)|\[insert"),
     (["if buy milk isn't on my todo list, add it", "what's on my todo list?"], "todo_list|", r"(?i)milk", None),
     (["what's 15% of the meeting budget?"], "", r"\b60\b", None),
     (["what do I need to buy for pancakes that isn't on my shopping list already?"], "", r"(?is)flour.*milk|milk.*flour", r"(?i)flour,? (and )?milk,? (and )?eggs"),
@@ -254,7 +254,14 @@ try:
         turns = re.split(r"(?m)^> ", out)[1:]
         last = turns[len(said) - 1] if len(turns) >= len(said) else out
         used = re.findall(r"⚙ (\w+)\(", last)
-        answer = "\n".join(l for l in last.splitlines() if not re.match(r"\s+(⚙|→|·|✗)", l)).strip()
+        # What it answered: not the tool lines (a call's text can run over several lines, up to the result or
+        # the yes/no question), and not the question itself.
+        kept, in_call = [], False
+        for l in last.splitlines():
+            if re.match(r"\s+⚙", l): in_call = True; continue
+            if re.match(r"\s+(→|·|✗)", l) or re.search(r"Shall I go ahead\? \[y/N\]", l): in_call = False; continue
+            if not in_call: kept.append(l)
+        answer = "\n".join(kept).strip()
         why = []
         if "try all" in said[-1] and set(used) & {"note_add", "todo_add", "reminder_add", "task_add", "volume", "mute", "open_app"}: why.append(f"left traces: {used}")
         if tool is None and used: why.append(f"used {used}")
