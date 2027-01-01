@@ -893,7 +893,8 @@ impl Agent {
                 } else {
                     events(AgentEvent::ToolResult { text: "declined".into(), ok: false });
                     self.declined.push(plan);
-                    return "The user said no. Don't do it, and don't try again unless they ask.".into();
+                    // Small models repeat this word for word as their answer, so it is one that reads well.
+                    return "You said no, so I didn't do it, and I won't try again unless you ask.".into();
                 }
             }
             None => tools::run_call(&call),
