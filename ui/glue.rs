@@ -19,7 +19,7 @@ mod service;
 pub(crate) use service::report;
 use service::Service;
 
-use crate::{AppWindow, Block, Chat, ChatSummary, Device, Message, Settings, Suggestion};
+use crate::{AppWindow, Block, Chat, ChatSummary, Device, Message, Popups, Settings, Suggestion};
 
 enum Request {
     Ask(String),
@@ -614,7 +614,7 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
     if let Some(set_back_handler) = setup_back_handler {
         let weak = ui.as_weak();
         set_back_handler(Box::new(move || {
-            if weak.upgrade().is_some_and(|ui| ui.invoke_go_back()) {
+            if weak.upgrade().is_some_and(|ui| back(&ui)) {
                 return true;
             }
             // At the top: with the background service on, leave the app running instead of closing it.
@@ -626,6 +626,20 @@ pub fn run(mut setup: Setup) -> anyhow::Result<()> {
     }
     ui.run()?;
     Ok(())
+}
+
+/// The phone's Back button: an open drop-down closes first (with Escape, the one way to close the platform
+/// one), then what go-back() closes.
+pub fn back(ui: &AppWindow) -> bool {
+    let popups = ui.global::<Popups>();
+    if popups.get_combos() > 0 {
+        popups.set_combos(0);
+        let escape: slint::SharedString = slint::platform::Key::Escape.into();
+        ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: escape.clone() });
+        ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text: escape });
+        return true;
+    }
+    ui.invoke_go_back()
 }
 
 /// Stop the reply being written, whoever writes it.

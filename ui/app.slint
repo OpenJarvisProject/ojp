@@ -73,10 +73,12 @@ export struct ChatSummary {
     archived: bool,
 }
 
-// Open popup menus, for the phone's Back button: it closes them first. They close when close-all changes.
-global Popups {
+// Open popup menus, for the phone's Back button: it closes them first. Ours close when close-all changes;
+// the platform drop-downs (combos) have no close() to call, so the app sends them Escape.
+export global Popups {
     in-out property <int> open;
     in-out property <int> close-all;
+    in-out property <int> combos;
 }
 
 export global Chat {
@@ -343,6 +345,8 @@ component AppComboBox inherits Rectangle {
         model: root.model;
         current-index <=> root.current-index;
         selected(value) => { root.selected(value); }
+        property <bool> open: self.accessible-expanded;
+        changed open => { Popups.combos = max(0, Popups.combos + (self.open ? 1 : -1)); }
     }
     if Look.material: Rectangle {
         width: parent.width;
