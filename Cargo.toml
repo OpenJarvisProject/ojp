@@ -3,7 +3,7 @@ resolver = "3"
 members = ["ojp-core", "ojp", "ojp-android", "ojp-agent"]
 
 [workspace.package]
-version = "0.1.0-dev.23"
+version = "0.1.0-dev.24"
 edition = "2024"
 
 [workspace.dependencies]
