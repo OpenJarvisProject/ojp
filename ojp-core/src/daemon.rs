@@ -370,6 +370,10 @@ fn serve_with(config: Config, reminders: bool) -> Result<()> {
         let (brain, clients, game) = (brain.clone(), clients.clone(), game.clone());
         std::thread::spawn(move || learn(&brain, &clients, &game));
     }
+    if reminders {
+        let (brain, clients, game, config) = (brain.clone(), clients.clone(), game.clone(), config.clone());
+        std::thread::spawn(move || night_review(&config, &brain, &clients, &game));
+    }
     if reminders && let Some(problem) = PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         crate::push::notify(crate::push::Kind::Problem, &format!("{} needs a fix", title(&config)), &problem, None, &[]);
     }
@@ -543,6 +547,49 @@ fn learn(brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>) 
                 eprintln!("ojpd: couldn't look back over a conversation: {e:#}");
                 std::thread::sleep(Duration::from_secs(60));
             }
+        }
+    }
+}
+
+/// Once a night (1 to 7 in the morning), on the graphics card, while no game runs and nobody has asked
+/// anything for a while: review what was done to the computer (see `review`). The user hears about it only
+/// when something needs them.
+fn night_review(config: &Config, brain: &Mutex<Brain>, clients: &Clients, game: &Mutex<Option<String>>) {
+    let quiet = config.daemon.tasks_after_minutes * 60;
+    let stamp = crate::tools::data_dir().join("night-review.day");
+    loop {
+        std::thread::sleep(Duration::from_secs(300));
+        let now = crate::when::now();
+        let done_today = std::fs::read_to_string(&stamp).ok().and_then(|d| d.trim().parse::<i64>().ok()) == Some(now.day as i64);
+        if !(1..7).contains(&(now.minute / 60)) || done_today {
+            continue;
+        }
+        if game.lock().unwrap_or_else(|e| e.into_inner()).is_some() || crate::reminders::now() < LAST_REQUEST.load(Ordering::Relaxed) + quiet {
+            continue;
+        }
+        let Ok(mut b) = brain.try_lock() else { continue };
+        if !b.good_model() || b.ensure(&mut |_| {}).is_err() || !b.on_gpu() {
+            continue;
+        }
+        HURRY.store(false, Ordering::Relaxed);
+        let mut judge = crate::review::BrainJudge { brain: &mut b, stop: &HURRY };
+        let changed = &mut |id: &str| match crate::root::ask(&crate::root::Request::Changed { id: id.to_string() }, Duration::from_secs(60)) {
+            Ok(crate::root::Reply::Lines { lines }) => lines,
+            _ => Vec::new(),
+        };
+        let result = crate::review::night(&mut judge, changed, crate::actions::now_ms());
+        drop(b);
+        match result {
+            Ok(text) => {
+                let _ = std::fs::write(&stamp, now.day.to_string());
+                eprintln!("ojpd: {}", text.lines().next().unwrap_or_default());
+                if text.contains("for you to look at") && !text.contains(" 0 for you to look at") {
+                    let first = text.lines().next().unwrap_or_default().to_string();
+                    clients.broadcast(&DaemonMsg::Event { kind: "task".into(), text: format!("{first} /night shows it.") });
+                    crate::push::notify(crate::push::Kind::Task, &title(config), &format!("{first} /night shows it."), None, &clients.attending());
+                }
+            }
+            Err(e) => eprintln!("ojpd: the night review failed: {e:#}"),
         }
     }
 }

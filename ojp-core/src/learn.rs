@@ -302,6 +302,7 @@ pub fn command(line: &str) -> Option<Result<String>> {
                 format!("These run without asking (/disallow <command> takes one back):\n{}", always.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n"))
             })
         }
+        "night" => Ok(crate::review::last_summary()),
         "actions" => Ok(crate::actions::describe(&crate::actions::recent(rest.parse().unwrap_or(15).clamp(1, 200)))),
         "snapshots" => match crate::root::ask(&crate::root::Request::Snapshots, std::time::Duration::from_secs(10)) {
             Ok(crate::root::Reply::Snapshots { snapshots }) if snapshots.is_empty() => Ok("No snapshots yet.".into()),
@@ -373,6 +374,7 @@ const HELP: &str = "
 /compact               summarize the conversation so far and go on from the summary (it also happens by itself when a conversation gets long)
 /allowed, /disallow    commands that run without asking, and taking one back
 /actions               the commands I ran on this computer, and how they went
+/night                 the last night's review of those, and what needs you
 /root                  the root helper: on or off, snapshots, free space
 /snapshots             snapshots of the system to go back to
 /rollback name         boot into that snapshot from the next start (asks your PIN)";
@@ -546,6 +548,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/allowed", "commands that run without asking"),
     ("/disallow ", "ask again before running this command"),
     ("/actions", "the commands I ran on this computer, and how they went"),
+    ("/night", "the last night's review of what I did, and what needs you"),
     ("/root", "the root helper: on or off, snapshots, free space"),
     ("/snapshots", "snapshots of the system to go back to"),
     ("/rollback ", "boot into a snapshot from the next start (asks your PIN)"),
