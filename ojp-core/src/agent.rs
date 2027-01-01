@@ -1018,7 +1018,12 @@ fn asks_to_email(request: &str) -> bool {
     let text = request.to_lowercase().replace("e-mail", "email");
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let first = words.iter().copied().find(|w| !["please", "can", "could", "you", "hey", "jarvis"].contains(w));
-    matches!(first, Some("email" | "mail")) || (words.contains(&"send") && words.iter().any(|w| matches!(*w, "email" | "mail")))
+    // "send Tom an email", not "send Mia a text about the mail".
+    let sends = words.iter().position(|w| *w == "send").is_some_and(|at| {
+        let next: Vec<&str> = words[at + 1..].iter().take(4).copied().take_while(|w| !matches!(*w, "text" | "message" | "sms" | "about" | "that")).collect();
+        next.iter().any(|w| matches!(*w, "email" | "mail"))
+    });
+    matches!(first, Some("email" | "mail")) || sends
 }
 
 /// The tool that what the user plainly asks for can't do without.
@@ -1728,7 +1733,7 @@ mod tests {
         assert_eq!(to_remember("remember that"), None);
         assert_eq!(asked_for("what did you remind me of?"), None);
         assert!(asks_to_email("email Ana that I'll be late") && asks_to_email("can you send Tom an e-mail about it?") && asks_to_email("please mail the landlord"));
-        assert!(!asks_to_email("what's my email address?") && !asks_to_email("find the email from the bank in my files") && !asks_to_email("send Mia a text"));
+        assert!(!asks_to_email("what's my email address?") && !asks_to_email("find the email from the bank in my files") && !asks_to_email("send Mia a text") && !asks_to_email("send Mia a text about the mail"));
         // What to call the user: kept as a fact about them.
         assert_eq!(asked_for("call me Captain from now on"), Some("remember"));
         assert_eq!(to_remember("call me Captain from now on").as_deref(), Some("The user wants to be called Captain"));
