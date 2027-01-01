@@ -1223,19 +1223,20 @@ fn reminders_list() -> Result<String> {
     Ok(format!("{} pending:\n{}", list.len(), lines.join("\n")))
 }
 
-/// Launch an installed app by matching its .desktop entry's Name= (or file
-/// name) case-insensitively, so only real installed applications can start.
-fn open_app(name: &str) -> Result<String> {
-    if cfg!(target_os = "android") {
-        return crate::tools_android::open_app(name);
+/// The installed app `name` means: its menu name or .desktop file name, or the one app whose name holds it.
+fn pick_app<'a>(entries: &'a [(PathBuf, String)], name: &str) -> Result<&'a (PathBuf, String)> {
+    // "the mail app" is "mail": words that don't name an app would match unrelated ones ("Application Style").
+    const NOT_A_NAME: [&str; 7] = ["app", "apps", "application", "applications", "program", "the", "my"];
+    let words: Vec<&str> = name.split_whitespace().filter(|w| !NOT_A_NAME.contains(&w.to_lowercase().as_str())).collect();
+    if words.is_empty() {
+        bail!("{name:?} isn't an app's name. Use the name shown in your app menu.");
     }
-    let wanted = name.trim().to_lowercase();
-    let entries = desktop_entries();
+    let wanted = words.join(" ").to_lowercase();
     let exact = entries.iter().find(|(path, display)| {
         display.to_lowercase() == wanted
             || path.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with(&wanted))
     });
-    let entry = match exact {
+    Ok(match exact {
         Some(e) => e,
         // A looser match: the name appears inside the app's name ("code" -> "Visual Studio Code").
         None => match entries.iter().filter(|(_, d)| d.to_lowercase().contains(&wanted)).collect::<Vec<_>>().as_slice() {
@@ -1266,7 +1267,17 @@ fn open_app(name: &str) -> Result<String> {
                 bail!("{name:?} matches several apps: {}. Which one?", names.join(", "));
             }
         },
-    };
+    })
+}
+
+/// Launch an installed app by matching its .desktop entry's Name= (or file
+/// name) case-insensitively, so only real installed applications can start.
+fn open_app(name: &str) -> Result<String> {
+    if cfg!(target_os = "android") {
+        return crate::tools_android::open_app(name);
+    }
+    let entries = desktop_entries();
+    let entry = pick_app(&entries, name)?;
     run("gio", &["launch", &entry.0.to_string_lossy()])?;
     Ok(format!("Opening {}.", entry.1))
 }
@@ -1974,6 +1985,20 @@ mod tests {
         assert!(has_path("read ~/Documents/a"));
         assert!(!has_path("Check my recipes file: how long does the soup simmer?"));
         assert!(!has_path("What's in my budget."));
+    }
+
+    #[test]
+    fn app_names_ignore_words_like_app() {
+        let entries: Vec<(PathBuf, String)> = ["Firefox", "Application Style", "Thunderbird Mail", "Files"]
+            .iter()
+            .map(|n| (PathBuf::from(format!("/usr/share/applications/{}.desktop", n.to_lowercase().replace(' ', "-"))), n.to_string()))
+            .collect();
+        assert_eq!(pick_app(&entries, "firefox app").unwrap().1, "Firefox");
+        assert_eq!(pick_app(&entries, "the mail app").unwrap().1, "Thunderbird Mail");
+        // Nothing called "email": no unrelated app is offered for the word "app".
+        let err = pick_app(&entries, "email app").unwrap_err().to_string();
+        assert!(!err.contains("Application Style"), "{err}");
+        assert!(pick_app(&entries, "app").is_err());
     }
 
     #[test]
