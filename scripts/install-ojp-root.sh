@@ -80,10 +80,15 @@ if [[ -z $dest ]]; then
     echo
     ojp-root status
     echo
-    echo "The one-time snapshot setup for this machine (nothing has been changed yet):"
-    echo
-    ojp-root plan
-    echo
-    echo "To carry it out: sudo ojp-root setup"
+    plan=$(ojp-root plan)
+    if grep -q "Nothing left to set up" <<<"$plan"; then
+        echo "The snapshot setup for this machine is done."
+    else
+        echo "The one-time snapshot setup for this machine (nothing has been changed yet):"
+        echo
+        echo "$plan"
+        echo
+        echo "To carry it out: sudo ojp-root setup"
+    fi
 fi
 echo "Installed ojp-root for $user."
