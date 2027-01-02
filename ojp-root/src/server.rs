@@ -205,7 +205,10 @@ impl Helper {
             }
             Class::Auto => {}
         }
+        // Clearing caches: nothing to undo, and a snapshot would hold on to the space it frees.
+        let cache_only = class == Class::Auto && classify::cache_only(command);
         let snapshot = match self.take(Kind::Action, &format!("before: {command}")) {
+            _ if cache_only => None,
             Ok(s) => Some(s.id),
             // Without a snapshot it can't be undone: only with the PIN.
             Err(e) if !approved => {
@@ -219,6 +222,7 @@ impl Helper {
         let (code, output, seconds) = run_shell(command, Duration::from_secs(self.policy.timeout_minutes.max(1) * 60));
         self.log(serde_json::json!({"op": "run", "command": command, "why": why, "class": class, "snapshot": snapshot, "code": code, "seconds": seconds, "pin": approved}));
         self.prune();
+        let output = if cache_only { format!("(No snapshot first: it only clears caches, and a snapshot would keep that space taken.)\n{output}") } else { output };
         Reply::Ran { code, output, snapshot, seconds }
     }
 

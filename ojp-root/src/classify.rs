@@ -62,6 +62,27 @@ const WRAPPERS: &[&str] = &["sudo", "env", "nice", "ionice", "nohup", "exec", "c
 
 /// Split a command line into the simple commands it runs, each as its words.
 /// Quotes are kept as word boundaries only; `sh -c '...'` is looked into.
+/// Whether `line` only clears package or log caches (pacman -Sc, paccache, apt-get clean, journalctl
+/// --vacuum-size=...): nothing a snapshot is needed for, and one would keep the freed space taken.
+pub fn cache_only(line: &str) -> bool {
+    let cmds = commands(line);
+    cmds.iter().any(|c| !matches!(c.first().map(String::as_str), Some("yes" | "true")))
+        && cmds.iter().all(|c| {
+            let prog = c.first().map_or("", |p| p.rsplit('/').next().unwrap_or(p));
+            let args: Vec<&str> = c.iter().skip(1).map(String::as_str).collect();
+            let has = |f: &dyn Fn(&str) -> bool| args.iter().any(|a| f(a));
+            match prog {
+                // yes/true only answer pacman's questions; with nothing else they don't count.
+                "paccache" | "yes" | "true" => true,
+                "pacman" | "yay" | "paru" => has(&|a| matches!(a, "-Sc" | "-Scc" | "--clean")) && !has(&|a| a.starts_with("-S") && a.len() > 2 && !a.starts_with("-Sc")),
+                "apt-get" | "apt" => matches!(args.iter().find(|a| !a.starts_with('-')), Some(&("clean" | "autoclean"))),
+                "dnf" | "zypper" => args.iter().find(|a| !a.starts_with('-')) == Some(&"clean"),
+                "journalctl" => has(&|a| a.starts_with("--vacuum-")) && args.iter().all(|a| a.starts_with("--vacuum-") || a.starts_with("-q")),
+                _ => false,
+            }
+        })
+}
+
 pub fn commands(line: &str) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -274,6 +295,16 @@ fn writes(cmd: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_cleanup_is_known() {
+        for c in ["pacman -Sc --noconfirm", "paccache -rk1", "sudo apt-get clean && apt autoclean", "journalctl --vacuum-size=200M", "yes | pacman -Scc"] {
+            assert!(cache_only(c), "{c}");
+        }
+        for c in ["pacman -Syu", "apt-get autoremove", "rm -rf /var/cache/pacman/pkg", "apt clean; rm -rf /etc", "journalctl --rotate"] {
+            assert!(!cache_only(c), "{c}");
+        }
+    }
+
     use super::*;
 
     fn class(line: &str) -> Class {
