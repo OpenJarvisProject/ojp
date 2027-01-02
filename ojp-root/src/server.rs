@@ -21,6 +21,19 @@ use crate::{mounts, rollback, setup, snap};
 const OUTPUT_MAX: usize = 16_000;
 const PACMAN_LOCK: &str = "/var/lib/pacman/db.lck";
 
+/// "Free space: 85.1 GB before, 110.3 GB after (25.2 GB freed)."
+fn space_change(before: u64, after: u64) -> String {
+    let gb = |b: u64| b as f64 / 1e9;
+    let change = if after > before + (50 << 20) {
+        format!("{:.1} GB freed", gb(after - before))
+    } else if before > after + (50 << 20) {
+        format!("{:.1} GB more used", gb(before - after))
+    } else {
+        "nothing freed".to_string()
+    };
+    format!("Free space: {:.1} GB before, {:.1} GB after ({change}).", gb(before), gb(after))
+}
+
 /// The last `max` bytes of `text`, cut at a character boundary.
 fn tail(text: &str, max: usize) -> &str {
     let mut start = text.len().saturating_sub(max);
@@ -228,10 +241,17 @@ impl Helper {
             }
             Err(_) => None,
         };
+        let free_before = snap::free_bytes(&self.paths.root);
         let (code, output, seconds) = run_shell(command, Duration::from_secs(self.policy.timeout_minutes.max(1) * 60));
+        // btrfs gives deleted space back when its transaction is written out.
+        unsafe { libc::sync() };
+        let free_after = snap::free_bytes(&self.paths.root);
         self.log(serde_json::json!({"op": "run", "command": command, "why": why, "class": class, "snapshot": snapshot, "code": code, "seconds": seconds, "pin": approved}));
         self.prune();
         let output = if cache_only { format!("(No snapshot first: it only clears caches, and a snapshot would keep that space taken.)\n{output}") } else { output };
+        // So that "I freed up space" can be checked: what the disk says, not what the command printed.
+        let delta = free_after as i128 - free_before as i128;
+        let output = if cache_only || delta.abs() >= 100 << 20 { format!("{output}\n{}", space_change(free_before, free_after)) } else { output };
         Reply::Ran { code, output, snapshot, seconds }
     }
 
@@ -542,6 +562,12 @@ pub fn path_display(p: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn space_change_reads_plainly() {
+        assert_eq!(space_change(85_000_000_000, 110_200_000_000), "Free space: 85.0 GB before, 110.2 GB after (25.2 GB freed).");
+        assert!(space_change(85_000_000_000, 85_000_001_000).ends_with("(nothing freed)."));
+    }
+
     #[test]
     fn subvolumes_inside_the_system_are_not_covered() {
         let base = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".cache/ojp-root-test");

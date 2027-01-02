@@ -66,5 +66,10 @@ pub fn ran_text(code: i32, output: &str, snapshot: Option<&str>) -> String {
     } else {
         head
     };
+    let head = if output.contains("(nothing freed).") {
+        format!("{head} The disk has no more free space than before: nothing was freed, so don't say that space was freed or a cache was cleared.")
+    } else {
+        head
+    };
     if output.is_empty() { head } else { format!("{head} Output:\n{output}") }
 }

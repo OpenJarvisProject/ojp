@@ -22,6 +22,16 @@ pub fn is_subvolume(path: &Path) -> bool {
 }
 
 /// Free space on the filesystem holding `path`, in percent.
+/// Bytes free for use on the filesystem of `path` (0 if that can't be told).
+pub fn free_bytes(path: &Path) -> u64 {
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else { return 0 };
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return 0;
+    }
+    s.f_bavail as u64 * s.f_frsize as u64
+}
+
 pub fn free_percent(path: &Path) -> u8 {
     let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else { return 100 };
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
