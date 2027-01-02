@@ -350,6 +350,7 @@ const ROUTER_CASES: [(&str, Route); 10] = [
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("-V" | "--version") => println!("ojp-cli {}", env!("CARGO_PKG_VERSION")),
         Some("route") => {
             let [_, model, request] = args.as_slice() else {
                 anyhow::bail!("usage: ojp-core route <model.gguf> \"<request>\"");

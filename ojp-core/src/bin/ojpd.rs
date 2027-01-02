@@ -8,6 +8,10 @@
 //!   ojpd --devices        the devices that may use it
 //!   ojpd --unpair NAME    take that away from a device
 fn main() {
+    if matches!(std::env::args().nth(1).as_deref(), Some("-V" | "--version")) {
+        println!("ojpd {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let (config_path, data_dir) = ojp_core::config::desktop_paths();
     let (config, warning) = ojp_core::Config::load_or_default(&config_path, &data_dir);
     if let Some(w) = warning {

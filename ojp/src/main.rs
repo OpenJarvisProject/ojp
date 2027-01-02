@@ -6,6 +6,17 @@ slint::include_modules!();
 mod glue;
 
 fn main() -> anyhow::Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("-V" | "--version") => {
+            println!("openjarvis {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("-h" | "--help") => {
+            println!("openjarvis              the OpenJarvis desktop app (uses ojpd while that runs)\nopenjarvis --version    print the version");
+            return Ok(());
+        }
+        _ => {}
+    }
     // Slint's software renderer, unless SLINT_BACKEND says otherwise (winit-femtovg for OpenGL): it redraws
     // only what changed, and saves the graphics driver, ~35 MB against ~170 MB resident under Mesa.
     if std::env::var_os("SLINT_BACKEND").is_none() {

@@ -103,10 +103,14 @@ impl Client {
 
 fn run() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("-V" | "--version")) {
+        println!("ojpc {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
             "ojpc [message]          talk to the ojpd assistant (no message: interactive)\n\
-             ojpc --status | --unload | --watch\n\
+             ojpc --status | --unload | --watch | --version\n\
              ojpc --to DEVICE ...    use the daemon on a paired device (or OJPC_TO=DEVICE; --port N if not 47610)\n\
              ojpc --join CODE [ip[:port]] pair with a device running `ojpd --pair`"
         );
@@ -129,6 +133,9 @@ fn run() -> Result<()> {
         } else {
             port = value.parse().map_err(|_| anyhow!("--port takes a number"))?;
         }
+    }
+    if let Some(flag) = args.first().filter(|a| a.starts_with('-') && !matches!(a.as_str(), "--status" | "--unload" | "--watch")) {
+        bail!("unknown option {flag} (ojpc --help lists them)");
     }
     let (mut client, name) = Client::open(remote.as_deref(), port)?;
     unsafe {
