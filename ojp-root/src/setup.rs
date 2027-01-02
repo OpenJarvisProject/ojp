@@ -147,7 +147,8 @@ pub fn plan(f: &Facts) -> Plan {
             "debian" => steps.push(Step {
                 title: "Snapshot before every package change".into(),
                 why: "Updates and installs, by you or by me, get a snapshot first. If one was just taken, it isn't repeated.".into(),
-                commands: vec![format!("printf '%s\\n' 'DPkg::Pre-Invoke {{ \"{helper} snapshot --package || true\"; }};' > {APT_HOOK}")],
+                // The lock timeout: wait for another package manager (an update checker) instead of failing.
+                commands: vec![format!("printf '%s\\n' 'DPkg::Pre-Invoke {{ \"{helper} snapshot --package || true\"; }};' 'DPkg::Lock::Timeout \"300\";' > {APT_HOOK}")],
                 boot: false,
             }),
             _ => facts.push("This system's package manager isn't known to me, so there's no automatic snapshot before package changes (snapshots before my own commands still happen).".into()),
@@ -175,7 +176,7 @@ pub fn plan(f: &Facts) -> Plan {
                 title: "Boot into a snapshot from the boot menu".into(),
                 why: "If an update ever breaks booting, the boot menu lists the snapshots so you can start an older system.".into(),
                 commands: vec![
-                    "apt-get install -y grub-btrfs inotify-tools".into(),
+                    "apt-get -o DPkg::Lock::Timeout=300 install -y grub-btrfs inotify-tools".into(),
                     "mkdir -p /etc/systemd/system/grub-btrfsd.service.d".into(),
                     format!("printf '%s\\n' '[Service]' 'ExecStart=' 'ExecStart=/usr/bin/grub-btrfsd --syslog /.ojp-snapshots' > {GRUB_BTRFS_OVERRIDE}"),
                     "update-grub".into(),

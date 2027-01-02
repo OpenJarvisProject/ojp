@@ -19,6 +19,28 @@ use crate::retention::{self, Kind, Snap};
 use crate::{mounts, rollback, setup, snap};
 
 const OUTPUT_MAX: usize = 16_000;
+const PACMAN_LOCK: &str = "/var/lib/pacman/db.lck";
+
+/// The last `max` bytes of `text`, cut at a character boundary.
+fn tail(text: &str, max: usize) -> &str {
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// pacman fails at once while another one (an update checker such as pamac) holds its lock: wait for it
+/// to let go first, up to `limit`. (apt gets DPkg::Lock::Timeout instead.)
+fn wait_for_pacman(command: &str, lock: &Path, limit: Duration) {
+    if !classify::commands(command).iter().any(|c| c.first().is_some_and(|p| p.rsplit('/').next() == Some("pacman"))) {
+        return;
+    }
+    let started = Instant::now();
+    while lock.exists() && started.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
 
 pub struct Helper {
     pub paths: Paths,
@@ -274,7 +296,11 @@ impl Helper {
         for step in &plan.steps {
             for command in &step.commands {
                 let (code, output, _) = run_shell(command, Duration::from_secs(30 * 60));
-                self.log(serde_json::json!({"op": "setup", "command": command, "code": code}));
+                if code == 0 {
+                    self.log(serde_json::json!({"op": "setup", "command": command, "code": code}));
+                } else {
+                    self.log(serde_json::json!({"op": "setup", "command": command, "code": code, "output": tail(&output, 2000)}));
+                }
                 if code != 0 {
                     return Reply::Error { why: format!("setup stopped at \"{}\": `{command}` failed: {}\nDone before that: {}", step.title, output.trim(), if done.is_empty() { "nothing".to_string() } else { done.join(", ") }) };
                 }
@@ -348,6 +374,7 @@ impl Helper {
 /// Returns the exit code (-1 if stopped or failed to start), the output's tail and the seconds it took.
 pub fn run_shell(command: &str, limit: Duration) -> (i32, String, u64) {
     let started = Instant::now();
+    wait_for_pacman(command, Path::new(PACMAN_LOCK), Duration::from_secs(300));
     let child = Command::new("/bin/sh")
         .arg("-c")
         .arg(command)
@@ -502,6 +529,27 @@ pub fn path_display(p: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pacman_waits_for_its_lock_and_others_do_not() {
+        let dir = std::env::temp_dir().join(format!("ojp-root-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("db.lck");
+        fs::write(&lock, "").unwrap();
+        let t = Instant::now();
+        wait_for_pacman("ls /", &lock, Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_millis(100));
+        let l = lock.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            let _ = fs::remove_file(l);
+        });
+        let t = Instant::now();
+        wait_for_pacman("sudo /usr/bin/pacman -S x", &lock, Duration::from_secs(5));
+        assert!(t.elapsed() >= Duration::from_millis(600) && t.elapsed() < Duration::from_secs(4));
+        assert_eq!(tail("héllo", 4), "llo");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     /// A helper whose "system" is a btrfs subvolume the test owns.
