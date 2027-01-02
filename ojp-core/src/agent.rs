@@ -804,7 +804,9 @@ impl Agent {
         if self.phones.len() > 1 && name.starts_with("phone_") && args.get("phone").is_none() && let Some(phone) = self.phone_named() {
             args["phone"] = phone.into();
         }
-        if made.iter().any(|(n, a)| n == name && *a == args) {
+        // The same command again with another "why" is the same call.
+        let same = |n: &str, a: &Value| n == name && (*a == args || (matches!(name, "run_command" | "root_command") && a["command"] == args["command"]));
+        if made.iter().any(|(n, a)| same(n, a)) {
             *repeats += 1;
             return "You already made exactly this call in this request; its result is above. Use it, or answer.".into();
         }

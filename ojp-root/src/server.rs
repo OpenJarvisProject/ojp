@@ -90,6 +90,15 @@ impl Helper {
         if root != "/" {
             u = u.iter().filter_map(|m| m.strip_prefix(root.trim_end_matches('/')).map(str::to_string)).collect();
         }
+        // Subvolumes inside the system (/var/tmp after the setup, flatpak, docker): a snapshot of the system
+        // leaves them out, so what is deleted there can't be brought back.
+        for rel in rollback::NESTED.iter().filter(|r| **r != ".ojp-snapshots") {
+            let path = self.paths.root.join(rel);
+            let shown = format!("/{rel}");
+            if snap::is_subvolume(&path) && !u.contains(&shown) {
+                u.push(shown);
+            }
+        }
         u
     }
 
@@ -533,6 +542,26 @@ pub fn path_display(p: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn subvolumes_inside_the_system_are_not_covered() {
+        let base = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".cache/ojp-root-test");
+        let _ = fs::create_dir_all(&base);
+        if !snap::is_btrfs(&base) {
+            return;
+        }
+        let dir = base.join(format!("nested-{}", std::process::id()));
+        let root = dir.join("sys");
+        fs::create_dir_all(root.join("var")).unwrap();
+        assert!(Command::new("btrfs").args(["-q", "subvolume", "create"]).arg(root.join("var/tmp")).status().unwrap().success());
+        let paths = Paths { policy: dir.join("root.toml"), pin: dir.join("pin"), socket: dir.join("sock"), log: dir.join("log"), root: root.clone(), snapshots: root.join(".ojp-snapshots"), fstab: dir.join("fstab") };
+        let helper = Helper::new(paths, Policy::default());
+        assert!(helper.uncovered().contains(&"/var/tmp".to_string()));
+        assert!(matches!(helper.classify("pacman -Sc --noconfirm && rm -rf /var/tmp/*"), Class::Review(_)), "{:?}", helper.classify("rm -rf /var/tmp/*"));
+        assert_eq!(helper.classify("pacman -Sc --noconfirm"), Class::Auto);
+        let _ = snap::delete(&root.join("var/tmp"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pacman_waits_for_its_lock_and_others_do_not() {
         let dir = std::env::temp_dir().join(format!("ojp-root-lock-{}", std::process::id()));

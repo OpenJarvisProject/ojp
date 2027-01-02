@@ -64,7 +64,9 @@ const PSEUDO: &[&str] = &[
 ];
 
 /// Places whose contents don't matter if a change there can't be undone.
-const SCRATCH: &[&str] = &["/tmp", "/var/tmp", "/var/cache", "/var/log", "/dev", "/proc", "/sys", "/.ojp-snapshots"];
+// Not /var/tmp: what is kept there is meant to last (downloads, models), and it is often a subvolume of
+// its own that snapshots don't hold.
+const SCRATCH: &[&str] = &["/tmp", "/var/cache", "/var/log", "/dev", "/proc", "/sys", "/.ojp-snapshots"];
 
 /// Mount points with real files that a snapshot of the system at `root` doesn't cover.
 pub fn uncovered(mounts: &[Mount], root: &str) -> Vec<String> {

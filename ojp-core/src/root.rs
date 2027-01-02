@@ -59,5 +59,12 @@ pub fn ran_text(code: i32, output: &str, snapshot: Option<&str>) -> String {
         (0, None) => "Done as root (no snapshot could be taken first).".to_string(),
         (c, _) => format!("The command failed as root (exit code {c})."),
     };
+    // pacman -Sc without --noconfirm: it asked, and no one was there to answer.
+    let asked = ["[Y/n]", "[y/N]", "[Y/N]", "Proceed with", "Do you want to continue"].iter().any(|q| output.contains(q));
+    let head = if code != 0 && asked {
+        format!("{head} It stopped at a question: root commands have no terminal, so nothing can answer. Add --noconfirm (pacman, yay, paru) or -y (apt, dnf) and run it again.")
+    } else {
+        head
+    };
     if output.is_empty() { head } else { format!("{head} Output:\n{output}") }
 }
