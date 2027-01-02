@@ -365,6 +365,25 @@ pub fn for_later(text: &str) -> Option<String> {
     if ["remind", "set a timer", "set an alarm", "wake me", "tell me", "talk"].iter().any(|s| lower.starts_with(s)) {
         return None;
     }
+    // "Here is a new idle task for you: index my files", "an idle task: ...", "..., as an idle task".
+    const NAMED: &[&str] = &["idle task", "background task", "task for you to do", "task for u to do", "task for you", "task for u", "job for you", "job for u"];
+    if let Some(at) = NAMED.iter().filter_map(|n| lower.find(n).map(|i| i + n.len())).min() {
+        let rest = &trimmed[at..];
+        let job = match rest.find([';', ':', '-', ',', '.']) {
+            Some(i) if rest[..i].split_whitespace().count() <= 4 => rest[i + 1..].trim(),
+            _ => "",
+        };
+        // Said at the end instead: "index my files as an idle task".
+        let job = if job.split_whitespace().count() >= 3 {
+            job.to_string()
+        } else {
+            let start = NAMED.iter().filter_map(|n| lower.find(n)).min().unwrap_or(0);
+            trimmed[..start].trim_end().trim_end_matches(" as an").trim_end_matches(" as a").trim_end_matches([',', ' ']).to_string()
+        };
+        if job.split_whitespace().count() >= 3 {
+            return Some(job.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default() + &job.chars().skip(1).collect::<String>());
+        }
+    }
     let job = WHEN.iter().find_map(|w| {
         // "Later, do this" / "do this, later": the marker at either end, set off from the job.
         let front = lower.strip_prefix(w).filter(|r| r.starts_with([',', ':', '-', ';'])).map(|r| trimmed[trimmed.len() - r.len()..].trim_start_matches([',', ':', '-', ';', ' ']));
@@ -397,6 +416,14 @@ pub fn notify(text: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn idle_tasks_are_for_later() {
+        assert_eq!(for_later("Herr is a new idle task for u to do; do a read only search/index of my computer to get an idea of stuff and what I use.").as_deref(), Some("Do a read only search/index of my computer to get an idea of stuff and what I use"));
+        assert_eq!(for_later("index my music folder as an idle task").as_deref(), Some("Index my music folder"));
+        assert_eq!(for_later("idle task: tidy up my notes and todo list").as_deref(), Some("Tidy up my notes and todo list"));
+        assert_eq!(for_later("what idle task are you doing?"), None);
+    }
 
     fn scratch(name: &str) -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
         let guard = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
