@@ -159,7 +159,8 @@ pub fn plan(f: &Facts) -> Plan {
                 title: "Boot into a snapshot from the boot menu".into(),
                 why: "If an update ever breaks booting, the boot menu lists the snapshots so you can start an older system and roll back from there. Snapshots are read-only, so the overlay hook lets them boot with changes kept in memory.".into(),
                 commands: vec![
-                    "pacman -S --needed --noconfirm grub-btrfs inotify-tools".into(),
+                    // A full upgrade with it: installing from an outdated package list fails (and -Sy alone half-upgrades).
+                    "pacman -Syu --needed --noconfirm grub-btrfs inotify-tools".into(),
                     "mkdir -p /etc/systemd/system/grub-btrfsd.service.d".into(),
                     format!("printf '%s\\n' '[Service]' 'ExecStart=' 'ExecStart=/usr/bin/grub-btrfsd --syslog /.ojp-snapshots' > {GRUB_BTRFS_OVERRIDE}"),
                     "grep -q grub-btrfs-overlayfs /etc/mkinitcpio.conf || sed -i -E 's/^(HOOKS=\\(.*)\\)/\\1 grub-btrfs-overlayfs)/' /etc/mkinitcpio.conf".into(),
